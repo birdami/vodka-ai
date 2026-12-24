@@ -1210,7 +1210,7 @@ fn given() -> std::sync::MutexGuard<'static, (u32, Option<DlssgFormats>)> {
 }
 
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
-/// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
+/// 3x–6x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
 static STEPPED_DOWN_MAX: AtomicU32 = AtomicU32::new(0);
 
@@ -1235,7 +1235,7 @@ fn dlssg_key(on: bool, count: u32, retain: bool) -> u32 {
 pub(crate) fn dlssg(formats: Option<DlssgFormats>, count: u32, retain: bool) -> Option<u32> {
     let on = formats.is_some();
     let api = api()?;
-    let requested = count.max(1);
+    let requested = count.clamp(1, crate::dlssfg::MOST_GENERATED);
     let effective = if on {
         let cap = STEPPED_DOWN_MAX.load(Relaxed);
         if cap > 0 { requested.min(cap) } else { requested }
@@ -1312,7 +1312,7 @@ pub(crate) fn dlssg_rearm(count: u32) -> Option<u32> {
     // next present retries instead of reporting a cache hit.
     given().0 = 0;
     dlssg(None, 1, true)?;
-    let requested = count.clamp(1, 3);
+    let requested = count.clamp(1, crate::dlssfg::MOST_GENERATED);
     let cap = STEPPED_DOWN_MAX.load(Relaxed);
     Some(if cap > 0 { requested.min(cap) } else { requested })
 }
@@ -1393,6 +1393,41 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "requires NVIDIA RTX 50, Streamline 2.14.16 and a 6x driver in a separate process"]
+    fn native_sixfold_options() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        crate::dlssfg::ask(5);
+        let _host = crate::host::host().expect("D3D12 device");
+        assert!(super::active(), "{:?}", super::status());
+        let (_, _, limit) = super::dlssg_state().expect("slDLSSGGetState");
+        // A pre-swap-chain limit of one is inconclusive for higher rates.
+        eprintln!("Streamline advertises {limit} generated frames before swap-chain creation");
+        assert!(limit >= 1);
+        let formats = super::normalize_dlssg_formats(
+            DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+        );
+        for count in 1..=limit.min(crate::dlssfg::MOST_GENERATED) {
+            assert_eq!(super::dlssg(Some(formats), count, true), Some(count));
+            eprintln!("slDLSSGSetOptions accepted {count} generated frames, limit {limit}");
+            assert_eq!(super::dlssg(None, 1, false), Some(1));
+        }
+        // The isolated test has created no swapchain and submitted no frames.
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: the signed interposer is still loaded by the process-global API.
+        let shutdown = unsafe {
+            let module = GetModuleHandleA(c"sl.interposer.dll".as_ptr().cast());
+            assert!(!module.is_null());
+            let function = GetProcAddress(module, c"slShutdown".as_ptr().cast()).unwrap();
+            std::mem::transmute::<_, unsafe extern "C" fn() -> i32>(function)
+        };
+        eprintln!("calling slShutdown");
+        // SAFETY: end of this isolated process's only Streamline test.
+        let status = unsafe { shutdown() };
+        eprintln!("slShutdown result {status}");
+        assert_eq!(status, 0);
+    }
+
+    #[test]
     fn normalize_dlssg_formats_preserves_typed_sdr_hdr10_and_scrgb() {
         use windows::Win32::Graphics::Dxgi::Common::*;
         for (raw, typed) in [
@@ -1435,7 +1470,7 @@ mod tests {
 
     #[test]
     fn pause_cannot_suppress_a_release() {
-        for count in 1..=3 {
+        for count in 1..=5 {
             assert_ne!(super::dlssg_key(false, count, true), super::dlssg_key(false, count, false));
             for retain in [false, true] {
                 assert_eq!(super::dlssg_key(true, count, retain), 9 + count);

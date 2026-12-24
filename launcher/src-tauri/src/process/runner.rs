@@ -491,7 +491,11 @@ impl Runner {
                 ));
             }
             if nvidia {
-                ensure_nvprofile(&config.paths.larp_exe, root, output);
+                let fg = first
+                    .get_envs()
+                    .find(|(key, _)| *key == "LARP_DLSS_FG_PRESET")
+                    .and_then(|(_, value)| value?.to_str());
+                ensure_nvprofile(&config.paths.larp_exe, root, output, fg);
             }
         }
         let report = self.execute(

@@ -182,9 +182,11 @@ function saveTitleSetting(key: string, nextValue: string, label?: string, deboun
   // An unidentified GPU may still support DLSS. Preserve its multiplier on Auto.
   if (key === 'frame_generator' && !state.config?.linux?.pins.frame_generation && (nextValue !== 'default' || vendor(state.hardware) !== 'unknown')) {
     const fg = settingValue('frame_generation')
-    if (frameGenerationOptions().some(opt => opt.value === fg && opt.disabled)) {
-      state.values.frame_generation = '2x'
-      state.pendingSettingWrites.frame_generation = '2x'
+    const options = frameGenerationOptions()
+    if (options.some(opt => opt.value === fg && opt.disabled)) {
+      const rate = options.filter(opt => !opt.disabled).at(-1)?.value ?? '2x'
+      state.values.frame_generation = rate
+      state.pendingSettingWrites.frame_generation = rate
     }
   }
 

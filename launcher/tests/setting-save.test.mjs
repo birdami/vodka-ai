@@ -85,6 +85,28 @@ test('the camera hint advertises F7 only while it switches views', () => {
 
 const intel = { vendorId: 0x8086 }, amd = { vendorId: 0x1002 }, nvidia = { vendorId: 0x10de }
 
+test('native DLSS offers 5x and 6x only on RTX 50 and selects a separate FG preset', () => {
+  const app = launcher({ ...nvidia, arch: 'blackwell' }, { upscaler: 'dlss', frame_generation: '6x' })
+  app.config = { launch: { dlssInt8: 'off' } }
+  assert.deepEqual(launchFields.find(f => f.key === 'fgPreset')?.choices.map(c => c[0]), ['default', 'A', 'B', 'C', 'off'])
+  for (const gen of ['default', 'dlss', 'fsr', 'xess']) {
+    app.values.frame_generator = gen
+    const dlss = ['default', 'dlss'].includes(gen)
+    assert.equal(app.getFieldDimState('fgPreset').disabled, !dlss)
+    for (const rate of ['5x', '6x']) {
+      assert.equal(app.frameGenerationOptions().some(o => o.value === rate && !o.disabled), dlss)
+      assert.equal(app.selectedFrameGenProvider(rate), dlss ? 'native' : 'none')
+    }
+  }
+  app.values.frame_generator = 'dlss'
+  app.hardware.arch = 'ada'
+  assert.equal(app.frameGenerationOptions().some(o => o.value === '6x' && !o.disabled), false)
+  app.values.frame_generation = 'off'
+  assert.ok(app.getFieldDimState('fgPreset').disabled)
+  app.values.frame_generation = '2x'
+  assert.ok(!app.getFieldDimState('fgPreset').disabled)
+})
+
 test('DLSS model selectors follow RR without losing the SR fallback', () => {
   const app = launcher(nvidia, { upscaler: 'dlss', ray_reconstruction: 'on' })
   app.config = { launch: { dlssPreset: 'K', rrPreset: 'F' } }

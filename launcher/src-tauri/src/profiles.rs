@@ -110,6 +110,7 @@ fn launch_hint(key: &str, default: &Value) -> String {
         "console" => choices(config::CONSOLES),
         "resolution" => setting_choices("resolution").unwrap_or_default(),
         "dlssPreset" => choices(config::DLSS_PRESETS),
+        "fgPreset" => choices(config::FG_PRESETS),
         "rrPreset" => choices(config::RR_PRESETS),
         "dlssInt8" => choices(config::DLSS_INT8_MODES),
         "rt" => choices(&["hardware"]),
@@ -508,6 +509,9 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
         if launch.get("rrPreset").and_then(Value::as_str) == Some("auto") {
             launch.remove("rrPreset");
         }
+        if launch.get("fgPreset").and_then(Value::as_str) == Some("default") {
+            launch.remove("fgPreset");
+        }
     }
     let mut json = serde_json::to_vec_pretty(&file)?;
     json.push(b'\n');
@@ -853,6 +857,7 @@ mod tests {
             assert!(launch.as_object_mut().unwrap().remove(key).is_some());
         }
         assert_eq!(launch.as_object_mut().unwrap().remove("rrPreset").unwrap(), "auto");
+        assert_eq!(launch.as_object_mut().unwrap().remove("fgPreset").unwrap(), "default");
         for key in ["rrPreset", "fgPreset"] {
             assert!(file["launch"].get(key).is_none(), "older launchers reject {key}");
         }

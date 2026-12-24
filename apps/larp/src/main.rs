@@ -273,10 +273,14 @@ enum Command {
     Config,
     /// Configure the NVIDIA shader heap for VODKA.
     /// Returns 0 on success, 1 on failure, 2 if administrator rights are
-    /// required, or 3 if no NVIDIA driver settings are available.
+    /// required (4 with --fg-preset), or 3 if no NVIDIA driver settings are available.
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
-    Nvprofile,
+    Nvprofile {
+        /// Persist an optional DLSS FG override for this executable only.
+        #[arg(long, value_parser = ["A", "B", "C", "off"])]
+        fg_preset: Option<String>,
+    },
 }
 
 impl Command {
@@ -472,8 +476,8 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console, stream_budget, card_budget, &title_args)
         }
         Command::Config => show_config(),
-        Command::Nvprofile => {
-            let status = larp_hle::nvprofile::command();
+        Command::Nvprofile { fg_preset } => {
+            let status = larp_hle::nvprofile::command(fg_preset.as_deref());
             larp_core::logging::flush();
             std::process::exit(status)
         }
@@ -592,7 +596,7 @@ mod tests {
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
             let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(matches!(cli.command, Command::Nvprofile), "{name}");
+            assert!(matches!(cli.command, Command::Nvprofile { fg_preset: None }), "{name}");
             let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
             assert!(help.to_string().contains("VODKA"), "{help}");

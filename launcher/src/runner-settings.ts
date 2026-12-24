@@ -2,7 +2,7 @@ import { backendText } from './backend-text'
 import { icons } from './controls'
 import { t } from './i18n'
 import { settingCopy } from './pages/settings/copy'
-import { formatChoiceLabel, isBusyProcess, tx } from './render'
+import { formatChoiceLabel, frameGenerationOptions, isBusyProcess, tx } from './render'
 import { state } from './state'
 import type { LinuxOptions } from './types'
 import { esc } from './ui'
@@ -42,7 +42,13 @@ export function renderPins(): string {
     <p class="setting-desc">${tx('Locks settings at launch. Choose Inherit to use in-game choices.')}</p>
     ${pinKeys.map(id => {
       const def = state.definitions.get(id)
-      return def ? selectField(id, settingCopy[id]?.label ?? def.label, options.pins[id] ?? '', ['', ...def.choices]) : ''
+      if (!def) return ''
+      const pinned = options.pins[id] ?? ''
+      const rates = id === 'frame_generation' ? frameGenerationOptions() : undefined
+      const choices = rates
+        ? def.choices.filter(value => value === pinned || rates.some(o => !o.disabled && (o.value === value || o.matches?.includes(value))))
+        : def.choices
+      return selectField(id, settingCopy[id]?.label ?? def.label, pinned, ['', ...choices])
     }).join('')}
   </details>`
 }

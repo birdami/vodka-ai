@@ -629,6 +629,7 @@ fn settings_for_run(
         snapshot.insert(key.to_owned(), effective);
     }
     snapshot.insert("dlss_preset".into(), config.launch.dlss_preset.clone());
+    snapshot.insert("fg_preset".into(), config.launch.fg_preset.clone());
     snapshot.insert("rr_preset".into(), config.launch.rr_preset.clone());
     snapshot
 }
