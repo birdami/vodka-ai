@@ -193,7 +193,10 @@ fn selected_heap_size_with(
             let (chunk, tight) = geometry();
             geometry_heap_size(chunk, tight)
         }
-        Kind::Card => card.unwrap_or_else(automatic),
+        Kind::Card => card.unwrap_or_else(|| {
+            let auto = automatic();
+            if auto <= SMALL_CARD_HEAP { 8 << 20 } else { auto }
+        }),
         // Preserve system memory heap sizing and the upload refill window.
         Kind::Upload => automatic().max(64 << 20),
         // Little is alive in these at a time: two 128 MiB write-back heaps
@@ -1616,7 +1619,8 @@ mod tests {
             assert_eq!(card, None);
             for dedicated in [0, 6 << 30, 12 << 30] {
                 let auto = heap_size_for(dedicated);
-                assert_eq!(selected_heap_size(Kind::Card, || auto, card), auto);
+                let expected = if auto <= SMALL_CARD_HEAP { 8 << 20 } else { auto };
+                assert_eq!(selected_heap_size(Kind::Card, || auto, card), expected);
             }
         }
     }

@@ -3103,6 +3103,7 @@ fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
     resource: ID3D12Resource,
+    sparse: Option<Arc<Sparse>>,
     gpu: u64,
     len: u64,
     free: Runs,
@@ -3151,6 +3152,7 @@ struct Lease {
     at: u64,
     len: u64,
     resource: ID3D12Resource,
+    _span: Option<crate::sparse::Span>,
     /// The range's card address.
     gpu: u64,
 }
@@ -3173,56 +3175,98 @@ impl Lease {
     /// A range for a structure of `size` bytes in a compatible slab with room or a new one;
     /// over half a slab, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64, title: bool, compacted: bool) -> Option<Lease> {
-        Self::take_with(size, title, compacted, segregate_slabs(), slab_size(tight_vram()), |whole, own| {
-            let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
+        Self::take_with_sparse(size, title, compacted, segregate_slabs(), slab_size(tight_vram()), |whole, own| {
+            let (resource, sparse) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
             crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
-            Some(resource)
+            Some((resource, sparse))
         })
     }
 
+    #[cfg(test)]
     fn take_with(
         size: u64, title: bool, compacted: bool, segregate: bool, regular: u64,
         make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>,
     ) -> Option<Lease> {
+        Self::take_with_sparse(size, title, compacted, segregate, regular, |w, o| make(w, o).map(|r| (r, None)))
+    }
+
+    fn take_with_sparse(
+        size: u64, title: bool, compacted: bool, segregate: bool, regular: u64,
+        make: impl FnOnce(u64, bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)>,
+    ) -> Option<Lease> {
         let (len, whole, own) = slab_layout(size, regular);
-        let mut s = slabs();
-        let found = if own {
-            None
-        } else if segregate {
-            // Keep short-lived builds out of compacted slabs. Fill holes in
-            // the busiest compatible slab first so quieter slabs can drain.
-            let best = s.by_id.iter_mut()
-                .filter(|(_, b)| !b.own && b.compacted == compacted && b.len - b.used >= len)
-                .filter_map(|(&id, b)| b.free.first_fit(len).map(|at| (b.used, id, at)))
-                .max_by_key(|&(used, _, _)| used);
-            best.and_then(|(_, id, at)| s.by_id.get_mut(&id)?.free.take_at(at, len).map(|at| (id, at)))
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
-        };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let resource = make(whole, own)?;
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = s.next;
-                s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, own, compacted, used: 0 });
-                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
+        let (id, at, resource, sparse, gpu) = {
+            let mut s = slabs();
+            let found = if own {
+                None
+            } else if segregate {
+                // Keep short-lived builds out of compacted slabs. Fill holes in
+                // the busiest compatible slab first so quieter slabs can drain.
+                let best = s.by_id.iter_mut()
+                    .filter(|(_, b)| !b.own && b.compacted == compacted && b.len - b.used >= len)
+                    .filter_map(|(&id, b)| b.free.first_fit(len).map(|at| (b.used, id, at)))
+                    .max_by_key(|&(used, _, _)| used);
+                best.and_then(|(_, id, at)| s.by_id.get_mut(&id)?.free.take_at(at, len).map(|at| (id, at)))
+            } else {
+                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            };
+            let (id, at) = match found {
+                Some(f) => f,
+                None => {
+                    let (resource, sparse) = make(whole, own)?;
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                    let mut free = Runs::new(whole);
+                    let at = free.take(len)?;
+                    let id = s.next;
+                    s.next += 1;
+                    s.by_id.insert(id, Slab { resource, sparse, gpu, len: whole, free, own, compacted, used: 0 });
+                    C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+                    (id, at)
+                }
+            };
+            let b = s.by_id.get_mut(&id)?;
+            b.used += len;
+            let (resource, sparse, gpu) = (b.resource.clone(), b.sparse.clone(), b.gpu + at);
+            s.leases += 1;
+            s.leased += len;
+            if title {
+                s.title += len;
             }
+            (id, at, resource, sparse, gpu)
         };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
-        if title {
-            s.title += len;
-        }
-        Some(Lease { slab: id, title, compacted, at, len, resource, gpu })
+        // Map sparse 64 KiB tiles outside SLABS lock to avoid lock nesting.
+        let span = match sparse {
+            Some(sp) => match sp.span(at, len) {
+                Some(span) => Some(span),
+                None => {
+                    // Roll back the reservation cleanly if sparse tile mapping fails.
+                    let emptied = {
+                        let mut s = slabs();
+                        s.leases -= 1;
+                        s.leased -= len;
+                        if title {
+                            s.title -= len;
+                        }
+                        match s.by_id.get_mut(&id) {
+                            Some(b) => {
+                                b.free.give(at, len);
+                                b.used -= len;
+                                if b.used == 0 { s.by_id.remove(&id) } else { None }
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(b) = emptied {
+                        C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+                        crate::host::retire(b.resource);
+                    }
+                    return None;
+                }
+            },
+            None => None,
+        };
+        Some(Lease { slab: id, title, compacted, at, len, resource, _span: span, gpu })
     }
 }
 
@@ -3405,6 +3449,9 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
     loop {
         let sparse = match backing {
             Backing::Block => Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures),
+            Backing::Slab { own: false } if tight_vram() => {
+                Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures)
+            }
             Backing::Slab { .. } => None,
         };
         let made = match sparse {
