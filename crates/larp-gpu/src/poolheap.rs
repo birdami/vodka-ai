@@ -87,7 +87,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
-    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
+    D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_SKIP,
+    D3D12_TILE_RANGE_FLAGS, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
     D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -126,12 +127,73 @@ struct Place {
     tiles: Option<Arc<[u32]>>,
 }
 
+/// Lazy chunked tile backing for a tiled alias pool layout.
+/// Tiles `< whole_tiles` live in `whole` (shared with contiguous placed
+/// depth/stencil members); tiles `>= whole_tiles` are backed on demand by
+/// fixed-size chunk heaps allocated only when a member actually maps them.
+pub(crate) struct TileChunks {
+    whole: Option<ID3D12Heap>,
+    whole_tiles: u32,
+    total_tiles: u32,
+    chunk_tiles: u32,
+    flags: D3D12_HEAP_FLAGS,
+    range: (usize, usize),
+    chunks: Mutex<Vec<Option<ID3D12Heap>>>,
+}
+// SAFETY: D3D12 heaps are free-threaded; chunk table is mutex-guarded.
+unsafe impl Send for TileChunks {}
+unsafe impl Sync for TileChunks {}
+
+impl TileChunks {
+    fn get_or_create_chunk(&self, host: &crate::host::Host, idx: usize) -> Option<ID3D12Heap> {
+        let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = chunks.get(idx)?.as_ref() {
+            return Some(existing.clone());
+        }
+        let base_tile = self.whole_tiles + (idx as u32) * self.chunk_tiles;
+        let count = self.total_tiles.saturating_sub(base_tile).min(self.chunk_tiles);
+        if count == 0 {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: u64::from(count) * PAGE as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: PAGE as u64,
+            Flags: self.flags,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation on a live device.
+        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.as_ref().ok().and(heap) else {
+            tracing::warn!(
+                error = ?made.err(),
+                bytes = desc.SizeInBytes,
+                chunk = idx,
+                "alias pool: could not allocate lazy tile chunk heap"
+            );
+            return None;
+        };
+        crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        crate::host::name(&heap, || {
+            format!("the alias pool {:#x}+{:#x}, tile chunk {idx}", self.range.0, self.range.1 - self.range.0)
+        });
+        crate::residency::heap_priority(&host.device, &heap, true);
+        chunks[idx] = Some(heap.clone());
+        Some(heap)
+    }
+
+    fn allocated_chunks(&self) -> Vec<ID3D12Heap> {
+        let chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+        chunks.iter().flatten().cloned().collect()
+    }
+}
+
 /// Where a host copy goes ([`texture`], [`buffer_where`]): placed in a heap at an
 /// offset, or reserved with its tiles mapped to the heap's tiles named
 /// ([`map`]) (larpcity/larp#5693).
 pub(crate) enum Where {
     Placed(ID3D12Heap, u64),
-    Tiled(ID3D12Heap, Arc<[u32]>),
+    Tiled(Arc<TileChunks>, Arc<[u32]>),
 }
 
 /// A reservation's layout.
@@ -141,6 +203,7 @@ struct Layout {
     /// Placement alone cannot distinguish layouts replaced after a cut.
     placement: u64,
     heaps: Vec<ID3D12Heap>,
+    tile_chunks: Option<Arc<TileChunks>>,
     places: HashMap<usize, Place>,
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
@@ -151,12 +214,16 @@ impl Drop for Layout {
     fn drop(&mut self) {
         // Retired layouts drop outside STATE, with a live heap reference.
         // Lists can still name them even after the last title object goes.
-        if !self.heaps.is_empty() && let Some(host) = crate::host::host() {
-            for heap in &self.heaps {
+        let mut all_heaps = self.heaps.clone();
+        if let Some(tc) = &self.tile_chunks {
+            all_heaps.extend(tc.allocated_chunks());
+        }
+        if !all_heaps.is_empty() && let Some(host) = crate::host::host() {
+            for heap in &all_heaps {
                 crate::residency::heap_priority(&host.device, heap, false);
             }
         }
-        crate::hostmem::alias_layout_gone(self.id, &self.heaps);
+        crate::hostmem::alias_layout_gone(self.id, &all_heaps);
     }
 }
 
@@ -536,8 +603,21 @@ pub(crate) fn refused() {
 
 const HEAP_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
 
+fn heap_key(slot: u32) -> windows::core::GUID {
+    windows::core::GUID { data1: HEAP_KEY.data1.wrapping_add(slot), ..HEAP_KEY }
+}
+
 pub(crate) fn hold_alias(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    if !hold(resource, heap) {
+    hold_alias_slot(resource, heap, 0)
+}
+
+fn hold_alias_slot(resource: &ID3D12Resource, heap: &ID3D12Heap, slot: u32) -> bool {
+    let key = heap_key(slot);
+    // SAFETY: plain call on a live object; the host takes a reference of its
+    // own to the heap and releases it when it destroys the resource.
+    if let Err(e) = unsafe { resource.SetPrivateDataInterface(&key, heap) } {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
         return false;
     }
     crate::hostmem::note_alias(resource, heap);
@@ -683,10 +763,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         return None;
     }
     member.layout = Some(layout.id);
-    let heap = layout.heaps[place.heap].clone();
     Some(match &place.tiles {
-        Some(tiles) => Where::Tiled(heap, tiles.clone()),
-        None => Where::Placed(heap, place.offset),
+        Some(tiles) => Where::Tiled(layout.tile_chunks.as_ref()?.clone(), tiles.clone()),
+        None => Where::Placed(layout.heaps[place.heap].clone(), place.offset),
     })
 }
 
@@ -717,6 +796,7 @@ struct Mapping {
     heap: ID3D12Heap,
     // recompdev/tequila 49973e7 (GPL-3.0). Build both D3D12 arrays
     // before submission so frame resets do no splitting under the lock.
+    flags: Option<Vec<D3D12_TILE_RANGE_FLAGS>>,
     starts: Vec<u32>,
     counts: Vec<u32>,
     tiles: u32,
@@ -727,40 +807,104 @@ unsafe impl Send for Mapping {}
 static MAPPINGS: Mutex<Vec<Mapping>> = Mutex::new(Vec::new());
 static MAPPINGS_DUE: AtomicBool = AtomicBool::new(false);
 
-/// The heap tiles `tiles` names, as ranges of tiles next to each other.
-fn ranges(tiles: &[u32]) -> (Vec<u32>, Vec<u32>) {
+fn tile_bucket(tile: u32, whole_tiles: u32, chunk_tiles: u32) -> (Option<usize>, u32) {
+    if tile < whole_tiles {
+        (None, tile)
+    } else {
+        let rel = tile - whole_tiles;
+        (Some((rel / chunk_tiles) as usize), rel % chunk_tiles)
+    }
+}
+
+/// Build D3D12 tile mapping ranges for one bucket (`None` = whole heap,
+/// `Some(idx)` = chunk `idx`). When `multi` is true, tiles belonging to other
+/// buckets are encoded with `D3D12_TILE_RANGE_FLAG_SKIP` so a single
+/// whole-resource region covers multi-chunk mappings without subresource math.
+fn ranges_for_bucket(
+    tiles: &[u32],
+    whole_tiles: u32,
+    chunk_tiles: u32,
+    target: Option<usize>,
+    multi: bool,
+) -> (Option<Vec<D3D12_TILE_RANGE_FLAGS>>, Vec<u32>, Vec<u32>) {
+    let mut flags: Vec<D3D12_TILE_RANGE_FLAGS> = Vec::new();
     let mut starts: Vec<u32> = Vec::new();
     let mut counts: Vec<u32> = Vec::new();
     for &t in tiles {
-        match (starts.last(), counts.last_mut()) {
-            (Some(first), Some(count)) if first.checked_add(*count) == Some(t) => *count += 1,
-            _ => {
-                starts.push(t);
-                counts.push(1);
+        let (bucket, local) = tile_bucket(t, whole_tiles, chunk_tiles);
+        if bucket == target {
+            match (flags.last(), starts.last(), counts.last_mut()) {
+                (Some(&f), Some(&first), Some(count))
+                    if f == D3D12_TILE_RANGE_FLAG_NONE && first.checked_add(*count) == Some(local) =>
+                {
+                    *count += 1;
+                }
+                _ => {
+                    flags.push(D3D12_TILE_RANGE_FLAG_NONE);
+                    starts.push(local);
+                    counts.push(1);
+                }
+            }
+        } else {
+            match (flags.last(), counts.last_mut()) {
+                (Some(&f), Some(count)) if f == D3D12_TILE_RANGE_FLAG_SKIP => *count += 1,
+                _ => {
+                    flags.push(D3D12_TILE_RANGE_FLAG_SKIP);
+                    starts.push(0);
+                    counts.push(1);
+                }
             }
         }
     }
-    (starts, counts)
+    (multi.then_some(flags), starts, counts)
 }
 
-/// Reserved `resource` ([`Where::Tiled`]) gets its tiles mapped to `heap`'s
-/// tiles `tiles` names, on the graphics queue ahead of the next
-/// submission's lists ([`send`]), and holds the heap ([`hold`]). `false`
-/// where it has more tiles than laid out, or cannot hold the heap: the
-/// caller lets it go and makes the copy on its own.
-pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &[u32]) -> bool {
+/// Reserved `resource` ([`Where::Tiled`]) gets its tiles mapped to `backing`'s
+/// heaps on the graphics queue ahead of the next submission's lists ([`send`]),
+/// and holds every touched heap ([`hold_alias_slot`]). `false` where it has
+/// more tiles than laid out, a lazy chunk heap could not be allocated, or it
+/// cannot hold a heap: the caller lets it go and makes the copy on its own.
+pub(crate) fn map(resource: &ID3D12Resource, backing: &TileChunks, tiles: &[u32]) -> bool {
     let Some(host) = crate::host::host() else { return false };
     let mut count = 0u32;
     // SAFETY: a plain query on a live reserved resource; only the count is
     // asked for.
     unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
-    if count == 0 || count as usize > tiles.len() || !hold_alias(resource, heap) {
+    if count == 0 || count as usize > tiles.len() {
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
     }
-    let (starts, counts) = ranges(&tiles[..count as usize]);
-    let mapping = Mapping { resource: resource.clone(), heap: heap.clone(), starts, counts, tiles: count };
-    MAPPINGS.lock().unwrap_or_else(|e| e.into_inner()).push(mapping);
+    let slice = &tiles[..count as usize];
+    let mut buckets: Vec<Option<usize>> = Vec::with_capacity(2);
+    for &t in slice {
+        let (b, _) = tile_bucket(t, backing.whole_tiles, backing.chunk_tiles);
+        if !buckets.contains(&b) {
+            buckets.push(b);
+        }
+    }
+    let mut resolved: Vec<(Option<usize>, ID3D12Heap)> = Vec::with_capacity(buckets.len());
+    for (slot, &b) in buckets.iter().enumerate() {
+        let heap = match b {
+            None => backing.whole.clone(),
+            Some(idx) => backing.get_or_create_chunk(host, idx),
+        };
+        let Some(heap) = heap else {
+            COUNT[NO_HEAP].fetch_add(1, Relaxed);
+            return false;
+        };
+        if !hold_alias_slot(resource, &heap, slot as u32) {
+            COUNT[MORE_TILES].fetch_add(1, Relaxed);
+            return false;
+        }
+        resolved.push((b, heap));
+    }
+    let multi = resolved.len() > 1;
+    let mut queue = MAPPINGS.lock().unwrap_or_else(|e| e.into_inner());
+    for (b, heap) in resolved {
+        let (flags, starts, counts) = ranges_for_bucket(slice, backing.whole_tiles, backing.chunk_tiles, b, multi);
+        queue.push(Mapping { resource: resource.clone(), heap, flags, starts, counts, tiles: count });
+    }
+    drop(queue);
     MAPPINGS_DUE.store(true, Release);
     true
 }
@@ -792,7 +936,7 @@ pub(crate) fn send(host: &crate::host::Host) {
                     Some(size.as_ptr()),
                     &m.heap,
                     m.starts.len() as u32,
-                    None,
+                    m.flags.as_ref().map(|f| f.as_ptr()),
                     Some(m.starts.as_ptr()),
                     Some(m.counts.as_ptr()),
                     D3D12_TILE_MAPPING_FLAG_NONE,
@@ -1207,11 +1351,13 @@ fn try_layout(
     };
     let heaps_n = if one_heap { 1 } else { 3 };
     let mut tile_maps: Vec<Option<Arc<[u32]>>> = vec![None; ones.len()];
+    let mut tiled_top = 0u32;
+    let mut whole_tiles = 0u32;
     let (offsets, placed) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
-        // the third tier) is placed whole in the same heap
-        // (larpcity/larp#5693).
+        // the third tier) is placed whole in the upfront heap; all other tiles
+        // are backed lazily in fixed-size chunk heaps on first map().
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
@@ -1221,13 +1367,15 @@ fn try_layout(
             .collect();
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
         let (offsets, maps, top) = tile_layout(&sizes, &whole, &pages_of, &shares);
-        let mut placed: Vec<(u64, u64, usize)> =
+        let placed: Vec<(u64, u64, usize)> =
             (0..ones.len()).filter(|&i| whole[i]).map(|i| (offsets[i], offsets[i] + ones[i].size, i)).collect();
         for (i, map) in maps.into_iter().enumerate() {
             tile_maps[i] = map.map(Into::into);
         }
-        placed.push((0, top * PAGE as u64, usize::MAX));
-        (offsets, vec![placed])
+        tiled_top = top as u32;
+        whole_tiles = placed.iter().map(|&(_, end, _)| (end / PAGE as u64) as u32).max().unwrap_or(0);
+        let placed_heaps = if placed.is_empty() { Vec::new() } else { vec![placed] };
+        (offsets, placed_heaps)
     } else if limit_overlap {
         // Largest first, each at the lowest offset (0, or the end of one
         // placed) where everything placed that it would overlap shares a page
@@ -1359,7 +1507,24 @@ fn try_layout(
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
+    let tile_chunks = if tiled {
+        let chunk_tiles: u32 = if crate::cardmem::tight_budget() { 128 } else { 256 };
+        let lazy_tiles = tiled_top.saturating_sub(whole_tiles);
+        let num_chunks = lazy_tiles.div_ceil(chunk_tiles) as usize;
+        Some(Arc::new(TileChunks {
+            whole: heaps.first().cloned(),
+            whole_tiles,
+            total_tiles: tiled_top,
+            chunk_tiles,
+            flags: flags[0],
+            range,
+            chunks: Mutex::new(vec![None; num_chunks]),
+        }))
+    } else {
+        None
+    };
     let own: u64 = ones.iter().map(|o| o.size).sum();
+    let virtual_mb = if tiled { (u64::from(tiled_top) * PAGE as u64) >> 20 } else { held >> 20 };
     COUNT[LAID_OUT].fetch_add(1, Relaxed);
     LAST[0].store(ones.len() as u64, Relaxed);
     LAST[1].store(own, Relaxed);
@@ -1367,17 +1532,19 @@ fn try_layout(
     // Once a layout (a few a run): at info, as the card memory summary.
     tracing::info!(
         own_formats = ?policy.own, whole_formats = ?policy.whole, minimum = policy.min, protected_bytes,
+        virtual_mb,
         "alias pool: {:#x}+{:#x} laid out on the host: {} members of {} with pages under them, {} MB with memory of its \
-         own each, {} MB in {} heap(s) of {} (the title's pages: {} MB), members overlapping only where the title has \
-         them share a page",
+         own each, {} MB upfront ({} MB virtual) in {} heap(s) of {} (the title's pages: {} MB), members overlapping \
+         only where the title has them share a page",
         range.0,
         range.1 - range.0,
         ones.len(),
         members.range(range.0..range.1).count(),
         own >> 20,
         held >> 20,
+        virtual_mb,
         heaps.len(),
-        if tiled { "tiles" } else { "placed resources" },
+        if tiled { "lazy tiles" } else { "placed resources" },
         (by_page.len() * PAGE) >> 20,
     );
     let places = ones
@@ -1388,7 +1555,7 @@ fn try_layout(
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
-    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new() })
+    Ok(Layout { id, range, placement, heaps, tile_chunks, places, released: HashSet::new() })
 }
 
 /// The layout of a heap of tiles for members of `sizes` (bytes, alignment),
@@ -2089,7 +2256,7 @@ mod reset_tests {
     fn layout(id: u64, placement: u64) -> Layout {
         let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
         Layout {
-            id, placement, range: (0, PAGE), heaps: Vec::new(),
+            id, placement, range: (0, PAGE), heaps: Vec::new(), tile_chunks: None,
             places: HashMap::from([(0, place)]), released: HashSet::new(),
         }
     }
@@ -2462,10 +2629,37 @@ mod tiled_layout_tests {
 
     #[test]
     fn a_resources_tiles_go_to_the_heap_in_runs() {
-        assert_eq!(ranges(&[4, 5, 6, 0, 1, 9]), (vec![4, 0, 9], vec![3, 2, 1]));
-        assert_eq!(ranges(&[]), (vec![], vec![]));
-        assert_eq!(ranges(&[7, 7]), (vec![7, 7], vec![1, 1]));
-        assert_eq!(ranges(&[u32::MAX, 0]), (vec![u32::MAX, 0], vec![1, 1]));
+        let single = |t: &[u32]| {
+            let (flags, starts, counts) = ranges_for_bucket(t, u32::MAX, 128, None, false);
+            assert!(flags.is_none());
+            (starts, counts)
+        };
+        assert_eq!(single(&[4, 5, 6, 0, 1, 9]), (vec![4, 0, 9], vec![3, 2, 1]));
+        assert_eq!(single(&[]), (vec![], vec![]));
+        assert_eq!(single(&[7, 7]), (vec![7, 7], vec![1, 1]));
+        // Multi-chunk mapping with whole_tiles=10, chunk_tiles=4:
+        // tiles 0,1 -> whole (0,1); tiles 10,11 -> chunk 0 (0,1); tile 14 -> chunk 1 (0); tile 12 -> chunk 0 (2)
+        let tiles = [0, 1, 10, 11, 14, 12];
+        let (f_w, s_w, c_w) = ranges_for_bucket(&tiles, 10, 4, None, true);
+        assert_eq!(f_w.unwrap(), vec![D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_SKIP]);
+        assert_eq!((s_w, c_w), (vec![0, 0], vec![2, 4]));
+        let (f_0, s_0, c_0) = ranges_for_bucket(&tiles, 10, 4, Some(0), true);
+        assert_eq!(
+            f_0.unwrap(),
+            vec![
+                D3D12_TILE_RANGE_FLAG_SKIP,
+                D3D12_TILE_RANGE_FLAG_NONE,
+                D3D12_TILE_RANGE_FLAG_SKIP,
+                D3D12_TILE_RANGE_FLAG_NONE,
+            ]
+        );
+        assert_eq!((s_0, c_0), (vec![0, 0, 0, 2], vec![2, 2, 1, 1]));
+        let (f_1, s_1, c_1) = ranges_for_bucket(&tiles, 10, 4, Some(1), true);
+        assert_eq!(
+            f_1.unwrap(),
+            vec![D3D12_TILE_RANGE_FLAG_SKIP, D3D12_TILE_RANGE_FLAG_NONE, D3D12_TILE_RANGE_FLAG_SKIP]
+        );
+        assert_eq!((s_1, c_1), (vec![0, 0, 0], vec![4, 1, 1]));
     }
 
     #[test]
