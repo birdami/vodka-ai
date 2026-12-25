@@ -52,7 +52,8 @@
 //! Async compute is turned off by the title's own switch: each recording
 //! thread would have a second context for it, and the title has twelve
 //! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! two each are eleven). `LARP_SUBRENDER_BESIDE` keeps it on and lends the
+//! contexts that are left (`crate::beside`, after CoinTosser's Hustler).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -266,6 +267,74 @@ mod tests {
             assert!(!default_on(Some(v)));
         }
         assert_eq!([None, Some("off"), Some("yes")].map(default_on), [true, false, true]);
+    }
+
+    #[test]
+    fn a_worker_takes_the_first_task_it_may() {
+        let ring = [(4, true), (9, false), (2, true), (3, false), (1, false)].map(|(number, beside)| Waiting { number, beside });
+        let fit = |ring: &[Waiting], free, ahead, pass| fit_choice(ring, Room { free, ahead, pass }).map(|f| (f.at, f.ahead, f.passes));
+        // The scheduler's pick while there is a context, then the next that needs none.
+        assert_eq!(fit(&ring, 2, true, true), Some((0, true, true)));
+        assert_eq!(fit(&ring, 0, true, true), Some((1, true, false)));
+        // The last context is for the earliest that needs one, wherever the scheduler put it.
+        assert_eq!(fit(&[ring[0], ring[2]], 1, true, false), Some((1, false, false)));
+        assert_eq!(fit(&ring[2..], 1, true, false), Some((0, true, false)));
+        // The last two workers are for the earliest of all, and wait for its context if it needs one.
+        assert_eq!(fit(&ring, 5, false, true), Some((4, false, false)));
+        assert_eq!(fit(&ring[..4], 1, false, true), Some((2, false, false)));
+        assert_eq!(fit(&ring[..4], 0, false, true), None);
+        assert_eq!(fit(&[], 3, true, true), None);
+    }
+
+    /// Whatever order the scheduler puts the tasks in, and the worst they can do: each goes on only when all before it are
+    /// done. All are done in the end.
+    #[test]
+    fn lent_contexts_never_leave_all_workers_waiting() {
+        const TASKS: usize = 40;
+        for seed in 1..=20_000u64 {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = |n: usize| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % n as u64) as usize
+            };
+            let threads = 6 + random(3);
+            let contexts = 11 - threads;
+            let often = 1 + random(4);
+            let mut ring: Vec<Waiting> = (0..TASKS as u32).map(|number| Waiting { number, beside: random(often) == 0 }).collect();
+            let mut workers: Vec<Option<(Waiting, Fit)>> = vec![None; threads];
+            let mut done = [false; TASKS];
+            while !done.iter().all(|&d| d) {
+                let mut moved = false;
+                let first = random(threads);
+                for w in (0..threads).map(|k| (first + k) % threads) {
+                    if let Some((task, _)) = workers[w] {
+                        if done[..task.number as usize].iter().all(|&d| d) {
+                            done[task.number as usize] = true;
+                            workers[w] = None;
+                            moved = true;
+                        }
+                        continue;
+                    }
+                    if !ring.is_empty() {
+                        let hoisted = ring.remove(random(ring.len()));
+                        ring.insert(0, hoisted);
+                    }
+                    let count = |what: fn(&(Waiting, Fit)) -> bool| workers.iter().flatten().filter(|t| what(t)).count();
+                    let room = Room {
+                        free: (contexts - count(|t| t.0.beside)) as u32,
+                        ahead: count(|t| t.1.ahead) + 2 < threads,
+                        pass: count(|t| t.1.passes) + 1 < contexts,
+                    };
+                    if let Some(fit) = fit_choice(&ring, room) {
+                        workers[w] = Some((ring.remove(fit.at), fit));
+                        moved = true;
+                    }
+                }
+                assert!(moved, "seed {seed}: {threads} threads, {contexts} contexts, all wait: {workers:?}, ring {ring:?}");
+            }
+        }
     }
 
     #[test]
@@ -2649,6 +2718,8 @@ unsafe fn verify_call_sites(base: usize, sites: &[CallSitePatch]) -> Result<(), 
 const SITE_LOCK: CallSitePatch = CallSitePatch { name: "lpt_lock_and_wake", rva: 0x43C_3B41, expected: [0xE8, 0xFA, 0x7A, 0xAD, 0x00] };
 const SITE_WAKE: CallSitePatch = CallSitePatch { name: "lpt_defer_wake", rva: 0x43C_407A, expected: [0xE8, 0xB1, 0x18, 0xC4, 0xFB] };
 const SITE_POP_LOCK: CallSitePatch = CallSitePatch { name: "lpt_worker_lock_and_pick", rva: 0x43C_42AC, expected: [0xE8, 0x8F, 0x73, 0xAD, 0x00] };
+/// The unlock behind it: only its target is used (`fit_context`).
+const SITE_POP_UNLOCK: CallSitePatch = CallSitePatch { name: "lpt_worker_unlock", rva: 0x43C_42DC, expected: [0xE8, 0x4F, 0x73, 0xAD, 0x00] };
 const SITE_EXEC: CallSitePatch = CallSitePatch { name: "lpt_exec_task", rva: 0x43C_430F, expected: [0xE8, 0x5C, 0x00, 0x00, 0x00] };
 // After unlocking the queue, only a NULL pop branches to the worker's
 // done event. The call returns to the run flag check before park or exit.
@@ -4185,6 +4256,223 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
     }
     res
+}
+
+/// A task that waits in the ring, for [`fit_choice`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Waiting {
+    /// Its number in the frame: the ring's order is the scheduler's.
+    number: u32,
+    /// It needs a second context.
+    beside: bool,
+}
+
+/// What a worker may do with the others' tasks as they are ([`fit_choice`]).
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    /// Second contexts nobody has.
+    free: u32,
+    /// Whether one more worker may be in a task taken before an earlier one of the frame, and one more with a second
+    /// context in a task taken before an earlier one that needs a context as well.
+    ahead: bool,
+    pass: bool,
+}
+
+/// A task to take: its place behind the ring's head, and what it is taken before (see [`Room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Fit {
+    at: usize,
+    ahead: bool,
+    passes: bool,
+}
+
+/// Which of the waiting tasks a worker takes, in the order the scheduler left them: the first it may take. `None`: it waits.
+///
+/// Any task may wait inside for one that comes before it in the frame. That ends well whatever the ring's order is, for two
+/// workers are always kept for the earliest task there is (`ahead`), and a context for the earliest one that needs a context
+/// (`pass`). If all stood, the earliest task not done would still be in the ring: whoever began it would go on. Of the two
+/// workers none can be in a task, for that was the earliest when it was taken; so they are here and want this one, and it
+/// can only be a context they stand for. But one of those is with a task that was the earliest to need one, so before this.
+fn fit_choice(waiting: &[Waiting], room: Room) -> Option<Fit> {
+    let earliest = waiting.iter().map(|w| w.number).min();
+    let first = waiting.iter().filter(|w| w.beside).map(|w| w.number).min();
+    waiting.iter().enumerate().find_map(|(at, w)| {
+        let fit = Fit { at, ahead: earliest != Some(w.number), passes: w.beside && first != Some(w.number) };
+        let may = (room.ahead || !fit.ahead) && (!w.beside || room.free > 0 && (room.pass || !fit.passes));
+        may.then_some(fit)
+    })
+}
+
+/// Whether a phase in the ring needs a second context. The split's parts count as the phase they are cut from.
+///
+/// # Safety
+/// `phase` is 0 or a live `RagePhase`.
+unsafe fn needs_second_context(b: &crate::beside::Beside, base: usize, phase: usize) -> bool {
+    if phase == 0 {
+        return false;
+    }
+    if [&PART_A2_PHASE, &PART_B_PHASE, &PART_C_PHASE].iter().any(|part| part.addr() == phase) {
+        return b.needs(0x015B_4AA0);
+    }
+    if phase == P11_B_PHASE.addr() {
+        return b.needs(0x0125_8AD0);
+    }
+    // SAFETY: the caller's.
+    b.needs(unsafe { ((phase + 0x08) as *const usize).read() }.wrapping_sub(base))
+}
+
+/// How many workers are in a task they took ahead, and with a context past another task that needs one ([`Room`]), and
+/// whether this one is.
+static TOOK_AHEAD: AtomicU32 = AtomicU32::new(0);
+static TOOK_PAST: AtomicU32 = AtomicU32::new(0);
+thread_local! {
+    static TLS_TOOK: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+}
+
+/// The title's worker calls the ring's lock with its element of the table of recording threads in r15, and reads its second
+/// context there once it has the task (as Hustler found).
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[unsafe(naked)]
+extern "system" fn worker_pop_site(mutex: usize) -> usize {
+    core::arch::naked_asm!("mov rdx, r15", "jmp {take}", take = sym worker_pop)
+}
+
+/// In place of the worker's lock of the ring: the scheduler's pick, then a second context for a task that needs one.
+extern "system" fn worker_pop(mutex: usize, seat: usize) -> usize {
+    let beside = crate::beside::get();
+    if let Some(b) = beside {
+        // Its last task is done.
+        // SAFETY: the calling worker's own element.
+        unsafe { b.take_back(seat) };
+        let (ahead, passes) = TLS_TOOK.replace((false, false));
+        TOOK_AHEAD.fetch_sub(ahead.into(), Ordering::AcqRel);
+        TOOK_PAST.fetch_sub(passes.into(), Ordering::AcqRel);
+    }
+    let locked = lpt_worker_lock_and_pick(mutex);
+    match beside {
+        // SAFETY: the ring's lock is held, and the element is the worker's own.
+        Some(b) => unsafe { fit_context(b, mutex, seat, locked) },
+        None => locked,
+    }
+}
+
+/// Puts a task in front that this worker can take now, and lends it a second context if that needs one. While there is none
+/// it leaves the ring to the others in between. The caller goes on with the ring locked, as the title expects.
+///
+/// # Safety
+/// The calling worker holds the ring's lock `mutex`, and `seat` is its element of the title's table, without a second context.
+unsafe fn fit_context(b: &crate::beside::Beside, mutex: usize, seat: usize, mut locked: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: the ring's lock functions, whose calls were compared when the hooks went in.
+    let [lock, unlock] = unsafe {
+        std::mem::transmute::<[usize; 2], [extern "system" fn(usize) -> usize; 2]>([base + 0x4E9_B640, base + 0x4E9_B630])
+    };
+    crate::beside::took(None);
+    let mut since: Option<std::time::Instant> = None;
+    let mut looks = 0u32;
+    loop {
+        // SAFETY: the ring is locked, and its tasks and their phases are live until a worker is done with them.
+        unsafe {
+            let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+            let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+            let ring = (base + 0x9C3_BA30) as *mut usize;
+            let slot = |j: usize| ring.add((read_idx + 1 + j) & 127);
+            let mut waiting = [Waiting::default(); 128];
+            let mut n = 0;
+            while n < count.min(128) {
+                let task = slot(n).read();
+                if task == 0 {
+                    break;
+                }
+                let phase = (task as *const usize).read();
+                waiting[n] = Waiting {
+                    number: ((task + TASK_NUMBER) as *const u32).read(),
+                    beside: needs_second_context(b, base, phase),
+                };
+                n += 1;
+            }
+            // Nothing, or the end of the wave: the worker stands by.
+            if n == 0 {
+                break;
+            }
+            let room = Room {
+                free: b.free(),
+                ahead: TOOK_AHEAD.load(Ordering::Acquire) + 2 < LPT_THREADS.load(Ordering::Relaxed),
+                pass: TOOK_PAST.load(Ordering::Acquire) + 1 < b.contexts(),
+            };
+            if let Some(Fit { at, ahead, passes }) = fit_choice(&waiting[..n], room) {
+                TOOK_AHEAD.fetch_add(ahead.into(), Ordering::AcqRel);
+                TOOK_PAST.fetch_add(passes.into(), Ordering::AcqRel);
+                TLS_TOOK.set((ahead, passes));
+                if at > 0 {
+                    let task = slot(at).read();
+                    for k in (0..at).rev() {
+                        slot(k + 1).write(slot(k).read());
+                    }
+                    slot(0).write(task);
+                    // The bound was of what stood behind the old head.
+                    SEGMENT_BOUND.store(0, Ordering::Relaxed);
+                }
+                let taken = waiting[at];
+                if taken.beside {
+                    let lent = b.lend(seat);
+                    debug_assert!(lent, "contexts are lent under the ring's lock only");
+                    crate::beside::LENT.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    crate::beside::took(Some(taken.number));
+                }
+                break;
+            }
+        }
+        since.get_or_insert_with(std::time::Instant::now);
+        unlock(mutex);
+        looks += 1;
+        if looks < 64 {
+            (0..32).for_each(|_| std::hint::spin_loop());
+        } else {
+            std::thread::yield_now();
+        }
+        locked = lock(mutex);
+    }
+    if let Some(since) = since {
+        crate::beside::WAITED_US.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+    locked
+}
+
+/// Where a task has its number in the frame (32 bits).
+const TASK_NUMBER: usize = 0x2C;
+
+/// Lets compute work go beside the drawing with more recording threads than the title's (`LARP_SUBRENDER_BESIDE`), if every
+/// hook it needs is in place. The title's switch for it goes on last. Call when all of them are, before the title runs.
+pub fn compute_beside(base: usize) {
+    if !crate::beside::wanted() {
+        return;
+    }
+    let Some(live) = LIVE.get() else {
+        tracing::info!("compute work beside the drawing: the title keeps its own threads and contexts");
+        return;
+    };
+    let threads = LPT_THREADS.load(Ordering::Relaxed) as usize;
+    let s = live.table;
+    let placed = || -> Result<u32, String> {
+        if threads <= BUILT || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) || !crate::hooks::phase_hook_placed() {
+            return Err("a hook it needs is not in place".into());
+        }
+        // SAFETY: the table is for this exact image, mapped at `base`, and no title code runs yet; what is replaced is compared.
+        unsafe {
+            verify_call_sites(base, &[SITE_POP_UNLOCK])?;
+            let contexts = crate::beside::install(&s.beside, base, threads)?;
+            let mut off = s.async_compute.old.to_vec();
+            *off.last_mut().expect("an instruction") = 0;
+            larp_loader::patch(base + s.async_compute.rva, &off, s.async_compute.old).map_err(|e| format!("the title's switch: {e}"))?;
+            Ok(contexts)
+        }
+    };
+    match placed() {
+        Ok(contexts) => tracing::info!(threads, contexts, "compute work beside the drawing: on, contexts are lent to the tasks that need one (LARP_SUBRENDER_BESIDE)"),
+        Err(e) => tracing::warn!("compute work beside the drawing: off: {e}"),
+    }
 }
 
 fn lighting_boost_enabled() -> bool {
@@ -6315,7 +6603,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         }
 
         if lpt_wave_ok {
-            match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick as *const () as usize))]) {
+            match install_sites(base, &[(SITE_POP_LOCK, call(worker_pop_site as *const () as usize))]) {
                 Ok(()) => CREDIT_HOOKS_READY.store(true, Ordering::Release),
                 Err(e) => tracing::warn!("subrender LPT: worker pop-lock hook not placed: {e}"),
             }

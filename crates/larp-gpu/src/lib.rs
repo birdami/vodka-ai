@@ -68,6 +68,7 @@ pub mod xefg;
 mod fgcar;
 mod fsrfg;
 mod cache_gc;
+mod cacheahead;
 pub mod capture;
 pub mod color_filter;
 pub mod console;
