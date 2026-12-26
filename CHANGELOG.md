@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Smoother with DLSS or FSR frame generation.** While it runs, NVIDIA's background shader work stops if Windows Developer Mode is on. On processors with 16 threads or more, the game's own threads also prepare the drawing work instead of extra ones it had to wait for. RTX 3070 8 GB, Ryzen 7 5800X3D, Series S, 1440p, DLSS Balanced, frame generation 2x, four drives each: 13 instead of 41 slow frames (over 50 ms) a minute, 1% low 19.2 instead of 16.4 real FPS, average 27.5 instead of 27.9. Nothing changes without frame generation. `LARP_DEFER_LISTS=1` and `LARP_D3D12_BG_MODE=default` bring the old way back.
+
 ## 1.1.2 Beta 3 - A memory fix for AMD and fewer crashes with DLSS frame generation
 
 - **AMD cards no longer fill their video memory within a minute.** The crash protection from Beta 1 kept freed memory for good, up to 20 GB. **Sinkleberg** found and fixed the cause ([#358](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/358)). The protection is off until AMD players confirm it, `LARP_HOLD_FREED=1` turns it on. Reported by **RandonBLu** ([#298](https://git.gtahub.st/ClemEsBot1/vodka-continued/issues/298)), **branson** ([#370](https://git.gtahub.st/ClemEsBot1/vodka-continued/issues/370)) and **some1sm**.

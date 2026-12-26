@@ -4117,17 +4117,58 @@ fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
     }
 }
 
+fn set_background_mode(host: &Host, mode: D3D12_BACKGROUND_PROCESSING_MODE) -> windows::core::Result<()> {
+    host.device.cast::<ID3D12Device6>().and_then(|device| {
+        // SAFETY: a live device, no completion event or output pointer.
+        unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
+    })
+}
+
+/// Whether [`sync_background_mode`] decides: an NVIDIA card, nothing asked
+/// for, and the title's pipeline jobs have drained.
+static BG_FOLLOWS_FG: AtomicBool = AtomicBool::new(false);
+/// Whether [`sync_background_mode`] has stopped the work. Held over both calls
+/// to the driver: [`background_action`] would allow the work again.
+static BG_STOPPED: Mutex<bool> = Mutex::new(false);
+
+/// NVIDIA's driver recompiles shaders in the background while the game runs.
+/// It can free one that is still bound (`nvwgf2umx.dll+0xfd8ab9`, 0xC0000409;
+/// reported with frame generation on) and takes about three processor
+/// threads, which makes the real frames between generated ones uneven. So
+/// that work stops while a generator runs. Without one it stays: its shaders
+/// are worth a few percent where the card is the limit. Called every frame.
+pub(crate) fn sync_background_mode() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if !BG_FOLLOWS_FG.load(Ordering::Relaxed) {
+        return;
+    }
+    let stop = crate::dlssfg::generated_each() != 0;
+    if ASKED.swap(stop, Ordering::Relaxed) == stop {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let mode = if stop { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK } else { D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED };
+    let mut stopped = BG_STOPPED.lock().unwrap_or_else(|e| e.into_inner());
+    match set_background_mode(host, mode) {
+        Ok(()) => {
+            *stopped = stop;
+            tracing::info!(stopped = stop, "NVIDIA background shader work follows frame generation");
+        }
+        Err(error) => {
+            BG_FOLLOWS_FG.store(false, Ordering::Relaxed);
+            tracing::info!(hresult = ?error.code(), "NVIDIA background shader work stays on: stopping it requires Windows Developer Mode");
+        }
+    }
+}
+
 /// Apply the optional driver override only after the title's pipeline jobs drain.
 pub(crate) fn apply_background_mode(host: &Host) {
     static APPLY: std::sync::Once = std::sync::Once::new();
     APPLY.call_once(|| {
         let value = std::env::var("LARP_D3D12_BG_MODE").unwrap_or_default();
+        BG_FOLLOWS_FG.store(value.trim().is_empty() && crate::vendor::nvidia(), Ordering::Relaxed);
         let Some(mode) = parse_bg_mode(&value) else { return };
-        let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
-            // SAFETY: a live device, no completion event or output pointer.
-            unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
-        });
-        match result {
+        match set_background_mode(host, mode) {
             Ok(()) => tracing::info!(mode = %value, "D3D12 background processing mode applied"),
             Err(error) => tracing::info!(
                 mode = %value,
@@ -4147,6 +4188,7 @@ pub(crate) fn apply_background_mode(host: &Host) {
 /// `commit` tells the driver that it has measured enough and may finish its
 /// shader work, `discard` that what it measured so far no longer counts. Made
 /// in the world, at most every 10 s; the driver may measure again in between.
+/// Not while the work is stopped ([`sync_background_mode`]).
 pub(crate) fn background_action() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static ACTION: OnceLock<Option<D3D12_MEASUREMENTS_ACTION>> = OnceLock::new();
@@ -4160,6 +4202,10 @@ pub(crate) fn background_action() {
         return;
     }
     let Some(host) = host() else { return };
+    let stopped = BG_STOPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if *stopped {
+        return;
+    }
     let mut further = windows::core::BOOL(0);
     let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
         // SAFETY: a live device, no completion event, and a value of ours for the answer.
