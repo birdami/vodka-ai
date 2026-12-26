@@ -80,6 +80,21 @@ const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 /// free after the world loaded. In 4 MiB heaps: 39 heaps holding 15-38 MB
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
 pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
+/// Smaller fixed-tile heap on <10 GiB cards so sparse 64 KiB RT slab tiles
+/// cannot pin 4 MiB heaps when only a few tiles survive (still fits 1 MiB
+/// `POOL_CHUNK` and 16 × 64 KiB tiles).
+const TIGHT_FIXED_TILE_HEAP: u64 = 1 << 20;
+
+fn fixed_tile_heap_size() -> u64 {
+    if crate::host::host().is_some_and(|h| {
+        let d = h.adapter_memory();
+        d != 0 && d < SMALL_CARD
+    }) {
+        TIGHT_FIXED_TILE_HEAP
+    } else {
+        FIXED_TILE_HEAP
+    }
+}
 
 /// Small geometry chunks and heaps: on a card under [`MID_CARD`], or one with
 /// a tight budget. Latched with the chunk size in pieces.
@@ -188,7 +203,7 @@ fn selected_heap_size_with(
     geometry: impl FnOnce() -> (u64, bool),
 ) -> u64 {
     match kind {
-        Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::CardTilesFixed => fixed_tile_heap_size(),
         Kind::CardGeometryTiles => {
             let (chunk, tight) = geometry();
             geometry_heap_size(chunk, tight)
@@ -1888,7 +1903,7 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
 
 fn fixed_kind_with(kind: Kind, pool: crate::hostmem::Pool, len: u64, geometry_chunk: impl FnOnce() -> u64) -> Kind {
     match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= fixed_tile_heap_size() => {
             Kind::CardTilesFixed
         }
         Kind::Card if matches!(pool, crate::hostmem::Pool::Geometry) && len == geometry_chunk() => {
