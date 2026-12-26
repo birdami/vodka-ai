@@ -428,6 +428,16 @@ pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
     RESET_AFTER.store(s.reset.after, Release);
 }
 
+/// Lower priority before releasing the layout. Placed resources and
+/// queued tile mappings can keep its heaps alive long after a cut.
+fn demote_retired(retired: &[Layout], device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+    for layout in retired {
+        for heap in &layout.heaps {
+            crate::residency::heap_priority(device, heap, false);
+        }
+    }
+}
+
 /// Also run without another placement request. A bare free is invisible to
 /// regions, so only observed cuts and new placements can retire layouts.
 pub(crate) fn trim_layouts() {
@@ -441,7 +451,9 @@ pub(crate) fn trim_layouts() {
     s.prune(placement, &ranges, crate::frame::current(), let_go(), &mut retired);
     RESET_AFTER.store(s.reset.after, Release);
     drop(g);
-    drop(retired);
+    if !retired.is_empty() && let Some(host) = crate::host::host() {
+        demote_retired(&retired, &host.device);
+    }
 }
 
 // Since the start.
@@ -643,6 +655,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             // Release the old heaps before budgeting a new layout. Recheck
             // the reservation and owner after dropping and retaking STATE.
             drop(g);
+            demote_retired(&retired, &crate::host::host()?.device);
             retired.clear();
             g = state();
             continue;
@@ -656,7 +669,21 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
             return None;
         }
         match result {
-            Ok(layout) => s.publish(layout),
+            Ok(layout) => {
+                // HIGH prevents persistent target eviction (#4650), except
+                // near the card budget (#379). Register only published heaps.
+                let device = &crate::host::host()?.device;
+                for heap in &layout.heaps {
+                    crate::residency::heap_priority(device, heap, true);
+                }
+                s.publish(layout);
+                // Include the newly allocated bytes before promoting anything.
+                // Recheck the member and reservation on return, as after a cut.
+                drop(g);
+                crate::residency::alias_pressure(crate::cardmem::fresh_figures(), false);
+                g = state();
+                continue;
+            }
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
                 return None;
@@ -667,7 +694,6 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
                 return None;
             }
         }
-        break s;
     };
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
     let Some(place) = layout.places.get(&address) else {
@@ -1348,14 +1374,6 @@ fn try_layout(
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        // larpcity #3789 / #4650: the pool's members are the title's render targets and
-        // depth buffers. Left at WDDM's default priority on cards under 10 GiB, this heap
-        // (about 0.5 GiB) is the first thing the system moves to PC memory when a new heap
-        // needs room, and the wait for the card then stays at ~100 ms a frame (#4650:
-        // 25.9 -> 7.7 fps without it, 26.5 -> 18-20 fps with it). Keep it at HIGH, as
-        // LarpCity does since v1.3.1-rc.2 (`LARP_RESIDENCY_ALIAS_POOL`, default on, `0`
-        // turns it off).
-        crate::residency::heap_priority(&host.device, &heap, true);
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -2099,6 +2117,36 @@ mod reset_tests {
             object, placement: 1, layout: Some(id), end: PAGE,
             desc: buffer_desc(PAGE as u64), casts: Box::default(),
         }
+    }
+
+    #[test]
+    fn alias_residency_demotes_on_prune_before_drop() -> windows::core::Result<()> {
+        const CHILD: &str = "TEST_ALIAS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for enabled in ["1", "0"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "poolheap::reset_tests::alias_residency_demotes_on_prune_before_drop"])
+                    .env(CHILD, "1")
+                    .env("LARP_RESIDENCY_ALIAS_POOL", enabled)
+                    .output().unwrap();
+                let out = String::from_utf8_lossy(&result.stdout);
+                assert!(result.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&result.stderr));
+            }
+            return Ok(());
+        }
+        crate::residency::tests::check_alias_priorities(|device, heap| {
+            let mut s = State::default();
+            let mut l = layout(7, 1);
+            l.heaps.push(heap.clone());
+            s.layouts.push(l);
+            let mut retired = Vec::new();
+            s.prune(1, &[], 10, true, &mut retired);
+            assert_eq!(retired.len(), 1);
+            demote_retired(&retired, device);
+            // Exercise the Drop fallback without initializing a gameplay device.
+            assert!(!crate::residency::heap_priority(device, heap, false));
+            retired[0].heaps.clear();
+        })
     }
 
     #[test]
