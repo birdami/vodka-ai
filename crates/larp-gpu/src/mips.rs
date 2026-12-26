@@ -156,9 +156,10 @@
 //!
 //! **The limit.** The kept textures are a cache of the card's budget
 //! (`crate::cardmem`): they use the base target, without FG burst room. While the
-//! card's use is far under the target nothing is dropped, and the host
-//! textures' heaps grow as they fill (`crate::texheap`). Near it they stop
-//! growing, and the kept side is dropped least recently kept first until
+//! card's use is far under the target only the cache ceiling applies. On
+//! small cards with no pressure the default ceiling can use spare room in
+//! the texture heaps (see [`kept_room`]). Near the target new textures
+//! try the existing heaps first. The kept side is dropped oldest first until
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
@@ -172,10 +173,10 @@
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
 //! kept after). Looked at where a texture is kept or a submission is sent
-//! ([`submission`]), once a frame and again when the shared card sample
-//! changed within a long one. The bytes dropped count as free until their
-//! textures can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
-//! counts as before.
+//! ([`submission`]), once a frame and again when the shared card sample or
+//! pressure level changes. Pending drops count toward the reserve only.
+//! Nothing a user holds is dropped. The title's pool count never holds a
+//! kept texture: the release counts as before.
 //!
 //! **Loaded handles.** A third kind beside the two above: a loaded
 //! texture's (one whose place constructor is `tex_init_loaded_q`, replaced
@@ -2821,8 +2822,8 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame and the shared card sample [`Store::trim`] last went by.
-    looked: Option<(u64, u64)>,
+    /// Frame, shared card sample and pressure level at the last trim.
+    looked: Option<(u64, u64, u32)>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -2932,57 +2933,72 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The limit holds until the frame or the shared card sample
+    /// is kept. The limit holds until the frame, sample or pressure level
     /// changes. It is enforced at every keep because a frame can release
     /// tens of textures.
     fn trim(&mut self, frame: u64, sample: u64, retire: impl FnMut(Arc<Hosted>)) {
         if self.kept.is_empty() {
             return;
         }
-        self.trim_at(frame, sample, retire, crate::cardmem::sampled_figures);
+        let look = (frame, sample, crate::cardmem::pressure_level());
+        self.trim_at(look, kept_cap(), retire, crate::cardmem::sampled_figures, kept_holes);
     }
 
-    /// [`Store::trim`] at `frame`, with `sample` the shared look's id now.
-    /// `read` gives the figures and the id they were taken under, which may
-    /// be newer than `sample`.
+    /// The shared sample returned by `read` may be newer than the one in
+    /// `look`. Pressure can also change after the frame's sample was taken.
     fn trim_at(
         &mut self,
-        frame: u64,
-        sample: u64,
+        look: (u64, u64, u32),
+        cap: Option<u64>,
         retire: impl FnMut(Arc<Hosted>),
         read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>),
+        holes: impl FnOnce() -> Option<KeptHoles>,
     ) {
-        if self.looked == Some((frame, sample)) {
+        let (frame, _, level) = look;
+        if self.looked == Some(look) {
             self.trim_to_limit(frame, 0, retire);
             return;
         }
         let (sample, figures) = read();
-        self.looked = Some((frame, sample));
+        self.looked = Some((frame, sample, level));
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some((limit, asked)) = kept_budget(figures, kept_cap()) else {
+        let Some((limit, asked)) = kept_budget(figures, cap) else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame, 0, retire);
             return;
         };
         self.limit = limit;
-        self.trim_for_budget(frame, asked, retire, kept_holes);
+        self.trim_for_budget(frame, asked, kept_room(figures, level, cap), retire, holes);
     }
 
     fn trim_for_budget(
         &mut self,
         frame: u64,
         asked: u64,
+        room: u64,
         retire: impl FnMut(Arc<Hosted>),
-        holes: impl FnOnce() -> Option<u64>,
+        holes: impl FnOnce() -> Option<KeptHoles>,
     ) {
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let excess = self.kept_bytes.saturating_sub(self.limit);
         // A cap eviction can free its heap space immediately. Sample holes
         // before dropping anything, then credit each eviction just once.
-        let short = if self.limit != 0 && !self.kept.is_empty() && asked.saturating_sub(going) > excess {
-            holes().map_or(0, |free| kept_deficit(asked, going, free))
+        let check = room != 0 || asked.saturating_sub(going) > excess;
+        let short = if self.limit != 0 && !self.kept.is_empty() && check {
+            match holes() {
+                None => 0,
+                Some(KeptHoles::Disabled) => asked.saturating_sub(going),
+                Some(KeptHoles::Measured { free, block }) => {
+                    if room > block {
+                        let backed = kept_capacity(self.kept_bytes, free, asked, block);
+                        let extra = backed.saturating_sub(self.limit).min(room - block);
+                        self.limit = (self.limit + extra).min(MAX_KEPT);
+                    }
+                    kept_deficit(asked, going, free)
+                }
+            }
         } else {
             0
         };
@@ -3050,15 +3066,26 @@ fn credits_holes(_dedicated: u64, setting: Option<&str>) -> bool {
     }
 }
 
-fn kept_holes() -> Option<u64> {
+fn hole_credit_enabled() -> bool {
     static CREDIT: OnceLock<Option<String>> = OnceLock::new();
     let setting = CREDIT.get_or_init(|| std::env::var("LARP_KEPT_HOLES_CREDIT").ok());
     let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
-    if !credits_holes(dedicated, setting.as_deref()) {
-        return Some(0);
+    credits_holes(dedicated, setting.as_deref())
+}
+
+// A full heap can still back some of the current cache. Opting out of
+// hole credit must instead enforce the base limit and the full deficit.
+enum KeptHoles {
+    Disabled,
+    Measured { free: u64, block: u64 },
+}
+
+fn kept_holes() -> Option<KeptHoles> {
+    if !hole_credit_enabled() {
+        return Some(KeptHoles::Disabled);
     }
     let [heaps, taken] = crate::texheap::bytes()?;
-    Some(heaps.saturating_sub(taken))
+    Some(KeptHoles::Measured { free: heaps.saturating_sub(taken), block: crate::texheap::block() })
 }
 
 fn kept_deficit(asked: u64, going: u64, holes: u64) -> u64 {
@@ -3076,9 +3103,30 @@ fn kept_budget(figures: Option<crate::cardmem::Figures>, cap: Option<u64>) -> Op
     Some((kept_limit(target, cap), asked))
 }
 
+const MAX_KEPT: u64 = 512 << 20;
+
+/// D3D12MA's taken bytes already include the kept textures. Reconstruct
+/// total capacity before leaving the requested holes and one spare block.
+/// A pending drop is no longer kept and does not count until actually free.
+fn kept_capacity(kept: u64, free: u64, asked: u64, block: u64) -> u64 {
+    kept.saturating_add(free).saturating_sub(asked).saturating_sub(block)
+}
+
+/// Existing heaps are already charged to the card, so use the same margin
+/// as kept_budget, not FG burst room. Leave a block of this headroom for
+/// a pool that cannot use the holes. New allocations still use may_grow.
+fn kept_room(figures: Option<crate::cardmem::Figures>, level: u32, cap: Option<u64>) -> u64 {
+    match figures {
+        Some(f) if f.budget <= 8 << 30 && level == 0 && cap.is_none() => {
+            f.base_target().saturating_sub(f.used)
+        }
+        _ => 0,
+    }
+}
+
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, MAX_KEPT))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -3169,8 +3217,9 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // for nothing. So while the pools' free space is past their slack
 // (`crate::texheap::compaction_wanted`), the textures of the heaps that hold
 // least (at most half their size, `crate::texheap::sparse`) are moved into
-// the free space of fuller heaps, a few each frame: kept ones
-// (`Store::kept`) are dropped, shown ones copied on the card into a texture
+// the free space of fuller heaps, a few each frame. Preventive passes can
+// skip heaps containing kept textures on a small card with room. Otherwise
+// kept ones are dropped, shown ones copied on the card into a texture
 // placed there (`crate::texheap::relocate`, never a new heap) which the
 // handles showing them show from then on, as a change's texture is (the
 // copy and the exchange are one with a change's: [`exchange`],
@@ -3279,9 +3328,16 @@ struct Pressure {
     at_budget: bool,
 }
 
+impl Pressure {
+    fn is_calm(self) -> bool {
+        self.level == 0 && !self.over_target && !self.at_budget
+    }
+}
+
 struct SparseHeaps {
     ids: Vec<u64>,
     page: usize,
+    preserve_kept: bool,
     // Indexed by candidate rank. Changes whenever a piece in that
     // candidate's pool is allocated, moved or actually returned.
     revisions: [u64; COMPACT_HEAPS],
@@ -3319,7 +3375,29 @@ fn sparse_heaps() -> Option<SparseHeaps> {
         over_target: card_over,
         at_budget: figures.is_some_and(|(f, _)| f.budget != 0 && f.used >= f.budget),
     };
-    Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
+    let preserve_kept = !always
+        && preserve_sparse_kept(
+            figures.map(|(f, _)| f), pressure, kept_cap(), kept_bytes(), pooled.saturating_sub(taken),
+        )
+        && hole_credit_enabled();
+    Some(SparseHeaps { ids, page: page as usize, preserve_kept, revisions, pressure })
+}
+
+/// A pass over the FG target can need to reclaim a whole heap before the
+/// streaming level rises. Only preventive passes may skip kept heaps, and
+/// only with spare capacity in the movable pools themselves.
+fn preserve_sparse_kept(
+    card: Option<crate::cardmem::Figures>,
+    pressure: Pressure,
+    cap: Option<u64>,
+    kept: u64,
+    movable_free: u64,
+) -> bool {
+    let block = crate::texheap::block();
+    pressure.is_calm() && kept_room(card, pressure.level, cap) > block
+        && kept_budget(card, cap).is_some_and(|(base, asked)| {
+            kept_capacity(kept, movable_free, asked, block) > kept.max(base)
+        })
 }
 
 /// Arkenoz's VODKA #1008 moves the scan earlier. Only crossing the actual
@@ -5516,10 +5594,16 @@ mod row_tests {
 #[cfg(test)]
 mod kept_limit_tests {
     use super::{
-        AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, credits_holes,
-        kept_budget, kept_cap, kept_deficit, kept_limit, try_trim,
+        AtomicU64, CompactionMode, KeptHoles, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, credits_holes,
+        kept_budget, kept_deficit, kept_limit, kept_room, try_trim,
     };
     use crate::cardmem::{Figures, TEST_GENERATED_EACH, compaction_threshold_for};
+
+    // Use the reported allocator size even without a device. Before the
+    // first allocation texheap::block() would return the 64 MiB fallback.
+    fn holes(free: u64) -> Option<KeptHoles> {
+        Some(KeptHoles::Measured { free, block: 32 << 20 })
+    }
 
     /// Seeds a kept texture without a device: the tested path only reads the
     /// store's byte count and the hosted reference.
@@ -5535,6 +5619,241 @@ mod kept_limit_tests {
         });
         store.kept.insert(tick, name);
         store.kept_bytes += bytes;
+    }
+
+    #[test]
+    fn kept_capacity_is_stable_as_allocations_fill_holes() {
+        // 1200 MiB committed, 700 MiB in other allocations. Moving an
+        // existing shown texture to kept does not change the holes at all.
+        let base = 290 << 20;
+        let measured = |free| Some(KeptHoles::Measured { free, block: 64 << 20 });
+        let mut store = super::Store::default();
+        for kept in [16, 270, 290, 370, 420, 436] {
+            let bytes = kept << 20;
+            let added = bytes - store.kept_bytes;
+            keep(&mut store, kept, added);
+            store.limit = base;
+            store.trim_for_budget(1, 0, 1024 << 20, drop, || measured((500 << 20) - bytes));
+            assert_eq!(store.limit, 436 << 20, "kept {kept} MiB");
+            assert_eq!(store.kept_bytes, bytes);
+            assert!(store.going.is_empty());
+        }
+        keep(&mut store, 437, 1 << 20);
+        store.limit = base;
+        store.trim_for_budget(2, 0, 1024 << 20, drop, || measured(64 << 20));
+        assert_eq!(store.limit, 437 << 20);
+        assert!(store.going.is_empty());
+    }
+
+    #[test]
+    fn busy_street_fg_2x_uses_committed_space_up_to_the_ordinary_margin() {
+        let f = Figures { budget: 7184 << 20, system: 7184 << 20, used: 6558 << 20 };
+        TEST_GENERATED_EACH.set(Some(1));
+        let (base, asked) = kept_budget(Some(f), None).unwrap();
+        assert_eq!(asked, 95 << 19); // 47.5 MiB
+        assert_eq!(f.target() - f.used, 35 << 19); // 17.5 MiB
+        let mut store = super::Store::default();
+        keep(&mut store, 1, 287 << 20);
+        store.trim_at((1, 1, 0), None, drop, || (1, Some(f)), || holes(223 << 20));
+        assert_eq!(store.limit, 861 << 19); // 430.5 MiB
+        assert!(store.limit > base + (140 << 20));
+        keep(&mut store, 2, 140 << 20);
+        store.trim_at((2, 2, 0), None, drop, || (2, Some(f)), || holes(83 << 20));
+        assert_eq!(store.limit, 861 << 19);
+        assert_eq!(store.kept_bytes, 427 << 20);
+        assert!(store.going.is_empty());
+        TEST_GENERATED_EACH.set(None);
+    }
+
+    #[test]
+    fn calm_eight_gb_reuse_survives_the_default_ceiling() {
+        // #305: FG 2x, 223 MiB free in texture heaps, 309 MiB across the layer.
+        // Cycle through 300 MiB in pieces close to the reported mean drop size.
+        const COUNT: u32 = 6400;
+        const BYTES: u64 = 48 << 10;
+        let f = Figures { budget: 7184 << 20, system: 7184 << 20, used: 6558 << 20 };
+        TEST_GENERATED_EACH.set(Some(1));
+        let mut store = super::Store::default();
+        for tick in 1..=COUNT {
+            keep(&mut store, u64::from(tick), BYTES);
+        }
+        for frame in 1..=3 {
+            store.trim_at((frame, frame, 0), None, drop, || (frame, Some(f)), || holes(223 << 20));
+            assert_eq!(store.limit, 887 << 19); // 443.5 MiB
+            for tick in 1..=COUNT {
+                let name = super::Name { path: 1, index: tick, first: 0 };
+                assert!(
+                    store.find(name, &[0; 14], 0).is_some(),
+                    "miss on frame {frame}, texture {tick}"
+                );
+                keep(&mut store, u64::from(tick), BYTES);
+                store.trim_at((frame, frame, 0), None, drop, || unreachable!(), || unreachable!());
+            }
+            assert!(store.going.is_empty());
+        }
+        // Entering FG burst room alone does not revoke the extra cache.
+        let in_burst = Figures { used: f.target() + 1, ..f };
+        store.trim_at((3, 4, 0), None, drop, || (4, Some(in_burst)), || holes(223 << 20));
+        assert_eq!(store.limit, (426 << 20) - 1);
+        assert!(store.going.is_empty());
+        let margin = Figures { used: f.base_target(), ..f };
+        store.trim_at((3, 5, 0), None, drop, || (5, Some(margin)), || holes(f.reserve()));
+        assert_eq!(store.limit, kept_limit(f.base_target(), None));
+        assert!(store.kept_bytes <= store.limit && !store.going.is_empty());
+        TEST_GENERATED_EACH.set(None);
+    }
+
+    #[test]
+    fn pending_drops_only_restore_capacity_when_the_allocator_reports_holes() {
+        let mut store = super::Store::default();
+        keep(&mut store, 1, 80 << 20);
+        keep(&mut store, 2, 290 << 20);
+        let (_, pending) = store.take_oldest(1).unwrap();
+        assert_eq!(store.kept_bytes, 290 << 20);
+        // 48 MiB asked plus one 32 MiB block. The pending 80 MiB
+        // covers a deficit but cannot pay for additional cache space.
+        let mut sample = |free| {
+            store.limit = 290 << 20;
+            store.trim_for_budget(1, 48 << 20, 1024 << 20, drop, || holes(free));
+            (store.limit, store.kept_bytes)
+        };
+        assert_eq!(sample(0), (290 << 20, 290 << 20));
+        assert_eq!(sample(130 << 20), (340 << 20, 290 << 20));
+        drop(pending);
+        // The going record outlives the allocation. Never add it again.
+        assert_eq!(sample(210 << 20), (420 << 20, 290 << 20));
+        assert_eq!(store.going.front().unwrap().2, 80 << 20);
+    }
+
+    #[test]
+    fn extra_kept_bytes_need_real_spare_texture_space_and_stay_bounded() {
+        let base = 290 << 20;
+        for (sample, room, expected) in [
+            (None, 1024, base),
+            (Some(KeptHoles::Disabled), 1024, base),
+            (holes(0), 1024, 368 << 20),
+            (holes(32 << 20), 1024, 400 << 20),
+            (holes(1024 << 20), 1024, 512 << 20),
+            (holes(u64::MAX), 1024, 512 << 20),
+            // A different pool can still need a new block even with
+            // ample aggregate holes. Leave room for one on the card.
+            (holes(1024 << 20), 32, base),
+            (holes(1024 << 20), 48, base + (16 << 20)),
+        ] {
+            let mut store = super::Store::default();
+            store.limit = base;
+            keep(&mut store, 1, 32 << 20);
+            keep(&mut store, 2, 78 << 20);
+            keep(&mut store, 3, base);
+            store.trim_for_budget(1, 0, room << 20, drop, || sample);
+            assert_eq!(store.limit, expected);
+            assert!(store.kept_bytes <= expected);
+        }
+    }
+
+    #[test]
+    fn pressure_rechecks_the_same_sample_and_retires_the_oldest_first() {
+        let f = Figures { budget: 7400 << 20, system: 24 << 30, used: 5778 << 20 };
+        let base = kept_limit(f.base_target(), None);
+        for level in 1..=4 {
+            let mut store = super::Store::default();
+            keep(&mut store, 1, 32 << 20);
+            keep(&mut store, 2, base);
+            store.trim_at((1, 1, 0), None, drop, || (1, Some(f)), || holes(340 << 20));
+            assert_eq!(store.kept.len(), 2);
+            store.trim_at((1, 1, level), None, drop, || (1, Some(f)), || unreachable!());
+            assert_eq!(store.limit, base);
+            assert_eq!(store.kept_bytes, base);
+            assert_eq!(store.kept.keys().copied().collect::<Vec<_>>(), [2]);
+            assert_eq!(store.going.front().unwrap().2, 32 << 20);
+        }
+    }
+
+    #[test]
+    fn six_and_eight_gb_cards_revoke_extra_room_at_the_ordinary_margin() {
+        for budget in [5226 << 20, 7184 << 20, 8 << 30] {
+            for generated in [0, 1, 2] {
+                TEST_GENERATED_EACH.set(Some(generated));
+                let f = Figures { budget, system: budget, used: 0 };
+                assert!(kept_room(Some(f), 0, None) > 0);
+                let target = f.base_target();
+                let base = kept_limit(target, None);
+                for used in [target, target + 1, budget, budget + 1, u64::MAX] {
+                    let card = Some(Figures { used, ..f });
+                    for level in 0..=4 {
+                        assert_eq!(kept_room(card, level, None), 0);
+                    }
+                    let mut store = super::Store::default();
+                    keep(&mut store, 1, 32 << 20);
+                    keep(&mut store, 2, base);
+                    store.trim_at((1, 1, 0), None, drop, || (1, Some(f)), || holes(budget));
+                    assert!(store.limit > base);
+                    store.trim_at((1, 2, 0), None, drop, || (2, card), || holes(budget));
+                    assert_eq!(store.limit, base);
+                    assert!(store.kept_bytes <= base);
+                }
+                let mut store = super::Store::default();
+                keep(&mut store, 1, 128 << 20);
+                let full = Figures { used: budget, ..f };
+                store.trim_at((1, 1, 0), None, drop, || (1, Some(full)), || holes(0));
+                assert!(store.kept.is_empty());
+                TEST_GENERATED_EACH.set(None);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_preservation_needs_spare_movable_space_and_a_calm_card() {
+        let budget = 7184 << 20;
+        let f = Figures { budget, system: budget, used: 6558 << 20 };
+        TEST_GENERATED_EACH.set(Some(1));
+        let (base, asked) = kept_budget(Some(f), None).unwrap();
+        let reserved = asked + crate::texheap::block();
+        let preserve = |card: Figures, level, cap, free| {
+            let pressure = super::Pressure {
+                level,
+                over_target: compaction_pressure(Some((card, 0)), false).unwrap(),
+                at_budget: card.used >= card.budget,
+            };
+            super::preserve_sparse_kept(Some(card), pressure, cap, base, free)
+        };
+        assert!(!preserve(f, 0, None, reserved));
+        assert!(preserve(f, 0, None, reserved + 1));
+        let calm = super::Pressure::default();
+        assert!(!super::preserve_sparse_kept(Some(f), calm, None, base - 1, reserved + 1));
+        assert!(!super::preserve_sparse_kept(Some(f), calm, None, base + 1, reserved));
+        assert!(super::preserve_sparse_kept(Some(f), calm, None, 287 << 20, 223 << 20));
+        assert!(!preserve(f, 0, Some(512 << 20), reserved + 1));
+        for level in 1..=4 {
+            assert!(!preserve(f, level, None, budget));
+        }
+        assert!(preserve(Figures { used: f.target(), ..f }, 0, None, budget));
+        // The compaction pass is already under pressure even at level 0.
+        let over = Figures { used: f.target() + 1, ..f };
+        assert!(kept_room(Some(over), 0, None) > 0);
+        assert!(!preserve(over, 0, None, budget));
+        for used in [f.base_target() - crate::texheap::block(), f.base_target(), budget] {
+            assert!(!preserve(Figures { used, ..f }, 0, None, budget));
+        }
+        assert!(!preserve(Figures { used: budget + 1, ..f }, 0, None, budget));
+        TEST_GENERATED_EACH.set(None);
+    }
+
+    #[test]
+    fn large_cards_and_launch_caps_keep_the_original_policy() {
+        let card = |budget| Some(Figures { budget, system: budget, used: 5 << 30 });
+        for budget in [(8 << 30) + 1, 10 << 30, 12 << 30, 16 << 30, 24 << 30] {
+            assert_eq!(kept_room(card(budget), 0, None), 0);
+        }
+        for cap in [0, 128 << 20, 1024 << 20] {
+            let mut store = super::Store::default();
+            keep(&mut store, 1, 256 << 20);
+            store.trim_at((1, 1, 0), Some(cap), drop, || (1, card(7400 << 20)), || holes(512 << 20));
+            assert_eq!(store.limit, cap);
+            assert_eq!(store.kept.is_empty(), cap < 256 << 20);
+        }
+        assert_eq!(kept_room(None, 0, None), 0);
+        assert_eq!(kept_room(card(0), 0, None), 0);
     }
 
     #[test]
@@ -5607,11 +5926,12 @@ mod kept_limit_tests {
         let bytes = 1 << 20;
         keep(&mut store, 1, bytes);
         store.limit = 2 * bytes;
-        store.trim_at(10, 1, drop, || (1, Some(Figures { budget: 0, system: 0, used: 4 << 30 })));
+        let invalid = Figures { budget: 0, system: 0, used: 4 << 30 };
+        store.trim_at((10, 1, 0), None, drop, || (1, Some(invalid)), || None);
         assert_eq!(store.limit, 0);
         assert!(store.kept.is_empty() && store.by_name.is_empty());
         keep(&mut store, 2, bytes);
-        store.trim_at(10, 1, drop, || panic!("must reuse this sample's zero limit"));
+        store.trim_at((10, 1, 0), None, drop, || panic!("must reuse zero limit"), || None);
         assert!(store.kept.is_empty() && store.by_name.is_empty());
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 2 * bytes);
@@ -5629,8 +5949,8 @@ mod kept_limit_tests {
             store.limit = 2 * unit;
             // The heap keeps its other allocations. The oldest texture's
             // space becomes a hole as soon as its last reference goes.
-            store.trim_for_budget(10, 2 * unit, drop, || {
-                Some(existing + if oldest.strong_count() == 0 { unit } else { 0 })
+            store.trim_for_budget(10, 2 * unit, 0, drop, || {
+                holes(existing + if oldest.strong_count() == 0 { unit } else { 0 })
             });
             assert_eq!(store.kept_bytes, expected * unit);
             assert_eq!(store.kept.keys().copied().collect::<Vec<_>>(), (4 - expected..=3).collect::<Vec<_>>());
@@ -5644,7 +5964,7 @@ mod kept_limit_tests {
         keep(&mut store, 1, 64);
         keep(&mut store, 2, 64);
         store.limit = 64;
-        store.trim_for_budget(10, 128, drop, || None);
+        store.trim_for_budget(10, 128, 0, drop, || None);
         assert_eq!(store.kept_bytes, 64);
         assert!(store.kept.contains_key(&2));
     }
@@ -5653,24 +5973,24 @@ mod kept_limit_tests {
     fn a_new_card_sample_rechecks_the_kept_limit_during_a_long_frame() {
         let mut store = super::Store::default();
         let card = |budget| Figures { budget, system: budget, used: 0 };
-        let limit = |budget| kept_limit(card(budget).base_target(), kept_cap());
+        let limit = |budget| kept_limit(card(budget).base_target(), None);
 
         // Reading the card can itself refresh the sample.
-        store.trim_at(10, 1, drop, || (2, Some(card(16 << 30))));
-        assert_eq!(store.looked, Some((10, 2)));
+        store.trim_at((10, 1, 0), None, drop, || (2, Some(card(16 << 30))), || None);
+        assert_eq!(store.looked, Some((10, 2, 0)));
         assert_eq!(store.limit, limit(16 << 30));
-        store.trim_at(10, 2, drop, || panic!("the same sample should reuse the limit"));
-        store.trim_at(10, 3, drop, || (3, Some(card(3 << 30))));
-        assert_eq!(store.looked, Some((10, 3)));
+        store.trim_at((10, 2, 0), None, drop, || panic!("must reuse the limit"), || None);
+        store.trim_at((10, 3, 0), None, drop, || (3, Some(card(3 << 30))), || None);
+        assert_eq!(store.looked, Some((10, 3, 0)));
         assert_eq!(store.limit, limit(3 << 30));
         // A zero budget and a recovery, still in the same frame.
-        store.trim_at(10, 4, drop, || (4, Some(card(0))));
+        store.trim_at((10, 4, 0), None, drop, || (4, Some(card(0))), || None);
         assert_eq!(store.limit, 0);
-        store.trim_at(10, 5, drop, || (5, Some(card(16 << 30))));
+        store.trim_at((10, 5, 0), None, drop, || (5, Some(card(16 << 30))), || None);
         assert_eq!(store.limit, limit(16 << 30));
         // A new frame looks again even with the sample unchanged.
-        store.trim_at(11, 5, drop, || (6, Some(card(3 << 30))));
-        assert_eq!(store.looked, Some((11, 6)));
+        store.trim_at((11, 5, 0), None, drop, || (6, Some(card(3 << 30))), || None);
+        assert_eq!(store.looked, Some((11, 6, 0)));
         assert_eq!(store.limit, limit(3 << 30));
     }
 
@@ -5680,11 +6000,11 @@ mod kept_limit_tests {
             let mut store = super::Store::default();
             let bytes = 1 << 20;
             keep(&mut store, 1, bytes);
-            store.looked = Some((10, 1));
+            store.looked = Some((10, 1, 0));
             store.limit = 2 * bytes;
-            store.trim_at(10, 1, drop, || panic!("sample unchanged"));
+            store.trim_at((10, 1, 0), None, drop, || panic!("sample unchanged"), || None);
             assert_eq!(store.kept_bytes, bytes);
-            store.trim_at(10, 2, drop, || (2, lost));
+            store.trim_at((10, 2, 0), None, drop, || (2, lost), || None);
             assert_eq!(store.limit, 0);
             assert!(store.kept.is_empty() && store.by_name.is_empty());
             assert_eq!(store.kept_bytes, 0);
@@ -5700,7 +6020,7 @@ mod kept_limit_tests {
         }
         let oldest = std::sync::Arc::downgrade(&m.store.by_name[&m.store.kept[&1]].hosted);
         m.store.limit = 128;
-        m.store.looked = Some((10, 1));
+        m.store.looked = Some((10, 1, 0));
         let lock = RwLock::new(Some(m));
         let removed = super::take_trimmed(&lock, lock.write().unwrap(), 10, 1);
 
