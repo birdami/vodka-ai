@@ -470,6 +470,9 @@ pub(crate) const WAIT_COPY: u8 = 1;
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// The graphics queue's, for the last present on the swap chain's own queue
+/// (`crate::presentqueue`).
+pub(crate) const WAIT_PRESENT: u8 = 8;
 
 /// The waits (`WAIT_`) put on each host queue since a submission's first
 /// lists were last sent to it.
@@ -491,6 +494,7 @@ fn behind_name(behind: u8) -> &'static str {
         WAIT_COPY => "behind a wait for the copy queue",
         WAIT_OTHER => "behind a wait for the other queue",
         WAIT_FETCH => "behind a wait for the relay's fetch",
+        WAIT_PRESENT => "behind a wait for the present before",
         _ => "behind waits of several kinds",
     }
 }
