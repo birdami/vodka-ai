@@ -2920,7 +2920,14 @@ static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 
 /// The thread that holds the submission lock starts (`on`) or stops
 /// working; whether it worked until now.
+#[inline]
 fn working(on: bool) -> bool {
+    if !card_clock_enabled() {
+        if WORKING[1].load(Ordering::Relaxed) != 0 {
+            WORKING[1].store(0, Ordering::Relaxed);
+        }
+        return false;
+    }
     let now = now_us() + 1;
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
     if since != 0 {
@@ -2938,7 +2945,11 @@ fn worked() -> u64 {
 
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
+#[inline]
 fn stood(since: std::time::Instant) {
+    if !card_clock_enabled() {
+        return;
+    }
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
@@ -3320,26 +3331,44 @@ fn presents_ahead_line() {
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
+fn card_clock_enabled_for(
+    diagnostics: bool,
+    forced: bool,
+    advisor: crate::overlay::advisor::Mode,
+    overlay_shown: bool,
+) -> bool {
+    diagnostics || forced || advisor == crate::overlay::advisor::Mode::Always || overlay_shown
+}
+
 fn card_clock_enabled() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
-    // The automatic advisor also consumes GPU busy samples without F9 open.
-    cfg!(feature = "diagnostics")
-        || *FORCE.get_or_init(|| {
+    // In default Mode::Auto without F9/F10 open, advisor alerts inspect only
+    // VRAM/RAM/shared-memory/shader pressure (never gpu_busy). Only Mode::Always
+    // (persistent limiter bar) or a visible overlay (F9/F10) consumes GPU busy.
+    card_clock_enabled_for(
+        cfg!(feature = "diagnostics"),
+        *FORCE.get_or_init(|| {
             crate::pipeline::evidence::session().is_some()
                 || std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim() == "1")
-        })
-        || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
-        || crate::overlay::shown()
+        }),
+        crate::overlay::advisor::mode(),
+        crate::overlay::shown(),
+    )
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     if !card_clock_enabled() {
+        if CARD_CLOCK_US.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
+            for c in &CARD_CLOCK_US {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
         return f64::NAN;
     }
+    let [idle, behind, stood, both, graphics, compute] =
+        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -3350,6 +3379,17 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
         busy
     );
     busy
+}
+
+#[test]
+fn card_clock_stays_off_in_auto_advisor_mode_without_overlay() {
+    use crate::overlay::advisor::Mode;
+    assert!(!card_clock_enabled_for(false, false, Mode::Off, false));
+    assert!(!card_clock_enabled_for(false, false, Mode::Auto, false));
+    assert!(card_clock_enabled_for(false, false, Mode::Always, false));
+    assert!(card_clock_enabled_for(false, false, Mode::Auto, true));
+    assert!(card_clock_enabled_for(false, true, Mode::Off, false));
+    assert!(card_clock_enabled_for(true, false, Mode::Off, false));
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes), since the
