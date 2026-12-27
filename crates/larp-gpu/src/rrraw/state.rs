@@ -747,7 +747,6 @@ struct BeerWork {
     frame: BootFrame,
     recorded: BeerPasses,
     completed: BeerPasses,
-    stamp_logged: Option<(bool, bool, u32, u32)>,
     pending_reports: usize,
     /// What the frame shows.
     picture: Picture,
@@ -892,24 +891,23 @@ impl BeerWork {
         (self.completed.layers, self.completed.layer_attempts)
     }
 
-    fn log_stamp_verdict(&mut self) {
-        if let Some(matched) = self.picture.stamp && self.pending_reports == 0 {
-            let raw = self.raw();
-            let (layers_ok, layers_attempted) = self.layer_counts();
-            let verdict = (matched, raw, layers_ok, layers_attempted);
-            if self.stamp_logged.replace(verdict) == Some(verdict) {
-                return;
-            }
-            tracing::info!(
-                frame = self.frame.sequence, generation = self.frame.generation,
-                serial = self.frame.id, matched, raw, energy = self.completed.energy,
-                layers_ok, layers_attempted,
-                evaluate = self.picture.id,
-                hit = self.hit(), reconstructed = self.reconstructed(), siblings = self.completed.siblings,
-                "LARP_RR_RAW_STAMP_VERDICT"
-            );
-        }
+    /// How the frame went, once the card has said so and its reports are in.
+    fn verdict(&self) -> Option<Verdict> {
+        let matched = self.picture.stamp.filter(|_| self.pending_reports == 0)?;
+        let (layers_ok, layers_attempted) = self.layer_counts();
+        Some(Verdict { generation: self.frame.generation, matched, raw: self.raw(), layers_ok, layers_attempted })
     }
+}
+
+/// What the log says of a frame. Frames that went alike have the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Verdict {
+    generation: u64,
+    /// The trace its distances came from was its own.
+    matched: bool,
+    raw: bool,
+    layers_ok: u32,
+    layers_attempted: u32,
 }
 
 /// How many frames in a row may go wrong while the title hands its reflections on unfiltered
@@ -943,6 +941,8 @@ struct Beer {
     reports: std::collections::VecDeque<BootReport>,
     /// What the card said of evaluates before their list's own report of them.
     early: std::collections::VecDeque<(u64, bool)>,
+    /// The last verdict in the log ([`Beer::log_stamp_verdict`]).
+    logged: Option<Verdict>,
 }
 
 struct BootReport {
@@ -967,7 +967,7 @@ impl Beer {
         Self {
             failing: 0, uncleaned: 0, cleaned: false, judged_to: 0, generation: 1, next_id: 0,
             frames: std::collections::VecDeque::new(), reports: std::collections::VecDeque::new(),
-            early: std::collections::VecDeque::new(),
+            early: std::collections::VecDeque::new(), logged: None,
         }
     }
 
@@ -993,7 +993,7 @@ impl Beer {
         self.frames.retain(|work| work.frame.sequence.saturating_add(KEPT) >= sequence);
         self.frames.push_back(BeerWork {
             frame, recorded: BeerPasses::default(), completed: BeerPasses::default(),
-            stamp_logged: None, pending_reports: 0, picture: Picture::default(), failure: None,
+            pending_reports: 0, picture: Picture::default(), failure: None,
         });
         frame
     }
@@ -1020,8 +1020,26 @@ impl Beer {
             if ran == Some(true) && let Some(failure) = work.completed.note(report.note) {
                 work.failure.get_or_insert(failure);
             }
-            work.log_stamp_verdict();
+            self.log_stamp_verdict(report.frame);
         }
+    }
+
+    /// Logs how `frame` went if the last one logged went otherwise. A line for every frame was
+    /// three quarters of a player's log.
+    fn log_stamp_verdict(&mut self, frame: BootFrame) {
+        let Some(work) = self.work(frame).copied() else { return };
+        let Some(verdict) = work.verdict() else { return };
+        if self.logged.replace(verdict) == Some(verdict) {
+            return;
+        }
+        let Verdict { generation, matched, raw, layers_ok, layers_attempted } = verdict;
+        tracing::info!(
+            frame = frame.sequence, generation, serial = frame.id, matched, raw,
+            energy = work.completed.energy, layers_ok, layers_attempted,
+            evaluate = work.picture.id,
+            hit = work.hit(), reconstructed = work.reconstructed(), siblings = work.completed.siblings,
+            "LARP_RR_RAW_STAMP_VERDICT"
+        );
     }
 
     /// The card is done with the distances of evaluate `id`. The frame that shows its picture; none
@@ -1044,7 +1062,7 @@ impl Beer {
         if let Some(work) = self.work(frame) {
             work.show(size, Picture { stamp: early, ..picture });
             if early.is_some() {
-                work.log_stamp_verdict();
+                self.log_stamp_verdict(frame);
             }
         }
     }
@@ -1609,9 +1627,9 @@ pub(crate) fn ever_armed() -> bool {
 pub(crate) fn stamped(serial: u64, matched: bool) {
     if boot_mode() {
         let mut beer = beer();
-        if let Some(work) = beer.completed_stamp(serial, matched) {
+        if let Some(frame) = beer.completed_stamp(serial, matched).map(|work| work.frame) {
             // The original present may already have logged while its fence was pending.
-            work.log_stamp_verdict();
+            beer.log_stamp_verdict(frame);
         }
         return;
     }
@@ -3887,8 +3905,59 @@ pub(crate) mod tests {
         for recorded in [true, false] {
             assert_eq!(work.completed.note(BootNote::Producer(Producer::Layer { recorded })), None);
         }
-        work.log_stamp_verdict();
-        assert_eq!(work.stamp_logged, Some((true, true, 1, 2)));
+        let verdict = Verdict { generation: 1, matched: true, raw: true, layers_ok: 1, layers_attempted: 2 };
+        assert_eq!(work.verdict(), Some(verdict));
+        work.pending_reports = 1;
+        assert_eq!(work.verdict(), None, "not before its last report");
+    }
+
+    #[test]
+    fn the_verdict_is_logged_when_it_changes_and_not_with_every_frame() {
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<AtomicU32>);
+        impl Subscriber for Lines {
+            fn enabled(&self, _: &Metadata<'_>) -> bool { true }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, _: &Event<'_>) { self.0.fetch_add(1, Relaxed); }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        // The card's word on a frame comes before its list's own report, as it does in the game.
+        fn went(beer: &mut Beer, sequence: u64, notes: &[BootNote], matched: bool) {
+            sent_with(beer, sequence, notes, &[]);
+            let frame = beer.frame(sequence, Knobs::BOOT);
+            assert!(beer.completed_stamp(sequence, matched).is_none());
+            beer.show(frame, SIZE, served(sequence));
+        }
+
+        let lines = Lines::default();
+        let mut beer = Beer::new();
+        let mut logged = |frames: std::ops::Range<u64>, notes: &[BootNote], matched| {
+            let before = lines.0.load(Relaxed);
+            tracing::subscriber::with_default(lines.clone(), || {
+                for sequence in frames {
+                    went(&mut beer, sequence, notes, matched);
+                }
+            });
+            lines.0.load(Relaxed) - before
+        };
+        assert_eq!(logged(1..200, &WHOLE, true), 1, "the first, and no other that went alike");
+        assert_eq!(logged(200..201, &WHOLE[..3], true), 1, "one without its energy");
+        assert_eq!(logged(201..300, &WHOLE, true), 1, "and that it is over");
+        assert_eq!(logged(300..310, &WHOLE, false), 1, "traces of another frame");
+        beer.next_generation();
+        let mut logged = |sequence| {
+            let before = lines.0.load(Relaxed);
+            tracing::subscriber::with_default(lines.clone(), || went(&mut beer, sequence, &WHOLE, false));
+            lines.0.load(Relaxed) - before
+        };
+        assert_eq!(logged(310), 1, "another render size starts anew");
+        assert_eq!(logged(311), 0);
     }
 
     #[test]
