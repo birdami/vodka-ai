@@ -283,8 +283,23 @@ pub(crate) struct Host {
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
     adapter_memory: OnceLock<u64>,
+    /// On UMA, moving a DEFAULT buffer to L0 cannot free dedicated memory.
+    pub(crate) uma: bool,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+}
+
+pub(crate) enum TitleBacking<'a> {
+    Placed(&'a ID3D12Heap, u64),
+    Committed { shared: bool },
+}
+
+#[track_caller]
+fn note_committed_buffer(shared: bool, size: u64) {
+    crate::made::at(if shared { "shared buffer" } else { "card buffer" }, size);
+    let index = if shared { 2 } else { 4 };
+    MADE[index].fetch_add(1, Ordering::Relaxed);
+    MADE[index + 1].fetch_add(size, Ordering::Relaxed);
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -4340,7 +4355,7 @@ fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
         && (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c)
 }
 
-type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
+type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1, bool);
 
 /// Use the launcher's high-performance ordering. Older DXGI and some
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
@@ -4374,7 +4389,7 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
-            Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
+            Ok((device, integrated)) => Some(((device, adapter, desc, integrated), integrated)),
             Err(error) => {
                 tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, attempted_luid = %adapter_luid(&desc),
                     ?usage, error = %error.error, "host device: skipping unsupported adapter");
@@ -4731,7 +4746,7 @@ fn create(
                 ),
             }
         }
-        let (device, selected, desc) = select(usage)?;
+        let (device, selected, desc, uma) = select(usage)?;
         // Before the device reaches another thread (and Streamline): the hook
         // rewrites the driver's method table, which then has no other caller.
         crate::fgcar::prepare(&device);
@@ -4867,6 +4882,7 @@ fn create(
             present_lock: Mutex::new(()),
             adapter,
             adapter_memory: OnceLock::new(),
+            uma,
             shadow_od: policy.shadow_od,
         })
     }
@@ -24695,15 +24711,8 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        crate::made::at("shared buffer", size);
-        MADE[2].fetch_add(1, Ordering::Relaxed);
-        MADE[3].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
-        };
+        note_committed_buffer(true, size);
+        let heap = crate::ownedslab::properties(true);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -24866,13 +24875,13 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
-        crate::made::at("card buffer", size);
-        MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
+        self.uav_buffer_at(pool, size, false)
+    }
+
+    #[track_caller]
+    pub(crate) fn uav_buffer_at(&self, pool: Pool, size: u64, shared: bool) -> Option<ID3D12Resource> {
+        note_committed_buffer(shared, size);
+        let heap = crate::ownedslab::properties(shared);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -24888,7 +24897,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
+        // SAFETY: plain creation of a UAV buffer, without a CPU mapping.
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
@@ -24918,7 +24927,7 @@ impl Host {
     pub(crate) fn owned_title_buffer(
         &self,
         size: u64,
-        placement: Option<(&ID3D12Heap, u64)>,
+        backing: TitleBacking<'_>,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
@@ -24935,34 +24944,36 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
-            if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
-            } else {
-                crate::made::at("card buffer", size);
-                MADE[4].fetch_add(1, Ordering::Relaxed);
-                MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    None,
-                    &mut buffer,
-                ).map(|()| {
-                    if let Some(buffer) = &buffer {
-                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        note_buffer("unordered access", buffer, size);
-                    }
-                })
+            match backing {
+                TitleBacking::Placed(heap, offset) => device.CreatePlacedResource2(
+                    heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer,
+                ),
+                TitleBacking::Committed { shared } => {
+                    note_committed_buffer(shared, size);
+                    let heap = crate::ownedslab::properties(shared);
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    ).map(|()| {
+                        if let Some(buffer) = &buffer {
+                            crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                            note_buffer("unordered access", buffer, size);
+                        }
+                    })
+                }
             }
         };
         match made {
             Ok(()) => buffer,
             Err(error) => {
-                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                let placed = matches!(backing, TitleBacking::Placed(..));
+                tracing::warn!(%error, size, placed, "host buffers: no GPU-owned title buffer");
                 None
             }
         }
@@ -28295,7 +28306,7 @@ mod fed_prelude_tests {
                 e
             })?;
             let desc = adapter.GetDesc1()?;
-            Ok((device, adapter, desc))
+            Ok((device, adapter, desc, true))
         }
     }
 
