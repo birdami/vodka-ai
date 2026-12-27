@@ -416,6 +416,8 @@ struct Inventory {
     /// bytes, and those of the largest.
     unmapped: u64,
     largest: u64,
+    /// The bytes of the two largest files of all.
+    two_largest: u64,
 }
 
 impl Inventory {
@@ -423,8 +425,10 @@ impl Inventory {
     // against the leaf names of all its mappings, including partial views.
     fn of(files: &[(String, u64)], views: &[CacheView]) -> Self {
         let mut all = Self { files: files.len(), ..Self::default() };
+        let mut two = [0; 2];
         for (name, size) in files {
             all.bytes = all.bytes.saturating_add(*size);
+            two = [two[0].max(*size), two[1].max(two[0].min(*size))];
             if *size >= LARGE_VIEW as u64 && !views.iter().any(|view| {
                 view.path.rsplit('\\').next().unwrap_or_default().eq_ignore_ascii_case(name)
             }) {
@@ -432,6 +436,7 @@ impl Inventory {
                 all.largest = all.largest.max(*size);
             }
         }
+        all.two_largest = two[0].saturating_add(two[1]);
         all
     }
 }
@@ -462,6 +467,13 @@ const RAM_MARGIN: u64 = 512 << 20;
 /// the second file. That the driver maps one more file and not all of them is
 /// seen, not documented, and what it does as RAM runs out during the read is
 /// not measured. With less free, everything it might map has to fit.
+///
+/// Where no large file is mapped yet, any may be, but not all of them: the
+/// folder holds the shaders of every program on the PC, and a start makes the
+/// driver look twice, for the probe and for the clamp. So the two largest have
+/// to fit. Room for all of them was asked for before, and a PC with 64 GiB of
+/// RAM, 42 of them free, skipped the probe at every start: its folder held
+/// 56 GiB in files of up to 4, of which the driver had one mapped at most.
 const ONE_FILE_FREE: u64 = 16 << 30;
 const ONE_FILE_MARGIN: u64 = 256 << 20;
 
@@ -469,9 +481,13 @@ const ONE_FILE_MARGIN: u64 = 256 << 20;
 /// `first`: no large file is mapped yet, so any of them may be.
 fn probe_ram(free: u64, first: bool, files: Option<Inventory>) -> Option<u64> {
     let files = files?;
-    let all = if first { files.bytes } else { files.unmapped }.checked_add(RAM_MARGIN)?;
-    let one = files.largest.saturating_add(ONE_FILE_MARGIN);
-    Some(if !first && free >= ONE_FILE_FREE { all.min(one) } else { all })
+    let (all, likely) = if first {
+        (files.bytes, files.two_largest.saturating_add(RAM_MARGIN))
+    } else {
+        (files.unmapped, files.largest.saturating_add(ONE_FILE_MARGIN))
+    };
+    let all = all.checked_add(RAM_MARGIN)?;
+    Some(if free >= ONE_FILE_FREE { all.min(likely) } else { all })
 }
 
 /// `\Device\HarddiskVolumeN\...\` (lowercase, trailing backslash) of the
@@ -1423,7 +1439,7 @@ mod tests {
         };
         let of = |views: &[CacheView]| {
             let all = Inventory::of(&files, views);
-            assert_eq!((all.files, all.bytes), (3, 4 * large - 1));
+            assert_eq!((all.files, all.bytes, all.two_largest), (3, 4 * large - 1, 3 * large));
             (all.unmapped, all.largest)
         };
         assert_eq!(of(&[]), (3 * large, 2 * large));
@@ -1437,7 +1453,13 @@ mod tests {
         let mut state = TrimState { done: Vec::new(), allow_inline: true };
         let views = [cache_view(LARGE_VIEW)];
         let no_check = || panic!("unexpected RAM check");
-        let large = Some(Inventory { files: 2, bytes: 3 << 30, unmapped: 2 << 30, largest: 2 << 30 });
+        let large = Some(Inventory {
+            files: 2,
+            bytes: 3 << 30,
+            unmapped: 2 << 30,
+            largest: 2 << 30,
+            two_largest: 3 << 30,
+        });
         let small = Some(Inventory { files: 2, bytes: 1 << 30, ..Inventory::default() });
         let empty = Some(Inventory::default());
         assert_eq!(state.begin_warm(WarmMode::Auto, &views, small, no_check), WarmAction::Clamp);
@@ -1473,18 +1495,72 @@ mod tests {
         assert!(fits(16_808 * MIB, false, second), "as reported");
         assert!(fits(16 * GIB + ONE_FILE_MARGIN, false, second));
         assert!(!fits(16 * GIB + ONE_FILE_MARGIN - 1, false, second));
-        // With nothing mapped yet every file counts, as before.
+        // With nothing mapped yet the probe and the clamp may map one each.
         assert!(!fits(16_808 * MIB, true, second));
-        assert!(fits(35 * GIB + RAM_MARGIN, true, second));
+        assert!(!fits(32 * GIB + RAM_MARGIN - 1, true, second));
+        assert!(fits(32 * GIB + RAM_MARGIN, true, second));
         // Less than that free: every file that could be mapped has to fit.
-        let tight = Some(Inventory { files: 6, bytes: 8 * GIB, unmapped: 5 * GIB, largest: GIB });
+        let tight = Some(Inventory {
+            files: 6,
+            bytes: 8 * GIB,
+            unmapped: 5 * GIB,
+            largest: GIB,
+            two_largest: 2 * GIB,
+        });
         for free in [2 * GIB, 5 * GIB, 5 * GIB + RAM_MARGIN - 1] {
             assert!(!fits(free, false, tight), "{free}");
         }
         assert!(fits(5 * GIB + RAM_MARGIN, false, tight));
+        assert!(!fits(8 * GIB + RAM_MARGIN - 1, true, tight));
+        assert!(fits(8 * GIB + RAM_MARGIN, true, tight));
         assert!(!fits(u64::MAX, false, None));
-        let endless = Some(Inventory { files: 1, bytes: u64::MAX, unmapped: u64::MAX, largest: u64::MAX });
+        assert!(!fits(u64::MAX, true, None));
+        let endless = Some(Inventory {
+            files: 1,
+            bytes: u64::MAX,
+            unmapped: u64::MAX,
+            largest: u64::MAX,
+            two_largest: u64::MAX,
+        });
         assert!(!fits(u64::MAX - 1, false, endless));
+        assert!(!fits(u64::MAX - 1, true, endless));
+    }
+
+    /// 57,633 MiB of files of up to 4 GiB, and 43,264 MiB free of 64 GiB.
+    #[test]
+    fn a_folder_larger_than_the_ram_does_not_keep_the_first_probe_away() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        const MIB: u64 = 1 << 20;
+        let sizes = [[4096; 8].as_slice(), &[1024; 2], &[256; 89], &[33]].concat();
+        assert_eq!(sizes.iter().sum::<u64>(), 57_633);
+        let folder: Vec<_> =
+            sizes.iter().enumerate().map(|(i, mb)| (format!("{i:x}.nvph"), mb * MIB)).collect();
+        for (free, probes) in [(43_264 * MIB, true), (ONE_FILE_FREE, true), (ONE_FILE_FREE - 1, false)] {
+            let probed = std::sync::Arc::new(AtomicBool::new(false));
+            let (compiled, mapped) = (probed.clone(), probed.clone());
+            let files = folder.clone();
+            // The driver maps one file, and that in the probe.
+            let views =
+                move || Vec::from_iter(mapped.load(Ordering::Acquire).then(|| cache_view(LARGE_VIEW)));
+            let changed = warm_views(
+                WarmMode::Auto,
+                views,
+                || Some(files),
+                || Some(free),
+                move || {
+                    compiled.store(true, Ordering::Release);
+                    true
+                },
+                || true,
+                |_| 0,
+            );
+            assert_eq!((changed, probed.load(Ordering::Acquire)), (probes, probes), "{free}");
+            assert_eq!(warm_mapped(), probes);
+            let mut state = lock_for_trim().unwrap();
+            state.done.clear();
+            state.allow_inline = false;
+            assert!(!state.publish_warm());
+        }
     }
 
     #[test]
