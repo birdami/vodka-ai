@@ -123,6 +123,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
+mod apart;
+mod objects;
+
 /// A large buffer's bytes, and a slot of the address range.
 pub(crate) const LARGE: u64 = 256 << 20;
 /// The bytes at the end of every buffer no piece takes.
@@ -208,6 +211,7 @@ static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// front end, beside the arena, before the title runs).
 pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
+    apart::opened(base as u64, slots * LARGE);
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
@@ -288,8 +292,8 @@ struct Piece {
     bind: u16,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     kind: Kind,
-    /// A program was declared to write it.
-    written: bool,
+    /// Shared with every place this piece spans, fresh for each making.
+    marks: Arc<apart::Marks>,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<Arc<crate::sparse::Span>>,
@@ -419,7 +423,7 @@ struct State {
     /// system ranges may meet each other's).
     by_system: HashMap<usize, Vec<u64>>,
     /// A buffer object's piece.
-    by_object: HashMap<usize, u64>,
+    by_object: objects::Objects,
     /// What waits for submissions, each with the number of the last one it
     /// waits for.
     resting: VecDeque<(u64, Rest)>,
@@ -436,6 +440,17 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+// Alias misses before the first state exists have never been counted.
+// The filter can now answer those misses without looking inside STATE.
+#[cfg(feature = "diagnostics")]
+static STATE_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn new_state() -> State {
+    #[cfg(feature = "diagnostics")]
+    STATE_STARTED.store(true, Ordering::Release);
+    State::default()
+}
+
 /// Only publication nests locks, always STATE then PENDING. In particular
 /// a host drain never waits for the piece table to become available.
 static PENDING: Mutex<PendingUploads> = Mutex::new(PendingUploads::new());
@@ -464,6 +479,15 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A zero count rules out a piece. A possible hit still needs the exact
+/// object lookup and the operation together under STATE.
+fn with_the_piece_of<T>(object: usize, then: impl FnOnce(&mut State, usize) -> Option<T>) -> Option<T> {
+    if apart::on() && !objects::may_have_one(object) {
+        return None;
+    }
+    then(state().as_mut()?, object)
+}
+
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
@@ -480,6 +504,21 @@ fn slot_address(slot: u32) -> u64 {
 type Refills = SmallVec<[(u64, u64, usize, usize, u64); 2]>;
 
 impl State {
+    fn insert_piece(&mut self, address: u64, piece: Piece) {
+        for part in piece.system / REACH..=(piece.system + piece.used.max(1) - 1) / REACH {
+            self.by_system.entry(part).or_default().push(address);
+        }
+        self.by_object.has(piece.object, address);
+        apart::stands(address, piece.len, piece.system, &piece.marks);
+        let previous = self.pieces.insert(address, piece);
+        debug_assert!(previous.is_none());
+    }
+
+    fn release_object(&mut self, object: usize) -> Option<()> {
+        self.release(self.by_object.piece_of(object)?);
+        Some(())
+    }
+
     /// The piece holding `address`.
     fn at(&self, address: u64) -> Option<(&u64, &Piece)> {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
@@ -490,7 +529,7 @@ impl State {
     }
 
     fn alias(&self, object: usize) -> Option<(u64, &Piece)> {
-        let &address = self.by_object.get(&object)?;
+        let address = self.by_object.piece_of(object)?;
         let piece = self.pieces.get(&address)?;
         piece.ready.then_some((address, piece))
     }
@@ -731,6 +770,8 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        apart::leaves(address, p.len);
+        self.by_object.loses(p.object, address);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -739,9 +780,6 @@ impl State {
                     self.by_system.remove(&part);
                 }
             }
-        }
-        if self.by_object.get(&p.object) == Some(&address) {
-            self.by_object.remove(&p.object);
         }
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.space.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
@@ -832,14 +870,14 @@ fn make_upload(want: Want) -> Option<Made> {
 fn upload(len: u64) -> Option<Cut> {
     let want = {
         let mut g = state();
-        match g.get_or_insert_with(State::default).cut(len, None) {
+        match g.get_or_insert_with(new_state).cut(len, None) {
             Ok((cut, _)) => return Some(cut),
             Err(want) => want,
         }
     };
     let made = make_upload(want)?;
     let mut g = state();
-    let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
+    let (cut, spare) = g.get_or_insert_with(new_state).cut(len, Some(made)).ok()?;
     drop(g);
     drop(spare);
     Some(cut)
@@ -1009,10 +1047,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
-            && let Some(old) = s.by_object.get(&object).copied()
-        {
-            s.release(old);
+        if with_the_piece_of(object, State::release_object).is_some() {
             add(REMADE, 1);
         }
         return None;
@@ -1024,12 +1059,11 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let (address, id) = {
         let mut g = state();
-        let s = g.get_or_insert_with(State::default);
+        let s = g.get_or_insert_with(new_state);
         s.settle();
         // The same object made again with no end between: its piece is
         // not the title's any more.
-        if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+        if s.release_object(object).is_some() {
             add(REMADE, 1);
         }
         #[cfg(feature = "diagnostics")]
@@ -1058,7 +1092,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
-        s.pieces.insert(
+        s.insert_piece(
             address,
             Piece {
                 id,
@@ -1071,16 +1105,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 object,
                 bind,
                 kind,
-                written: false,
+                marks: Arc::default(),
                 span: span.map(Arc::new),
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
         );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
-        }
-        s.by_object.insert(object, address);
         (address, id)
     };
     let uploaded = go_up(address, id, system, len, None);
@@ -1127,15 +1157,10 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    match s.by_object.get(&object).copied() {
-        Some(address) => {
-            s.release(address);
-            add(ENDED, 1);
-        }
-        None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
-        None => {}
+    if with_the_piece_of(object, State::release_object).is_some() {
+        add(ENDED, 1);
+    } else if crate::pager::in_arena(system, 1) {
+        add(ENDED_NO_PIECE, 1);
     }
 }
 
@@ -1945,7 +1970,7 @@ mod tests {
     }
 
     pub(super) fn insert(s: &mut State, address: u64, system: usize, used: usize) {
-        s.pieces.insert(
+        s.insert_piece(
             address,
             Piece {
                 id: address,
@@ -1958,16 +1983,12 @@ mod tests {
                 object: address as usize,
                 bind: 0,
                 kind: Kind::Placed,
-                written: false,
+                marks: Arc::default(),
                 span: None,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
             },
         );
-        s.by_object.insert(address as usize, address);
-        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
-        }
     }
 
     #[test]
@@ -2137,9 +2158,16 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
+    found(address, |system, _| system)
+}
+
+fn found<T>(address: u64, of: impl FnOnce(u64, &apart::Marks) -> T) -> Option<T> {
+    if apart::on() {
+        return apart::at(address, of);
+    }
     let g = state();
     let (a, p) = g.as_ref()?.at(address)?;
-    Some(p.system as u64 + (address - a))
+    Some(of(p.system as u64 + (address - a), &p.marks))
 }
 
 /// Who reads at an address it was given ([`readable`]).
@@ -2170,16 +2198,15 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((system, written)) = found(at, |system, marks| (system, marks.written())) else {
         add(READ_NO_PIECE, 1);
         return at;
     };
     add(READS + reader as usize, 1);
-    if p.written {
+    if written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    system
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -2189,16 +2216,15 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
-    let g = state();
-    let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
+    let Some((system, written)) = found(at, |system, marks| (system, marks.written())) else {
         add(READ_NO_PIECE, 1);
         return Some(at);
     };
-    if p.written {
+    if written {
         return None;
     }
     add(READS + reader as usize, 1);
-    Some(p.system as u64 + (at - a))
+    Some(system)
 }
 
 /// Shaders were declared to write `[address, address + len)`, piece
@@ -2206,14 +2232,20 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
+    #[cfg(not(feature = "diagnostics"))]
+    if apart::on() {
+        if apart::at(address, |_, marks| marks.write()).is_none() {
+            add(WRITES_NO_PIECE, 1);
+        }
+        return;
+    }
+    let g = state();
+    let Some(s) = g.as_ref() else { return };
+    let Some((_, p)) = s.at(address) else {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
-    p.written = true;
+    p.marks.write();
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -2290,13 +2322,17 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
     }
-    let g = state();
-    let s = g.as_ref()?;
-    let Some((address, piece)) = s.alias(object) else {
-        add(ALIAS_NO_PIECE, 1);
+    let found = with_the_piece_of(object, |s, object| {
+        s.alias(object).map(|(address, piece)| (address, piece.len))
+    });
+    let Some((address, len)) = found else {
+        #[cfg(feature = "diagnostics")]
+        if STATE_STARTED.load(Ordering::Acquire) {
+            add(ALIAS_NO_PIECE, 1);
+        }
         return None;
     };
-    if size > piece.len {
+    if size > len {
         add(ALIAS_PAST_END, 1);
     }
     Some(address)
@@ -2357,6 +2393,7 @@ mod at {
     pub(super) const REFUSED_WRITES: usize = 39; // by kind, 3
     #[cfg(feature = "diagnostics")]
     pub(super) const OURS: usize = 42; // by kind, 2
+    #[cfg(feature = "diagnostics")]
     pub(super) const ALIAS_NO_PIECE: usize = 44;
     pub(super) const ALIAS_PAST_END: usize = 45;
     pub(super) const HEADER_OUTSIDE: usize = 46;
@@ -2791,9 +2828,8 @@ mod held_tests {
     }
 
     fn setup_table() {
-        RANGE[0].store(ADDRESS, Relaxed);
-        RANGE[1].store(LARGE * 4, Relaxed);
-        let mut s = State { taken: vec![false; 4], ..State::default() };
+        open(ADDRESS as usize, (LARGE * 4) as usize);
+        let mut s = State { taken: vec![false; 4], ..new_state() };
         s.taken[0] = true;
         s.buffers.insert(0, Buffer { resource: mock_resource(), slots: 1, space: Some(Space::new(chunk_size())), sparse: None });
         assert!(state().replace(s).is_none());
@@ -2822,15 +2858,15 @@ mod held_tests {
             len,
             system: 0x1000,
             used: len as usize,
-            object: 0,
+            object: address as usize,
             bind: 0,
             kind: Kind::Other,
-            written: false,
+            marks: Arc::default(),
             span,
             #[cfg(feature = "diagnostics")]
             bound: false,
         };
-        assert!(s.pieces.insert(address, piece).is_none());
+        s.insert_piece(address, piece);
         address
     }
 
