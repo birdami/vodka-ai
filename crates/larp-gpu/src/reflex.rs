@@ -716,13 +716,6 @@ enum Keeps {
     Cap = 5,
 }
 
-impl Keeps {
-    /// Whether the card may be the limit, or is not known not to be.
-    const fn card(self) -> bool {
-        !matches!(self, Self::Pacing | Self::Cap)
-    }
-}
-
 /// What a presented frame changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Change {
@@ -772,10 +765,11 @@ const _: () = assert!(SHARE_FRAMES <= REPORTS && CALM_FRAMES as usize >= SHARE_F
 /// With the share's own delay the sleep is back about 30 frames after the
 /// card became the limit.
 const BUSY_FRAMES: u32 = 3 * WINDOW as u32 + 1;
-/// A stretch the card ends before this many frames doubles what the next
-/// one takes, up to [`CALM_MOST`]: a scene at the edge of both limits does
-/// not switch back and forth. The frame cap says nothing of the card, so a
-/// stretch it ends costs the next one nothing.
+/// A stretch that the card, the frame cap or a missing reading ends before
+/// this many frames doubles what the next one takes, up to [`CALM_MOST`]: a
+/// scene at the edge of two limits does not switch back and forth. Frame
+/// generation or a limit ([`Keeps::Pacing`]) is a setting, not an edge, and
+/// costs the next one nothing.
 const SHORT_STRETCH: u32 = 240;
 const CALM_MOST: u32 = 128;
 /// This many more calm frames than busy ones with the sleep halve what the
@@ -865,7 +859,7 @@ impl CpuBound {
             }
             return None;
         };
-        if why.card() && frames < SHORT_STRETCH {
+        if why != Keeps::Pacing && frames < SHORT_STRETCH {
             self.need = (self.need * 2).min(CALM_MOST);
         }
         self.eased = 0;
@@ -2527,15 +2521,16 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_cap_ends_a_stretch_without_a_longer_wait_for_the_next() {
-        // The menu at its cap, as a run logged it.
+    fn a_short_stretch_the_frame_cap_ends_makes_the_next_wait_longer() {
         let capped = Load { paced_us: 2_270, ..FREE };
-        let mut s = CpuBound::new();
-        for _ in 0..20 {
-            assert_eq!(until(&mut s, FREE, 25, 40), Some((CALM_FRAMES, Change::Begins)));
-            assert_eq!(s.frame(capped, Some(25), false), Some(Change::Ends(Keeps::Cap)));
-            assert_eq!(s.need, CALM_FRAMES);
-        }
+        let mut s = begun();
+        assert_eq!(s.frame(capped, Some(25), false), Some(Change::Ends(Keeps::Cap)));
+        assert_eq!(s.need, 2 * CALM_FRAMES);
+        // After a long stretch the cap costs the next one nothing.
+        let mut s = begun();
+        assert_eq!(until(&mut s, FREE, 25, SHORT_STRETCH), None);
+        assert_eq!(s.frame(capped, Some(25), false), Some(Change::Ends(Keeps::Cap)));
+        assert_eq!(s.need, CALM_FRAMES);
         // At the cap with a busy card, the card is the reason.
         let mut s = begun();
         assert_eq!(s.frame(capped, Some(97), false), Some(Change::Ends(Keeps::GpuBusy)));
@@ -2577,6 +2572,57 @@ mod tests {
         assert!(until(&mut s, FREE, 50, 2 * CALM_MOST).is_some() || s.without.is_some());
         until(&mut s, FREE, 50, SHORT_STRETCH + 1);
         assert_eq!(s.need, CALM_FRAMES);
+    }
+
+    /// Every short stretch, wait for the cap and share of an idle card.
+    fn cap_edges() -> impl Iterator<Item = (u32, Load, u64)> {
+        let lengths = [0, 1, 23, 120, SHORT_STRETCH - 1];
+        lengths.into_iter().flat_map(|length| {
+            [WAIT_US[1], 2_270, 6_338].into_iter().flat_map(move |paced_us| {
+                [0, 25, 55, BUSY_PERCENT[0] - 1].map(|busy| (length, Load { paced_us, ..FREE }, busy))
+            })
+        })
+    }
+
+    /// The calm frames before each of `n` stretches the cap ends after `length`.
+    fn capped_after(s: &mut CpuBound, n: usize, (length, capped, busy): (u32, Load, u64)) -> Vec<u32> {
+        (0..n)
+            .map(|_| {
+                let (calm, change) = until(s, FREE, busy, 2 * CALM_MOST).unwrap();
+                assert_eq!(change, Change::Begins);
+                assert_eq!(until(s, FREE, busy, length), None);
+                assert_eq!(s.frame(capped, Some(busy), false), Some(Change::Ends(Keeps::Cap)));
+                calm
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_scene_at_the_edge_of_the_frame_cap_switches_ever_less() {
+        for edge in cap_edges() {
+            let calm = capped_after(&mut CpuBound::new(), 20, edge);
+            assert_eq!(calm[..2], [CALM_FRAMES, 2 * CALM_FRAMES], "{}", edge.0);
+            assert!(calm[2..].iter().all(|&n| n == CALM_MOST), "{} {calm:?}", edge.0);
+        }
+        // Stretches that last are no edge.
+        let calm = capped_after(&mut CpuBound::new(), 20, (SHORT_STRETCH, Load { paced_us: 2_270, ..FREE }, 55));
+        assert!(calm.iter().all(|&n| n == CALM_FRAMES), "{calm:?}");
+    }
+
+    #[test]
+    fn after_the_frame_cap_the_sleep_goes_within_the_longest_wait_and_the_wait_resets() {
+        for edge in cap_edges() {
+            let (_, capped, busy) = edge;
+            let mut s = CpuBound::new();
+            capped_after(&mut s, 20, edge);
+            // Held at the cap for long, the wait grows no further.
+            assert_eq!(until(&mut s, capped, busy, 5_000), None);
+            // The scene leaves the cap for good.
+            let left = until(&mut s, FREE, busy, CALM_MOST);
+            assert!(matches!(left, Some((_, Change::Begins))), "{left:?}");
+            assert_eq!(until(&mut s, FREE, busy, SHORT_STRETCH), None);
+            assert_eq!(s.need, CALM_FRAMES);
+        }
     }
 
     #[test]
