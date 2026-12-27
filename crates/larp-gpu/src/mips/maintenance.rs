@@ -132,7 +132,7 @@ fn prepare(caller: Caller) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let Some(order) = candidates(&MIPS, &sparse.ids, caller) else {
+    let Some(order) = candidates(&MIPS, &sparse.ids, caller, sparse.preserve_kept) else {
         return;
     };
     #[cfg(feature = "replay")]
@@ -247,17 +247,30 @@ fn sparse_rank(sparse: &[u64]) -> impl Fn(u64) -> Option<usize> + '_ {
     }
 }
 
-fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
+fn candidates(
+    lock: &RwLock<Option<Mips>>,
+    sparse: &[u64],
+    caller: Caller,
+    preserve_kept: bool,
+) -> Option<Vec<Group>> {
     let rank = sparse_rank(sparse);
     let mut guard = caller.acquire_read(lock)?;
-    let has_sparse_kept = guard.as_ref().is_some_and(|m| {
-        !m.store.kept.is_empty()
-            && m.store
-                .kept
-                .values()
-                .any(|name| m.store.by_name.get(name).is_some_and(|s| rank(s.hosted.heap()).is_some()))
-    });
-    if has_sparse_kept {
+    // Moving the shown textures cannot empty a heap whose cache entries
+    // we intend to keep. Leave those heaps alone, preserving all other ranks.
+    let mut pinned = [false; COMPACT_HEAPS];
+    let store = &guard.as_ref()?.store;
+    let mut evict = false;
+    for name in store.kept.values() {
+        let Some(at) = store.by_name.get(name).and_then(|s| rank(s.hosted.heap())) else {
+            continue;
+        };
+        if !preserve_kept {
+            evict = true;
+            break;
+        }
+        pinned[at] = true;
+    }
+    if evict {
         drop(guard);
         // The last reference can retire a resource synchronously. Release
         // it between locks so storage can look up destinations and land reads.
@@ -280,6 +293,9 @@ fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Op
         let Some(at) = rank(hosted.heap()) else {
             continue;
         };
+        if pinned[at] {
+            continue;
+        }
         let key = Arc::as_ptr(hosted);
         if !movable(r, hosted) {
             blocked.insert(key);
@@ -398,7 +414,7 @@ impl Limits {
     }
 
     fn for_pass(caller: Caller, pressure: Pressure) -> Self {
-        let under_pressure = pressure.over_target || pressure.at_budget || pressure.level > 0;
+        let under_pressure = !pressure.is_calm();
         let (max_textures, max_bytes) = if under_pressure {
             (COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES)
         } else {
@@ -644,6 +660,7 @@ mod refusal_tests {
         SparseHeaps {
             ids: ids.to_vec(),
             page: 0,
+            preserve_kept: false,
             revisions: [1; COMPACT_HEAPS],
             pressure: Pressure::default(),
         }

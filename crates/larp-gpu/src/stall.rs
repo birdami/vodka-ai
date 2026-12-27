@@ -16,7 +16,7 @@
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom. A shorter one gets a single line ([`freeze`]).
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 mod freeze;
 pub use freeze::{disk_read, settings_applied};
@@ -101,11 +101,16 @@ struct Slot {
     arg: AtomicU64,
     /// Milliseconds since the process's clock began, as [`COARSE`] had it.
     since: AtomicU64,
+    /// Last [`COARSE`] timestamp (+1; 0: never) this thread took each lock
+    /// of [`crate::watch`] (0: guards', 1: journal's).
+    took_at: [AtomicU64; 2],
     /// Notes made ([`doing`]) and locks taken ([`took`]) by the thread
     /// (diagnostics; only the thread itself counts, with a plain store).
     #[cfg(feature = "diagnostics")]
     counts: [AtomicU64; 2],
 }
+
+const _: () = assert!(size_of::<Slot>() == 64);
 
 impl Slot {
     const fn free() -> Slot {
@@ -114,6 +119,7 @@ impl Slot {
             what: AtomicU32::new(0),
             arg: AtomicU64::new(0),
             since: AtomicU64::new(0),
+            took_at: [const { AtomicU64::new(0) }; 2],
             #[cfg(feature = "diagnostics")]
             counts: [const { AtomicU64::new(0) }; 2],
         }
@@ -239,25 +245,34 @@ pub(crate) fn notes() -> [u64; 2] {
     })
 }
 
-/// The thread that last took a lock of [`crate::watch`] (0 the guards', 1
-/// the journal's), and when ([`COARSE`]).
-pub(crate) static TAKER: [[AtomicU64; 2]; 2] = [const { [const { AtomicU64::new(0) }; 2] }; 2];
-
-/// This thread took lock `which` of [`TAKER`]. Stored only where it
-/// changes: a thread that takes the lock again and again within the same
-/// tenth of a second reads the line and leaves it shared.
+/// This thread took lock `which` of [`crate::watch`] (0: guards', 1:
+/// journal's). Stored only in this thread's own cache line (`Slot`), and only
+/// when [`COARSE`] advances: zero cross-core MESI traffic and zero
+/// `GetCurrentThreadId()` calls on the hot path.
+#[inline]
 pub(crate) fn took(which: usize) {
+    let Some(s) = slot() else {
+        return;
+    };
     #[cfg(feature = "diagnostics")]
-    if let Some(s) = slot() {
-        s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+    s.counts[1].store(s.counts[1].load(Relaxed) + 1, Relaxed);
+    let at = coarse().saturating_add(1);
+    if s.took_at[which].load(Relaxed) != at {
+        s.took_at[which].store(at, Release);
     }
-    let (thread, at) = (u64::from(thread_id()), coarse());
-    if TAKER[which][0].load(Relaxed) != thread {
-        TAKER[which][0].store(thread, Relaxed);
+}
+
+/// Scans active slots for the thread that most recently took lock `which`
+/// (0: guards', 1: journal's), returning `(thread_id, timestamp_ms)`.
+fn last_taker(slots: &[Slot], which: usize) -> (u32, u64) {
+    let mut best = (0u32, 0u64);
+    for s in slots {
+        let stamped = s.took_at[which].load(Acquire);
+        if stamped > best.1 {
+            best = (s.thread.load(Relaxed), stamped);
+        }
     }
-    if TAKER[which][1].load(Relaxed) != at {
-        TAKER[which][1].store(at, Relaxed);
-    }
+    (best.0, best.1.saturating_sub(1))
 }
 
 /// The seconds without a new frame after which the stall is said
@@ -536,8 +551,8 @@ fn report(why: &str, probing_driver_cache: bool) -> (String, Vec<String>) {
     let queues = crate::queue::held_report();
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
-        let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
-        format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
+        let (t, at) = last_taker(&SLOT[..taken], w);
+        format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t), now.saturating_sub(at))
     };
     let head = format!(
         "stall: {why}; probing_driver_cache={probing_driver_cache}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
@@ -645,6 +660,22 @@ fn stall_report_identifies_a_live_driver_cache_probe() {
     assert!(head.starts_with("stall: no frames; probing_driver_cache=true;"));
     let (head, _) = report("no frames", false);
     assert!(head.starts_with("stall: no frames; probing_driver_cache=false;"));
+}
+
+#[test]
+fn last_taker_picks_newest_per_lock_and_handles_zero_ms() {
+    assert_eq!(size_of::<Slot>(), 64);
+    let slots = [Slot::free(), Slot::free()];
+    assert_eq!(last_taker(&slots, 0), (0, 0));
+    assert_eq!(last_taker(&slots, 1), (0, 0));
+    slots[0].thread.store(101, Relaxed);
+    slots[0].took_at[0].store(1, Relaxed); // 0 ms timestamp (+1)
+    slots[1].thread.store(202, Relaxed);
+    slots[1].took_at[1].store(51, Relaxed); // 50 ms timestamp (+1)
+    assert_eq!(last_taker(&slots, 0), (101, 0));
+    assert_eq!(last_taker(&slots, 1), (202, 50));
+    slots[1].took_at[0].store(21, Relaxed);
+    assert_eq!(last_taker(&slots, 0), (202, 20));
 }
 
 #[cfg(test)]

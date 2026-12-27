@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Smoother with DLSS or FSR frame generation.** While it runs, NVIDIA's background shader work stops if Windows Developer Mode is on. On processors with 16 threads or more, the game's own threads also prepare the drawing work instead of extra ones it had to wait for. RTX 3070 8 GB, Ryzen 7 5800X3D, Series S, 1440p, DLSS Balanced, frame generation 2x, four drives each: 13 instead of 41 slow frames (over 50 ms) a minute, 1% low 19.2 instead of 16.4 real FPS, average 27.5 instead of 27.9. Nothing changes without frame generation. `LARP_DEFER_LISTS=1` and `LARP_D3D12_BG_MODE=default` bring the old way back.
+
 ## 1.1.3 - A startup crash fixed, and repairs for the native renderer
 
 - **Native renderer, Radeon cards:** the launcher keeps it closed on all Radeon cards for now. On RX 7000 and 9000 the graphics card often stopped responding within a minute. To help us test it, set `LARP_NATIVE_RADEON=1` under custom environment variables.

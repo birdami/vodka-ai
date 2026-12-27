@@ -60,7 +60,7 @@ fn fixture(aliases: usize, loaded: bool) -> (Mips, Arc<Hosted>, Vec<u64>) {
 
 fn plan(m: Mips) -> (Mips, Placement) {
     let lock = RwLock::new(Some(m));
-    let order = candidates(&lock, &[7], Caller::Worker).unwrap();
+    let order = candidates(&lock, &[7], Caller::Worker, false).unwrap();
     let mut batch = place(order, |_| {
         assert!(
             lock.try_write().is_ok(),
@@ -90,7 +90,7 @@ fn interleaved_aliases_stay_together_and_filter_as_a_group() {
     let last = insert(&mut m, other.slots[0].record.take().unwrap());
     m.slots.swap(1, 2);
     let lock = RwLock::new(Some(m));
-    let order = candidates(&lock, &[7], Caller::Worker).unwrap();
+    let order = candidates(&lock, &[7], Caller::Worker, false).unwrap();
     assert_eq!(order.len(), 2);
     assert!(order[0].handles.iter().map(|m| m.handle).eq([handles[0], last]));
     assert_eq!(order[1].handles[0].handle, handles[1]);
@@ -98,7 +98,7 @@ fn interleaved_aliases_stay_together_and_filter_as_a_group() {
     let mut m = lock.into_inner().unwrap().unwrap();
     m.store.by_name.get_mut(&NAME).unwrap().users += 1;
     let lock = RwLock::new(Some(m));
-    let order = candidates(&lock, &[7], Caller::Submission).unwrap();
+    let order = candidates(&lock, &[7], Caller::Submission, false).unwrap();
     assert_eq!(order.len(), 1);
     assert_eq!(order[0].handles[0].handle, handles[1]);
 }
@@ -186,7 +186,7 @@ fn blocked_driver_does_not_hold_handles_and_split_drain_can_retry_a_busy_batch()
         let lock = &lock;
         let ready = &ready;
         let worker = s.spawn(move || {
-            let order = candidates(lock, &[7], Caller::Worker).unwrap();
+            let order = candidates(lock, &[7], Caller::Worker, false).unwrap();
             let batch = place(order, |_| {
                 started.send(()).unwrap();
                 blocked.recv().unwrap();
@@ -218,11 +218,7 @@ fn blocked_driver_does_not_hold_handles_and_split_drain_can_retry_a_busy_batch()
     assert!(r.loaded.as_ref().unwrap().readback.on_card(&old));
 }
 
-#[test]
-fn sparse_retirement_keeps_the_last_reference_until_after_unlock() {
-    let mut m = Mips::default();
-    let texture = Hosted::for_compaction_test(7);
-    let weak = Arc::downgrade(&texture);
+fn keep_on(m: &mut Mips, texture: Arc<Hosted>) {
     m.store.by_name.insert(NAME, Stored {
         hosted: texture,
         key: [0; 14],
@@ -233,6 +229,42 @@ fn sparse_retirement_keeps_the_last_reference_until_after_unlock() {
     });
     m.store.kept.insert(1, NAME);
     m.store.kept_bytes = 65536;
+}
+
+#[test]
+fn preventive_passes_skip_only_heaps_pinned_by_kept_textures() {
+    for caller in [Caller::Worker, Caller::Submission] {
+        let (mut m, _, _) = fixture(1, true);
+        keep_on(&mut m, Hosted::for_compaction_test(7));
+        let lock = RwLock::new(Some(m));
+        let reader = lock.read().unwrap();
+        let order = candidates(&lock, &[6, 7], caller, true).unwrap();
+        assert!(order.is_empty());
+        assert_eq!(reader.as_ref().unwrap().store.kept_bytes, 65536);
+        drop(reader);
+
+        // Once pressure returns the same source can be emptied.
+        let order = candidates(&lock, &[6, 7], caller, false).unwrap();
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].rank, 1);
+        assert_eq!(lock.read().unwrap().as_ref().unwrap().store.kept_bytes, 0);
+
+        let (mut m, _, _) = fixture(1, true);
+        keep_on(&mut m, Hosted::for_compaction_test(6));
+        let lock = RwLock::new(Some(m));
+        let order = candidates(&lock, &[6, 7], caller, true).unwrap();
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].rank, 1);
+        assert_eq!(lock.read().unwrap().as_ref().unwrap().store.kept_bytes, 65536);
+    }
+}
+
+#[test]
+fn sparse_retirement_keeps_the_last_reference_until_after_unlock() {
+    let mut m = Mips::default();
+    let texture = Hosted::for_compaction_test(7);
+    let weak = Arc::downgrade(&texture);
+    keep_on(&mut m, texture);
     let lock = RwLock::new(Some(m));
     let removed = take_sparse_kept(&lock, Caller::Worker, |s| s.hosted.heap() == 7).unwrap();
     {
@@ -256,9 +288,9 @@ fn worker_completes_its_scan_after_contention_while_submission_skips_it() {
         let (signal, started) = mpsc::channel();
         let lock = &lock;
         let scan = s.spawn(move || {
-            assert!(candidates(lock, &[7], Caller::Submission).is_none());
+            assert!(candidates(lock, &[7], Caller::Submission, false).is_none());
             signal.send(()).unwrap();
-            candidates(lock, &[7], Caller::Worker).unwrap()
+            candidates(lock, &[7], Caller::Worker, false).unwrap()
         });
         started
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -275,7 +307,7 @@ fn calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurren
     // A concurrent reader (e.g. view_of or dstorage destination lookup) must
     // not block candidates() when no kept textures need dropping.
     let reader = lock.read().unwrap();
-    let order = candidates(&lock, &[7], Caller::Submission).expect("shared read scan");
+    let order = candidates(&lock, &[7], Caller::Submission, false).expect("shared read scan");
     assert_eq!(order.len(), 1);
     drop(reader);
 
@@ -387,11 +419,11 @@ fn last_sparse_heap_keeps_its_allocator_rank_for_every_alias() {
     let lock = RwLock::new(Some(m));
     let mut heaps: Vec<_> = (100..100 + COMPACT_HEAPS as u64).collect();
     for caller in [Caller::Worker, Caller::Submission] {
-        assert!(candidates(&lock, &heaps, caller).unwrap().is_empty());
+        assert!(candidates(&lock, &heaps, caller, false).unwrap().is_empty());
     }
     heaps[COMPACT_HEAPS - 1] = source.heap();
     for caller in [Caller::Worker, Caller::Submission] {
-        let order = candidates(&lock, &heaps, caller).unwrap();
+        let order = candidates(&lock, &heaps, caller, false).unwrap();
         assert_eq!(order.len(), 1);
         assert_eq!(order[0].rank, COMPACT_HEAPS - 1);
         assert!(Arc::ptr_eq(&order[0].hosted, &source));
