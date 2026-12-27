@@ -987,7 +987,7 @@ fn placement_room() -> u64 {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget is under [`SHARE_POOL_UNDER`]. Sharing saves memory and nothing else,
+/// budget is under [`share_pool_under`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
 /// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
@@ -1000,7 +1000,17 @@ pub(crate) fn share_pool() -> bool {
     // By the first usable figures, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: OnceLock<bool> = OnceLock::new();
-    ASKED.unwrap_or_else(|| cached_budget_under(&BY_BUDGET, SHARE_POOL_UNDER, figures))
+    ASKED.or_else(|| BY_BUDGET.get().copied()).unwrap_or_else(|| {
+        // The first look may make the device: its policy is known only after it.
+        let now = figures();
+        let under = share_pool_under(crate::vendor::policy().tiled_alias_allowed);
+        cached_budget_under(&BY_BUDGET, under, || now)
+    })
+}
+
+/// The budget under which the pool is shared, by whether it may be laid out in tiles.
+fn share_pool_under(tiled: bool) -> u64 {
+    if tiled { SHARE_TILED_POOL_UNDER } else { SHARE_POOL_UNDER }
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -1029,6 +1039,14 @@ pub(crate) const SHARE_UNDER: u64 = 10 << 30;
 /// 10 GB and paused Neural Rendering for memory. The rest of the tight policy,
 /// which moves copies to the PC's memory, stays at [`SHARE_UNDER`].
 const SHARE_POOL_UNDER: u64 = 12 << 30;
+
+/// [`SHARE_POOL_UNDER`] where the pool may be laid out in tiles
+/// (`tiled_alias_allowed`: not on AMD, not under Wine), which takes about a
+/// third of the memory of a host copy each. It covers 16 GB cards (a budget
+/// of 13.4 to 15.2 GB): as a Series X with PS5 Pro detail at 3440x1440, with
+/// a host copy each, one came within 600 MB of its budget, and some of its
+/// frames took twice as long.
+const SHARE_TILED_POOL_UNDER: u64 = 16 << 30;
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -1166,6 +1184,20 @@ mod tests {
             let f = Figures { budget: budget_mb << 20, system: budget_mb << 20, used: GIB };
             let under = |limit| cached_budget_under(&OnceLock::new(), limit, || Some(f));
             assert_eq!((under(SHARE_POOL_UNDER), under(SHARE_UNDER)), (shares, tight), "{budget_mb} MB");
+        }
+    }
+
+    #[test]
+    fn sixteen_gb_cards_share_the_alias_pool_in_tiles_alone() {
+        for (budget_mb, tiled, shares) in [
+            (10_971, false, true), (10_971, true, true),
+            (13_400, false, false), (13_400, true, true),
+            (15_227, false, false), (15_227, true, true),
+            (22_500, false, false), (22_500, true, false),
+        ] {
+            let f = Figures { budget: budget_mb << 20, system: budget_mb << 20, used: GIB };
+            let shared = cached_budget_under(&OnceLock::new(), share_pool_under(tiled), || Some(f));
+            assert_eq!(shared, shares, "{budget_mb} MB, tiles {tiled}");
         }
     }
 
