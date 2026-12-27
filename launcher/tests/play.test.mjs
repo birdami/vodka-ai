@@ -9,7 +9,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 // Exercise the actual page logic, mocking only the host, storage and queues.
 const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
-  'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
+  'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation', 'noteNativeStart',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
   'preparedFor', 'keptPreparations', 'keepPreparation', 'keptReady',
   'playHeading', 'homeText', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
@@ -85,6 +85,28 @@ test('a native preparation that ends well is remembered although it reports no t
   s.process = { kind: 'shaders', active: false, failed: true }
   assert.equal(s.finishPreparation(), false)
   assert.equal(s.shadersReady(), false)
+})
+
+test('native Play counts as prepared only once the game begins', () => {
+  const begins = 'INFO hustler_pc::start: everything is in place; the game begins'
+  const play = s => {
+    s.process = { kind: 'play', active: true }
+    s.beginPreparation()
+  }
+  const native = fixture()
+  native.config.launch.renderer = 'native'
+  play(native)
+  assert.equal(native.noteNativeStart('INFO hustler_pc::start: the player closed the game before it was prepared'), false)
+  assert.equal(native.shadersReady(), false)
+  assert.equal(native.noteNativeStart(begins), true)
+  assert.equal(native.shadersReady(), true)
+  play(native)
+  assert.equal(native.shadersReady(), true)
+
+  const normal = fixture()
+  play(normal)
+  assert.equal(normal.noteNativeStart(begins), false)
+  assert.equal(normal.shadersReady(), false)
 })
 
 test('prepared shaders are still ready after the launcher is started again', () => {

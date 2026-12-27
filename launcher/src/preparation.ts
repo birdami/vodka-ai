@@ -15,7 +15,7 @@ function preparationInputs(profile = state.config.launch.console): string {
     ...effects.map(key => state.values[key]), ...(launch.renderer === 'native' ? ['native'] : [])])
 }
 
-let activeInputs: { paths: string; settings: string; profile: string; native: boolean } | undefined
+let activeInputs: { paths: string; settings: string; profile: string; native: boolean; playing: boolean } | undefined
 // Benchmark variants can use a different profile from the one currently selected.
 const preparedProfiles = new Map<string, string>()
 let preparedInputs: string | undefined
@@ -61,14 +61,29 @@ function setPlayWhenDone(value: boolean): void {
   launchAfter = value
 }
 
+// Native Play prepares what is missing by itself, so its start is followed too.
 function beginPreparation(): void {
-  activeInputs = {
-    paths: preparationPaths(), settings: preparationInputs(), profile: state.config.launch.console,
-    native: state.config.launch.renderer === 'native',
-  }
+  const native = state.config.launch.renderer === 'native'
+  const playing = state.process?.kind === 'play'
+  activeInputs = playing && !native ? undefined : { paths: preparationPaths(), settings: preparationInputs(),
+    profile: state.config.launch.console, native, playing }
+  // Starting to play undoes nothing that was already prepared.
+  if (playing || !activeInputs) return
   preparedProfiles.delete(activeInputs.profile)
   keepPreparation(activeInputs.profile)
   preparedInputs = undefined
+}
+
+// Only this line proves that native Play got through: closing the window while it prepares ends the run well too.
+function noteNativeStart(text: string): boolean {
+  const inputs = activeInputs
+  if (!inputs?.playing || !text.includes('everything is in place; the game begins')) return false
+  activeInputs = undefined
+  if (inputs.paths !== preparationPaths()) return false
+  preparedInputs = inputs.settings
+  preparedProfiles.set(inputs.profile, inputs.settings)
+  keepPreparation(inputs.profile, inputs.settings)
+  return true
 }
 
 // Consume the one-shot request even on cancellation, failure or a path change.
@@ -94,4 +109,4 @@ function finishPreparation(): boolean {
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }
 
-export { beginPreparation, finishPreparation, playWhenDone, setPlayWhenDone, shadersReady }
+export { beginPreparation, finishPreparation, noteNativeStart, playWhenDone, setPlayWhenDone, shadersReady }
