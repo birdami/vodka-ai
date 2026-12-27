@@ -239,7 +239,7 @@ fn refresh_look(l: &mut Look) {
     }
     // Only published slabs may be absorbed by this sample. Reservations
     // still in CreateHeap remain charged across a frame boundary.
-    l.slabs = crate::ownedslab::stats().1;
+    l.slabs = crate::ownedslab::stats().1 + crate::directslab::published();
     l.record(frame, fresh_figures());
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
@@ -819,11 +819,22 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Price both texture and DEFAULT copy heap growth since the DXGI sample.
-/// Published and in-flight slab capacity are counted once in reserved().
+// Serialize the admission check and reservation across DEFAULT, GPU_UPLOAD
+// and committed copies. No pool lock or driver allocation is taken inside.
+pub(crate) fn copy_admission() -> std::sync::MutexGuard<'static, ()> {
+    static ADMISSION: Mutex<()> = Mutex::new(());
+    ADMISSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn reserved_slabs() -> u64 {
+    crate::ownedslab::reserved() + crate::directslab::reserved()
+}
+
+/// Price texture and local copy heap growth since the DXGI sample.
+/// Published and in-flight capacity are counted once in reserved_slabs().
 pub(crate) fn may_grow(bytes: u64) -> bool {
     may_grow_after(look(), bytes, || {
-        (crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved())
+        (crate::texheap::bytes().map(|[heaps, _]| heaps), reserved_slabs())
     })
 }
 
@@ -853,8 +864,19 @@ fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, slabs: u64, byte
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
+    let _admission = copy_admission();
+    place(bytes)
+}
+
+/// Check the growth target and the separate placement cap in one admission.
+/// Only place charges the sample, and only after both limits allow the copy.
+pub(crate) fn may_commit_copy(bytes: u64) -> bool {
+    let _admission = copy_admission();
+    may_grow(bytes) && place(bytes)
+}
+
+fn place(bytes: u64) -> bool {
+    let mut look = locked_look();
     let Some(f) = look.figures else { return true };
     if bytes > look.room(f) {
         return false;
@@ -897,7 +919,7 @@ impl Look {
     }
 
     fn room(&self, f: Figures) -> u64 {
-        self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
+        self.room_under(f, Self::copy_cap(f), reserved_slabs())
     }
 
     fn room_under(&self, f: Figures, cap: u64, reserved: u64) -> u64 {
@@ -929,7 +951,7 @@ pub(crate) fn copy_admission_mb() -> Option<[u64; 3]> {
     let look = *LOOK.try_lock().ok()?;
     let f = pressure_figures(look.figures)?;
     let cap = Look::copy_cap(f);
-    let room = look.room_under(f, cap, crate::ownedslab::reserved());
+    let room = look.room_under(f, cap, reserved_slabs());
     Some([f.used >> 20, cap >> 20, room >> 20])
 }
 

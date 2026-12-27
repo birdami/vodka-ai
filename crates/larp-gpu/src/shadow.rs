@@ -50,7 +50,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-use crate::host::{HostList, host};
+use crate::host::{HostList, TitleBacking, host};
+use crate::ownedslab::{self, PoolKind};
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
@@ -2658,6 +2659,9 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 #[cfg(test)]
+mod copy_spill_tests;
+
+#[cfg(test)]
 #[test]
 #[ignore = "requires D3D12 host lists and buffers"]
 fn hold_plain_then_note_equals_owned_use() {
@@ -2733,6 +2737,55 @@ fn direct_slab_uploads_preserve_adjacent_objects_and_descriptor_bounds() {
         tests::gpu_reads_pattern(host, &first.buffer, 0, 0x35);
         tests::gpu_reads_pattern(host, &second.buffer, stride, 0xa7);
     });
+}
+
+// A refused slab must not turn into a smaller local commitment.
+// Do not charge placement for a copy already destined for L0.
+fn overflow_copy<T>(
+    denied: bool, admit: impl FnOnce() -> bool,
+    spill: impl FnOnce() -> Option<T>, local: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if denied || !admit() {
+        return spill().or_else(local);
+    }
+    local()
+}
+
+fn copy_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Option<ownedslab::Placed>)> {
+    let host = host()?;
+    let gate = !host.uma && ownedslab::budget_gate_enabled();
+    let mut denied = false;
+    if let Some((buffer, placed)) = ownedslab::copy_slab(size, pool, false, |cap| {
+        denied = gate && !crate::cardmem::may_grow(cap);
+        !denied
+    }) {
+        return Some((buffer, Some(placed)));
+    }
+    let commit = |shared| {
+        let buffer = match pool {
+            PoolKind::Owned => host.owned_title_buffer(size, TitleBacking::Committed { shared })?,
+            PoolKind::Uploaded => host.uav_buffer_at(crate::hostmem::Pool::Copies, size, shared)?,
+        };
+        Some((buffer, None))
+    };
+    // Both backings are GPU-only. Leave the CPU mirror and its read-only
+    // promotion mark unset, even when the resource lives in system memory.
+    overflow_copy(
+        denied,
+        || !gate || crate::cardmem::may_commit_copy(size),
+        || ownedslab::copy_slab(size, pool, true, |_| true)
+            .map(|(buffer, placed)| (buffer, Some(placed)))
+            .or_else(|| commit(true)),
+        || commit(false),
+    )
+}
+
+#[test]
+fn refused_growth_spills_before_committing_and_keeps_a_driver_fallback() {
+    assert_eq!(overflow_copy(true, || unreachable!(), || Some(1), || Some(2)), Some(1));
+    assert_eq!(overflow_copy(false, || false, || Some(1), || Some(2)), Some(1));
+    assert_eq!(overflow_copy(false, || true, || unreachable!(), || Some(2)), Some(2));
+    assert_eq!(overflow_copy(true, || unreachable!(), || None, || Some(2)), Some(2));
 }
 
 impl Shadow {
@@ -3054,7 +3107,7 @@ impl Shadow {
     }
 
     /// The host copy of `[start, start + len)`, memory the GPU owns
-    /// (`crate::regions::owned`): a buffer in the card's memory of the
+    /// (`crate::regions::owned`): a GPU buffer of the
     /// copy's padded size, made zeroed. Shaped as a
     /// copy so that everything that binds, views or keeps one works on it
     /// unchanged; what copies does nothing ([`Shadow::refresh`],
@@ -3072,7 +3125,7 @@ impl Shadow {
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
             let buffer = match &place {
                 crate::poolheap::Where::Placed(heap, offset) => host()?
-                    .owned_title_buffer(size, Some((heap, *offset)))
+                    .owned_title_buffer(size, TitleBacking::Placed(heap, *offset))
                     .filter(|buffer| crate::poolheap::hold_alias(buffer, heap)),
                 crate::poolheap::Where::Tiled(heap, tiles) => host()?
                     .owned_title_buffer_reserved(size)
@@ -3095,15 +3148,9 @@ impl Shadow {
             Self::direct_copy(start, len, slice)
         } else {
             // Keep alias placements ahead of ownedslab and committed buffers.
-            let mut slab = None;
-            let pooled = pooled.or_else(|| {
-                let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
-                slab = Some(placed);
-                Some(buffer)
-            });
-            let buffer = match pooled {
-                Some(buffer) => buffer,
-                None => host()?.owned_title_buffer(size, None)?,
+            let (buffer, slab) = match pooled {
+                Some(buffer) => (buffer, None),
+                None => copy_buffer(size, PoolKind::Owned)?,
             };
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
             // SAFETY: a live buffer.
@@ -3131,13 +3178,13 @@ impl Shadow {
             start = format_args!("{start:#x}"),
             len,
             window,
-            "host copy: of memory the GPU owns, made in the card's memory"
+            "host copy: of memory the GPU owns"
         );
         Some(shadow)
     }
 
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
-    /// copy is the only holder of its bytes, in the card's memory. Not a
+    /// copy is the only holder of its bytes. Not a
     /// buffer object's copy ([`Shadow::uploaded_copy`]) nor the fed heap
     /// ([`Shadow::fed_copy`]): they have that shape, but title memory holds
     /// their bytes too, and the layer's readers read them there.
@@ -3235,7 +3282,7 @@ impl Shadow {
     ///
     /// With `FED_LEAD_LINES` (2 × 64 KiB = 128 KiB) of lead space before the
     /// fed heap's main buffer (`65,536 mod 12 = 4`), any 4-byte-aligned
-    /// 12-byte view—including offsets in the copy's first 128 KiB—lands on an
+    /// 12-byte view, including offsets in the copy's first 128 KiB, lands on an
     /// element of either the 1st or 2nd lead line without ever reading the
     /// lead padding. Loose windows carry a heap of their own with the same
     /// leading alias lines ([`window_mirror`], issue #266). Any other copy
@@ -3298,7 +3345,7 @@ impl Shadow {
     }
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
-    /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
+    /// [`Shadow::owned_copy`]'s, a GPU buffer of the
     /// object's padded size, made zeroed, optionally CPU-mapped; counted
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
@@ -3324,10 +3371,10 @@ impl Shadow {
             };
             let (buffer, object_direct, slab) = match direct {
                 Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-                None => match crate::ownedslab::shadow_buffer(size, false) {
-                    Some((buffer, placed)) => (buffer, None, Some(placed)),
-                    None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
-                },
+                None => {
+                    let (buffer, slab) = copy_buffer(size, PoolKind::Uploaded)?;
+                    (buffer, None, slab)
+                }
             };
             crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
             // SAFETY: a live buffer.
@@ -7202,7 +7249,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let mut spilled = false;
     let mut slab = None;
     let make_host = || {
-        let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
+        let placed = ownedslab::mapped_buffer(size).and_then(|(buffer, place)| {
             let mut data = std::ptr::null_mut();
             // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
             // pool. A failed mapping drops the resource and its slab charge.
