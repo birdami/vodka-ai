@@ -86,9 +86,17 @@ pub(crate) fn on() -> bool {
             return false;
         }
         let _ = AUTO.set(auto);
+        FOLLOWS_FG.store(follows_fg(asked.as_deref(), translator_logical()), Relaxed);
         start();
         true
     })
+}
+
+/// Whether frame generation decides who translates: with nothing asked for,
+/// and from 16 logical processors. On 12 the title's threads have no time for
+/// it (8% fewer real frames and more slow ones).
+fn follows_fg(asked: Option<&str>, logical: usize) -> bool {
+    asked.is_none_or(str::is_empty) && logical >= 16
 }
 
 /// The log line for a run whose `LARP_DEFER_LISTS` (lower case) turns
@@ -102,7 +110,7 @@ fn switched_off(asked: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod switch_tests {
-    use super::switched_off;
+    use super::{follows_fg, switched_off};
 
     #[test]
     fn a_run_without_deferred_lists_says_so() {
@@ -112,6 +120,10 @@ mod switch_tests {
         }
         for on in [None, Some(""), Some("1"), Some("auto"), Some("on")] {
             assert_eq!(switched_off(on), None, "{on:?}");
+        }
+        for (asked, follows) in [(None, true), (Some(""), true), (Some("1"), false), (Some("0"), false), (Some("auto"), false)] {
+            assert_eq!(follows_fg(asked, 16), follows, "{asked:?}");
+            assert!(!follows_fg(asked, 12), "{asked:?}");
         }
     }
 }
@@ -365,6 +377,10 @@ static AUTO: OnceLock<bool> = OnceLock::new();
 /// Whether threads of ours translate what is handed over now (always with
 /// `LARP_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
 static DEFERRING: AtomicBool = AtomicBool::new(true);
+/// The title's own threads translate while a generator runs ([`follows_fg`]). Ours are worth several percent of frame rate without one,
+/// but with one the submission's waits for them (`thin_wait_ms`) make the
+/// real frames uneven.
+static FOLLOWS_FG: AtomicBool = AtomicBool::new(false);
 static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
 
 fn deferring() -> bool {
@@ -384,6 +400,12 @@ pub(crate) fn frame(now: std::time::Instant) {
         }
     }
     if !AUTO.get().copied().unwrap_or(false) {
+        if FOLLOWS_FG.load(Relaxed) {
+            let ours = crate::dlssfg::generated_each() == 0;
+            if DEFERRING.swap(ours, Relaxed) != ours {
+                tracing::info!(ours, "deferred lists: who translates follows frame generation");
+            }
+        }
         return;
     }
     let mut adapt = held(&ADAPT);

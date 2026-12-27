@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Smoother with DLSS or FSR frame generation.** While it runs, NVIDIA's background shader work stops if Windows Developer Mode is on. On processors with 16 threads or more, the game's own threads also prepare the drawing work instead of extra ones it had to wait for. RTX 3070 8 GB, Ryzen 7 5800X3D, Series S, 1440p, DLSS Balanced, frame generation 2x, four drives each: 13 instead of 41 slow frames (over 50 ms) a minute, 1% low 19.2 instead of 16.4 real FPS, average 27.5 instead of 27.9. Nothing changes without frame generation. `LARP_DEFER_LISTS=1` and `LARP_D3D12_BG_MODE=default` bring the old way back.
+
 ## 1.1.2 - An experimental native renderer, and help for the NVIDIA crash
 
 - **Native renderer, experimental and off by default:** **Settings → Graphics → Experimental → Renderer**. It draws straight from the game's own data. In our test flights it was as fast as the normal renderer, with steadier frames on the open road and up to 0.4 GB more video memory. It needs Windows 11 24H2. HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods do not work with it yet, and it crashes on some cards. Your saves are backed up before it starts. The launcher keeps it closed on Radeon RX 6000 cards, where it does not run. From **Hustler** by **CoinTosser** and contributors, brought here by **Ibn_razzi** ([#340](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/340)).
