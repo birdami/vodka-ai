@@ -31,8 +31,6 @@ jobs:
     defaults:
       run:
         shell: powershell
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
@@ -44,15 +42,21 @@ jobs:
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
       # Another DXC version compiles different bytes, and the package check
-      # refuses them. Reuse the files of the last release, whose sources match.
-      - name: Take the shader replacements of the last release
+      # refuses them. Reuse the files of the last official release in this
+      # history, whose sources match. A copy of the project has no releases.
+      - name: Take the shader replacements of the last official release
         run: |
-          $tag = gh release view --json tagName -q .tagName
+          $hub = 'https://git.gtahub.st/ClemEsBot1/vodka-continued'
+          git fetch --no-tags $hub '+refs/tags/vodka-continued-*:refs/tags/vodka-continued-*'
+          if ($LASTEXITCODE) { throw 'Could not get the release tags from GTA Hub' }
+          $tag = git describe --tags --abbrev=0 --match 'vodka-continued-*'
           if ($LASTEXITCODE -or -not $tag) { throw 'No earlier release' }
           git diff --quiet $tag HEAD -- shaders
           if ($LASTEXITCODE) { throw "shaders/ changed since $tag. Build this release locally." }
-          gh release download $tag -p vodka-continued-win64.zip -p SHA256SUMS.txt -D $env:RUNNER_TEMP
-          if ($LASTEXITCODE) { throw 'Download failed' }
+          foreach ($file in 'vodka-continued-win64.zip', 'SHA256SUMS.txt') {
+            curl.exe -fsSL --retry 5 -o (Join-Path $env:RUNNER_TEMP $file) "$hub/releases/download/$tag/$file"
+            if ($LASTEXITCODE) { throw "Could not download $file of $tag" }
+          }
           $zip = Join-Path $env:RUNNER_TEMP 'vodka-continued-win64.zip'
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           if (-not (Select-String -Quiet -SimpleMatch $hash (Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'))) { throw 'Wrong checksum' }
