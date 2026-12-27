@@ -544,6 +544,14 @@ impl Config {
             launch.console = defaults.console;
             dirty = true;
         }
+        if !RENDERERS.contains(&launch.renderer.as_str()) {
+            eprintln!(
+                "Repaired invalid launcher config ({scope}): renderer {:?} -> {:?}",
+                launch.renderer, defaults.renderer
+            );
+            launch.renderer = defaults.renderer;
+            dirty = true;
+        }
         if !resolution_supported(&launch.resolution) {
             eprintln!(
                 "Repaired invalid launcher config ({scope}): resolution {:?} -> {:?}",
@@ -1434,6 +1442,27 @@ mod tests {
             assert!(!text.contains(stale), "{stale} left in {text}");
         }
         assert_eq!(Config::load(dir.path()).unwrap(), loaded);
+    }
+
+    /// A choice that validation refuses and the repair forgets stays in the
+    /// file, and with it no setting can be saved any more.
+    #[test]
+    fn an_unknown_choice_of_any_launch_option_does_not_block_saves() {
+        let plain = serde_json::to_value(Config::default()).unwrap();
+        for (key, value) in plain["launch"].as_object().unwrap() {
+            // With an unknown `dsInput` the file is not read at all.
+            if !value.is_string() || key == "dsInput" {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut saved = plain.clone();
+            saved["launch"][key] = "of-another-build".into();
+            fs::write(dir.path().join("launcher-config.json"), saved.to_string()).unwrap();
+            let loaded = Config::load(dir.path()).unwrap();
+            loaded
+                .save(dir.path())
+                .unwrap_or_else(|error| panic!("{key}: {error:#}"));
+        }
     }
 
     #[test]
