@@ -90,7 +90,7 @@ fn interleaved_aliases_stay_together_and_filter_as_a_group() {
     let last = insert(&mut m, other.slots[0].record.take().unwrap());
     m.slots.swap(1, 2);
     let lock = RwLock::new(Some(m));
-    let order = candidates(&lock, &[7], Caller::Worker).unwrap();
+    let order = candidates(&lock, &[7], Caller::Worker, false).unwrap();
     assert_eq!(order.len(), 2);
     assert!(order[0].handles.iter().map(|m| m.handle).eq([handles[0], last]));
     assert_eq!(order[1].handles[0].handle, handles[1]);
@@ -98,7 +98,7 @@ fn interleaved_aliases_stay_together_and_filter_as_a_group() {
     let mut m = lock.into_inner().unwrap().unwrap();
     m.store.by_name.get_mut(&NAME).unwrap().users += 1;
     let lock = RwLock::new(Some(m));
-    let order = candidates(&lock, &[7], Caller::Submission).unwrap();
+    let order = candidates(&lock, &[7], Caller::Submission, false).unwrap();
     assert_eq!(order.len(), 1);
     assert_eq!(order[0].handles[0].handle, handles[1]);
 }

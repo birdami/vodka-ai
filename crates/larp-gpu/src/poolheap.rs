@@ -210,14 +210,22 @@ struct Layout {
     released: HashSet<u64>,
 }
 
+impl Layout {
+    /// The heaps made with the layout and the tile chunks made since.
+    fn all_heaps(&self) -> Vec<ID3D12Heap> {
+        let mut heaps = self.heaps.clone();
+        if let Some(tc) = &self.tile_chunks {
+            heaps.extend(tc.allocated_chunks());
+        }
+        heaps
+    }
+}
+
 impl Drop for Layout {
     fn drop(&mut self) {
         // Retired layouts drop outside STATE, with a live heap reference.
         // Lists can still name them even after the last title object goes.
-        let mut all_heaps = self.heaps.clone();
-        if let Some(tc) = &self.tile_chunks {
-            all_heaps.extend(tc.allocated_chunks());
-        }
+        let all_heaps = self.all_heaps();
         if !all_heaps.is_empty() && let Some(host) = crate::host::host() {
             for heap in &all_heaps {
                 crate::residency::heap_priority(&host.device, heap, false);
@@ -499,7 +507,7 @@ pub(crate) fn retry_views(keys: HashSet<u64>, cleared: u32) {
 /// queued tile mappings can keep its heaps alive long after a cut.
 fn demote_retired(retired: &[Layout], device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     for layout in retired {
-        for heap in &layout.heaps {
+        for heap in &layout.all_heaps() {
             crate::residency::heap_priority(device, heap, false);
         }
     }
