@@ -732,8 +732,8 @@ function renderTitleSettingRow(def: Definition): string {
     </div>`
 }
 
-// Some catalogs use "Native" for display resolution. Give controller input
-// its own translation key while keeping the English selector compact.
+// "Native" names the renderer. Give controller input its own translation key
+// while keeping the English selector compact.
 function launchChoiceLabel(label: string): string {
   return label === 'Native input' && getLanguage() === 'en' ? 'Native' : t(label)
 }

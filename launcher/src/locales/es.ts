@@ -1887,7 +1887,7 @@ export default {
   "Launch options": "Opciones de inicio",
   "More launch options": "Más opciones de inicio",
   "Motion blur and depth of field {0}": "Desenfoque de movimiento y profundidad de campo: {0}",
-  "Native": "Nativa",
+  "Native": "Nativo",
   "Other versions": "Otras versiones",
   "Play now (may stutter)": "Jugar ya (puede haber tirones)",
   "Play when done": "Jugar al terminar",

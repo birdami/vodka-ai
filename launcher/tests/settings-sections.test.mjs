@@ -836,11 +836,14 @@ test('the renderer is a choice under Graphics on Windows only, and its messages 
   assert.deepEqual(field.choices.map(([value]) => value), allowed)
   assert.ok(groups.graphics.find(([label]) => label === 'Experimental')[1].includes('renderer'))
   const { backendText } = await import('../src/backend-text.ts')
+  const [, [, choice]] = field.choices
   const native = rust('../src-tauri/src/process/native.rs').match(/"(The native renderer is missing[^"]+)"/)[1]
   const backup = rust('../src-tauri/src/process/runner.rs').match(/"(Your saves could not be backed up[^"]+)"/)[1]
   try {
     for (const [lang] of LAUNCHER_LANGUAGES.filter(([code]) => code !== 'auto')) {
       await setLanguage(lang)
+      // The choice has the word its description opens with, not the one for the display's resolution.
+      assert.ok(t(field.description).slice(0, 40).toLowerCase().includes(t(choice).toLowerCase()), `${lang}: ${t(choice)}`)
       const place = [t('Settings'), t('Graphics'), t('Renderer')].join(' → ')
       for (const message of [backendText(native), backendText(`${backup}: The drive is full`)]) {
         assert.ok(message.includes(place) && message.includes(t('Normal')), `${lang}: ${message}`)

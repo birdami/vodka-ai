@@ -1887,7 +1887,7 @@ export default {
   "Launch options": "خيارات التشغيل",
   "More launch options": "المزيد من خيارات التشغيل",
   "Motion blur and depth of field {0}": "ضبابية الحركة وعمق المجال: {0}",
-  "Native": "الدقة الأصلية",
+  "Native": "أصلي",
   "Other versions": "إصدارات أخرى",
   "Play now (may stutter)": "العب الآن (قد يحدث تقطّع)",
   "Play when done": "اللعب بعد التجهيز",

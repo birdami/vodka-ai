@@ -1415,7 +1415,7 @@ export default {
   "NVIDIA shader cache profile applied.": "Профиль кэша шейдеров NVIDIA применён.",
   "NVIDIA shader profile needs no changes": "Профиль шейдеров NVIDIA менять не нужно",
   "NVIDIA shader profile requires administrator rights": "Для применения профиля шейдеров NVIDIA нужны права администратора",
-  "Native": "Исходное разрешение",
+  "Native": "Нативный",
   "Native / DLAA": "Исходное разрешение / DLAA",
   "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).": "Генерация кадров DLSS и Reflex. RTX 40/50 поддерживаются напрямую, RTX 20/30 — через MFG-Unlocker.",
   "PC key": "Клавиша ПК",

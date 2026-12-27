@@ -1887,7 +1887,7 @@ export default {
   "Launch options": "Başlatma seçenekleri",
   "More launch options": "Diğer başlatma seçenekleri",
   "Motion blur and depth of field {0}": "Hareket bulanıklığı ve alan derinliği: {0}",
-  "Native": "Doğal",
+  "Native": "Yerel",
   "Other versions": "Diğer sürümler",
   "Play now (may stutter)": "Şimdi oyna (takılmalar olabilir)",
   "Play when done": "Bitince oyna",
