@@ -151,6 +151,7 @@ mod texlevels;
 mod texture;
 mod titleviews;
 mod planes;
+mod presentqueue;
 mod stall;
 pub use stall::{disk_read, notices_from, settings_applied};
 #[cfg(feature = "diagnostics")]

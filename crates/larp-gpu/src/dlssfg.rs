@@ -1803,6 +1803,7 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        host.behind_last_present();
         let ran = self.run_if(host, false, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1852,8 +1853,7 @@ impl Presenting {
         let entered = Instant::now();
         let hr = {
             let _guard = host.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the submitted list fills the current buffer of this swap chain.
-            unsafe { self.swap_chain.Present(sync_interval, flags) }
+            host.present_behind(&self.swap_chain, (sync_interval, flags), &self.fence, self.sent)
         };
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
@@ -2754,6 +2754,7 @@ fn streamline_frame(
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
             crate::host::settle_for_sync();
+            host.drain_presents();
         }
         crate::streamline::dlssg(None, count, retain_when_off(Some(Generator::Dlss)));
         false

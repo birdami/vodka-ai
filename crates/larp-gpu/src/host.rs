@@ -279,6 +279,9 @@ pub(crate) struct Host {
     presenter: Mutex<Option<Presenter>>,
     /// Shared only by the direct presenter and the FSR pacer, never by submission.
     pub(crate) present_lock: Mutex<()>,
+    /// The swap chain's own queue (`LARP_PRESENT_QUEUE`); without it the
+    /// swap chain is on the graphics queue.
+    present_queue: Option<crate::presentqueue::PresentQueue>,
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
@@ -4837,6 +4840,7 @@ fn create(
             );
         }
         tracing::info!("host device: D3D12 device made");
+        let present_queue = crate::presentqueue::PresentQueue::asked(&device);
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         if policy.sampler_priming == crate::vendor::SamplerPriming::NativeRoots {
             crate::pipeline::samplers::prime(&device);
@@ -4865,6 +4869,7 @@ fn create(
             messages,
             presenter: Mutex::new(None),
             present_lock: Mutex::new(()),
+            present_queue,
             adapter,
             adapter_memory: OnceLock::new(),
             shadow_od: policy.shadow_od,
@@ -23666,7 +23671,61 @@ impl Meter {
     }
 }
 
+/// How long the last present may take to be done with before the swap chain's
+/// buffers are made again (as `crate::dlssfg::before_resize` gives its own).
+const PRESENT_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl Host {
+    /// What the graphics queue gets from here on writes the next picture into
+    /// the swap chain's buffer, or is read by the frame generation behind it:
+    /// with a queue of the swap chain's own ([`crate::presentqueue`]) it goes
+    /// behind the present before.
+    pub(crate) fn behind_last_present(&self) {
+        let Some(own) = &self.present_queue else { return };
+        match own.hold(&self.queues[crate::queues::GRAPHICS]) {
+            Ok(true) => crate::cardzones::behind(crate::queues::GRAPHICS, crate::cardzones::WAIT_PRESENT),
+            Ok(false) => {}
+            Err(e) => fail_hr(e.code(), format_args!("the graphics queue could not be told to wait for the last present ({e})")),
+        }
+    }
+
+    /// Presents the picture that lists on the graphics queue wrote, the last
+    /// of them signalled as `value` of `fence` (0: they have run). Called with
+    /// [`Host::present_lock`] held.
+    pub(crate) fn present_behind(
+        &self,
+        swap_chain: &IDXGISwapChain3,
+        (sync_interval, flags): (u32, DXGI_PRESENT),
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::HRESULT {
+        let ordered = |what: &str, result: windows::core::Result<()>| {
+            if let Err(e) = result {
+                fail_hr(e.code(), format_args!("the swap chain's queue could not be {what} ({e})"));
+            }
+        };
+        if let Some(own) = self.present_queue.as_ref().filter(|_| value != 0) {
+            ordered("told to wait for the picture", own.behind(fence, value));
+        }
+        // SAFETY: the lists behind `value` fill the current buffer of this live swap chain.
+        let hr = unsafe { swap_chain.Present(sync_interval, flags) };
+        if let Some(own) = &self.present_queue {
+            ordered("signalled behind a present", own.presented());
+        }
+        hr
+    }
+
+    /// Waits until the last present and what was generated to it are done
+    /// with (nothing to wait for with the swap chain on the graphics queue,
+    /// whose flights the caller settles).
+    pub(crate) fn drain_presents(&self) {
+        if let Some(own) = &self.present_queue
+            && !own.drained(PRESENT_DRAIN)
+        {
+            fail(format_args!("the last present on the swap chain's queue was not done with after {PRESENT_DRAIN:?}"));
+        }
+    }
+
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
     /// order (`crate::planes`); the window's picture has the size of the
@@ -23760,6 +23819,7 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
+            self.drain_presents();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -23814,6 +23874,7 @@ impl Host {
         let xefg = crate::xefg::presents();
         crate::sharpen::trim_disabled();
         crate::framewarp::trim_disabled();
+        self.behind_last_present();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
@@ -23965,6 +24026,9 @@ impl Host {
                     0
                 }
             };
+            // The picture's lists are behind this value of the graphics queue's
+            // fence; taken before the title's next frame can send more.
+            let composed = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
@@ -24004,7 +24068,7 @@ impl Host {
                 let hr = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
                     entry = std::time::Instant::now();
-                    p.swap_chain.Present(sync_interval, flags)
+                    self.present_behind(&p.swap_chain, (sync_interval, flags), &self.fences[crate::queues::GRAPHICS], composed)
                 };
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
@@ -24125,9 +24189,8 @@ impl Host {
             {
                 intel
             } else {
-                factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?
+                let queue = self.present_queue.as_ref().map_or(&self.queues[crate::queues::GRAPHICS], |own| own.queue());
+                factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
