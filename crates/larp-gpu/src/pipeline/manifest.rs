@@ -332,6 +332,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FRAME_CATCH_UP",
     "LARP_FLIP_REBASE",
     "LARP_PRESENT_MAX_INFLIGHT",
+    // Which queue the swap chain is made on (`presentqueue`).
+    "LARP_PRESENT_QUEUE",
     // Anti-Lag 2 only paces presents; it reaches no pipeline description.
     "LARP_ANTI_LAG",
     "LARP_MEM_LOG",
@@ -1629,7 +1631,7 @@ mod tests {
             "LARP_DISPLAY", "LARP_WINDOW_MEMORY",
             "LARP_PANEL_POSITION", "LARP_MENU_SCALE", "LARP_OVERLAY_OPACITY",
             "LARP_FRAME_PACING", "LARP_PSO_ACTIVITY",
-            "LARP_FRAME_WAITABLE_TIMER", "LARP_PRESENT_GATE",
+            "LARP_FRAME_WAITABLE_TIMER", "LARP_PRESENT_GATE", "LARP_PRESENT_QUEUE",
             "LARP_FRAME_FLIP_CAP_ONLY",
             "LARP_SAFECOPY_COMPACT",
             "LARP_DESCRIPTOR_SINGLE_PASS",
