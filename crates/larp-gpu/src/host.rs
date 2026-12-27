@@ -28813,7 +28813,8 @@ mod removal_report_tests {
         list.bump_indirect_epoch();
         let epoch = list.indirect_epoch();
         list.compute_run.store(3, Ordering::Relaxed);
-        list.deferred().budget_zeroed = true;
+        // Charged on the card, or no recording may follow.
+        assert!(list.budget_with_notes(false).is_some() && list.deferred().budget_zeroed);
         // Not left open by a title close: nothing to take.
         assert!(!list.tail_open() && !list.claim_tail());
         // The recording ends and another follows: still open.

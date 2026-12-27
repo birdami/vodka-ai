@@ -7128,6 +7128,8 @@ mod tests {
             list.list.Dispatch(1, 1, 1);
             list.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             list.list.CopyBufferRegion(&back, 0, &out, 0, bytes as u64);
+            // Recorded past the list's own calls: one without work is not sent.
+            list.note_gpu_work();
             list.defer_read_back(back, read.as_mut_ptr().cast(), [bytes, 1, bytes]);
             list.close();
             host.execute(&[&list]);
