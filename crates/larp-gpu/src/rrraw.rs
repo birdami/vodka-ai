@@ -110,17 +110,28 @@ struct Seen {
 impl Seen {
     /// The previous frame can present between a prepass and its cull, which moves the sequence on by
     /// one. The words still belong to this frame: every prepass replaces the pending ones.
-    fn take_boot_prepass_rays(&mut self, frame: BootFrame) -> Option<(BootFrame, Arc<HostTexture>, [u32; 2])> {
-        take_boot_prepass_entry(&mut self.boot_prepass_rays, frame)
+    ///
+    /// `culled`: the words a cull has, if it is known which. The title culls the rays of its alpha
+    /// and of its water with the same program, on lists that other threads record, so one of those
+    /// can come between the opaque prepass and its own cull. It leaves the pending words to that one.
+    fn take_boot_prepass_rays(
+        &mut self,
+        frame: BootFrame,
+        culled: Option<&Arc<HostTexture>>,
+    ) -> Option<(BootFrame, Arc<HostTexture>, [u32; 2])> {
+        take_boot_prepass_entry(&mut self.boot_prepass_rays, frame, culled)
     }
 }
 
 fn take_boot_prepass_entry<T, U>(
-    slot: &mut Option<(BootFrame, T, U)>,
+    slot: &mut Option<(BootFrame, Arc<T>, U)>,
     frame: BootFrame,
-) -> Option<(BootFrame, T, U)> {
-    if slot.as_ref().is_some_and(|(pending, _, _)| {
-        pending.generation == frame.generation && matches!(frame.sequence.checked_sub(pending.sequence), Some(0 | 1))
+    culled: Option<&Arc<T>>,
+) -> Option<(BootFrame, Arc<T>, U)> {
+    if slot.as_ref().is_some_and(|(pending, rays, _)| {
+        pending.generation == frame.generation
+            && matches!(frame.sequence.checked_sub(pending.sequence), Some(0 | 1))
+            && culled.is_none_or(|culled| Arc::ptr_eq(culled, rays))
     }) {
         slot.take()
     } else {
@@ -814,15 +825,13 @@ fn boot_dispatched(list: &HostList, frame: BootFrame, role: Role, lookup: Lookup
             return false;
         }
         Role::Cull => {
-            let pending = seen().take_boot_prepass_rays(frame);
+            let culled = input(lookup, CULL_RAYS, "the culled ray words are not bound");
+            let pending = seen().take_boot_prepass_rays(frame, culled.as_ref().ok().map(|culled| &culled.copy));
             if let Some((_, rays, grid)) = pending {
                 let save = || {
-                    let bound = input(lookup, CULL_RAYS, "the culled ray words are not bound")?;
-                    if !Arc::ptr_eq(&bound.copy, &rays) {
-                        return Err("the culled ray words are not the ones of the prepass");
-                    }
+                    let binding = culled?.binding;
                     let target = boot_rays(frame, grid)?;
-                    copy_to_stable(list, (&rays, bound.binding), &target, grid, DXGI_FORMAT_R32_UINT)
+                    copy_to_stable(list, (&rays, binding), &target, grid, DXGI_FORMAT_R32_UINT)
                 };
                 match save() {
                     Ok(()) => state::boot_producer(list, frame, Producer::Rays),
@@ -920,7 +929,7 @@ fn boot_opaque_rays(
     extent: [u32; 2],
 ) -> Result<(ID3D12Resource, Option<Arc<HostTexture>>), &'static str> {
     hit::list2(&list.list)?;
-    let pending = seen().take_boot_prepass_rays(frame);
+    let pending = seen().take_boot_prepass_rays(frame, None);
     if let Some((_, rays, _)) = pending {
         state::boot_producer(list, frame, Producer::Rays);
         Ok((rays.texture.clone(), Some(rays)))
@@ -2000,6 +2009,59 @@ mod tests {
         assert_eq!(words, [[11, 22], [33, 44]]);
     }
 
+    /// The title culls the rays of its alpha with the program of the opaque ones, and another thread
+    /// may record that first. The energy pass still gets the opaque words of this frame.
+    #[test]
+    fn rr_raw_a_cull_of_other_rays_first_does_not_cost_the_frame_its_opaque_words() {
+        if !state::tests::alone("LARP_TEST_RR_RAW_OTHER_CULL", &[]) {
+            return;
+        }
+        state::tests::arm_beer();
+        crate::dlss::raw_render_for_test([4, 4]);
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        // The title's own: 4 x 4, R32_UINT, made to be written through views.
+        let [opaque, alpha] = [(); 2].map(|()| {
+            let heap = [1u32, 0, 0, 1, 1];
+            let desc = [3u32, 0, 0, 0, 4, 0, 4, 0x10001, 42, 1, 0, 0, 4, 0];
+            let mut title = std::ptr::null();
+            let made = crate::resource::create_committed(
+                std::ptr::null(), heap.as_ptr().cast(), 0, desc.as_ptr().cast(), 8, std::ptr::null(),
+                std::ptr::from_ref(&ID3D12Resource::IID).cast(), &mut title,
+            );
+            assert_eq!(made, 0);
+            title
+        });
+        let mut f = energy::tests::Fixture::on_device(host.device.clone());
+        let words: Vec<u32> = (1..=16).collect();
+        let bytes = energy::tests::bytes_u32(words.clone());
+        let source = f.texture([4, 4], DXGI_FORMAT_R32_UINT, 4, &bytes, D3D12_RESOURCE_STATE_COPY_SOURCE, false);
+        let copy = crate::resource::host_copy(opaque).unwrap();
+        let (written, filled) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        unsafe {
+            f.list.ResourceBarrier(&[crate::host::transition(&copy.texture, written, filled)]);
+            f.list.CopyResource(&copy.texture, &source);
+            f.list.ResourceBarrier(&[crate::host::transition(&copy.texture, filled, written)]);
+        }
+        f.run();
+        f.list = list.list.clone();
+
+        let frame = state::boot_frame().unwrap();
+        for (role, slot, title) in
+            [(Role::Prepass, RAYS, opaque), (Role::Cull, CULL_RAYS, alpha), (Role::Cull, CULL_RAYS, opaque)]
+        {
+            let view = || View::Unordered(title as usize, 0, None);
+            behind_program([view()].into_iter(), || {
+                boot_dispatched(&list, frame, role, &|table, at| ((table, at) == slot).then(view))
+            });
+        }
+        let (_, _, saved) = seen().boot_rays.clone().expect("the cull of the opaque rays saves their words");
+        let saved = f.read(&saved, 4, energy::GUIDES_READ);
+        list.close();
+        host.wait_for_test(&[&list]);
+        assert_eq!(saved.u32_words(), words);
+    }
+
     /// The streaming runs out of memory while a pass has looked at whether it may read, but has not
     /// taken its texture yet.
     #[test]
@@ -2138,21 +2200,41 @@ mod tests {
         let later = BootFrame { sequence: 3, id: 3, ..frame };
         let stale = BootFrame { generation: frame.generation + 1, ..next };
 
-        let mut slot = Some((frame, "rays", [64u32, 48]));
-        assert!(take_boot_prepass_entry(&mut slot, later).is_none(), "Cull on a later frame leaves pending alone");
-        assert!(take_boot_prepass_entry(&mut slot, earlier).is_none(), "earlier sequence leaves pending alone");
-        assert!(take_boot_prepass_entry(&mut slot, stale).is_none(), "another generation leaves pending alone");
+        let rays = Arc::new("rays");
+        let mut slot = Some((frame, rays.clone(), [64u32, 48]));
+        assert!(take_boot_prepass_entry(&mut slot, later, None).is_none(), "Cull on a later frame leaves pending alone");
+        assert!(take_boot_prepass_entry(&mut slot, earlier, None).is_none(), "earlier sequence leaves pending alone");
+        assert!(take_boot_prepass_entry(&mut slot, stale, None).is_none(), "another generation leaves pending alone");
         assert!(slot.is_some());
 
-        let taken = take_boot_prepass_entry(&mut slot, frame).expect("same frame consumes pending");
-        assert_eq!(taken, (frame, "rays", [64, 48]));
+        let taken = take_boot_prepass_entry(&mut slot, frame, None).expect("same frame consumes pending");
+        assert_eq!(taken, (frame, rays.clone(), [64, 48]));
         assert!(slot.is_none());
-        assert!(take_boot_prepass_entry(&mut slot, frame).is_none());
+        assert!(take_boot_prepass_entry(&mut slot, frame, None).is_none());
 
-        slot = Some((frame, "rays", [64, 48]));
-        let taken = take_boot_prepass_entry(&mut slot, next)
+        slot = Some((frame, rays.clone(), [64, 48]));
+        let taken = take_boot_prepass_entry(&mut slot, next, None)
             .expect("a present between Prepass and Cull does not lose the pending rays");
-        assert_eq!(taken, (frame, "rays", [64, 48]));
+        assert_eq!(taken, (frame, rays, [64, 48]));
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn rr_raw_the_cull_of_other_rays_leaves_the_opaque_words_to_their_own() {
+        let frame = BootFrame { generation: 7, sequence: 1, id: 1, token: Token::STOCK };
+        let next = BootFrame { sequence: 2, id: 2, ..frame };
+        // What the two textures hold does not tell them apart.
+        let [opaque, alpha] = [Arc::new("ray words"), Arc::new("ray words")];
+
+        let mut slot = Some((frame, opaque.clone(), [64u32, 48]));
+        for of in [frame, next] {
+            assert!(take_boot_prepass_entry(&mut slot, of, Some(&alpha)).is_none(), "the alpha's cull has words of its own");
+            assert!(slot.is_some(), "the opaque words still wait for their cull");
+        }
+        let (_, taken, _) = take_boot_prepass_entry(&mut slot, frame, Some(&opaque)).expect("the opaque cull finds them");
+        assert!(Arc::ptr_eq(&taken, &opaque) && slot.is_none());
+
+        slot = Some((frame, opaque, [64, 48]));
+        assert!(take_boot_prepass_entry(&mut slot, frame, None).is_some(), "a cull that cannot tell its words may have had these");
     }
 }
