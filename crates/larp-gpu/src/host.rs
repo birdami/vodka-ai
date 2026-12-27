@@ -5522,6 +5522,10 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped whenever a title compute dispatch (direct or indirect) is
+    /// recorded on this list; deduplicates back-to-back `Wait::WindowMask`
+    /// barriers when no intervening compute shader ran.
+    compute_epoch: std::sync::atomic::AtomicU64,
     /// Title dispatches recorded since the list opened or since the last
     /// barrier of [`crate::barriers::before_dispatch`].
     pub(crate) compute_run: std::sync::atomic::AtomicU32,
@@ -14379,6 +14383,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                compute_epoch: std::sync::atomic::AtomicU64::new(0),
                 compute_run: std::sync::atomic::AtomicU32::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
@@ -19723,6 +19728,7 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.compute_epoch.store(0, Ordering::Relaxed);
         self.compute_run.store(0, Ordering::Relaxed);
         clear_deferred(&self.record, &self.held_lately);
         drop(self.take_live());
@@ -19922,6 +19928,19 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn indirect_epoch(&self) -> u64 {
         self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Bumps the list's compute dispatch epoch whenever a title compute
+    /// dispatch (direct or indirect) is recorded.
+    #[inline(always)]
+    pub(crate) fn bump_compute_epoch(&self) {
+        self.compute_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current title compute dispatch epoch for this recording.
+    #[inline(always)]
+    pub(crate) fn compute_epoch(&self) -> u64 {
+        self.compute_epoch.load(Ordering::Relaxed)
     }
 
     #[cfg_attr(feature = "diagnostics", track_caller)]

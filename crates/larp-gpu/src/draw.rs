@@ -1039,6 +1039,9 @@ pub(crate) struct State {
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
     clamp_run: Option<crate::indirect::ClampRun>,
+    /// `(list.id(), list.compute_epoch())` for which `Wait::WindowMask` has
+    /// already been emitted on the current open command list.
+    window_mask_wait: Option<(u64, u64)>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -3819,6 +3822,7 @@ impl State {
         self.indirect_args_pin = None;
         self.indirect_count_pin = None;
         self.clamp_run = None;
+        self.window_mask_wait = None;
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -7352,6 +7356,7 @@ impl State {
             carried_inputs,
             rect_indirect_cache,
             clamp_run,
+            window_mask_wait,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -7474,6 +7479,7 @@ impl State {
         carried_inputs.clear();
         *rect_indirect_cache = None;
         *clamp_run = None;
+        *window_mask_wait = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -7632,6 +7638,7 @@ impl State {
             carried_inputs,
             rect_indirect_cache: _,
             clamp_run,
+            window_mask_wait,
             fed_held: _,
             kept_list: _,
             kept_ptrs: _,
@@ -7727,6 +7734,7 @@ impl State {
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         // Only adjacent indirect executions of one recording share a clamp.
         *clamp_run = None;
+        *window_mask_wait = None;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -8415,6 +8423,7 @@ impl State {
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
         self.rect_indirect_cache = None;
         self.clamp_run = None;
+        self.window_mask_wait = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -10630,6 +10639,7 @@ impl State {
                 }
             })
         });
+        list.bump_compute_epoch();
         if p.stages.iter().any(|s| {
             let t = s.translated();
             t.stores || t.replaced
@@ -16265,8 +16275,12 @@ impl State {
             && (parts.is_some() || stride == crate::indirect::PART_BYTES as u32);
         // Ahead of the refresh, any rectangle expansion and the fetch. It
         // advances `indirect_epoch`, so nothing cached of these arguments or
-        // the shaders' inputs from before it is reused.
-        if p.indirect.needs_window_mask_wait(window_fence_enabled) {
+        // the shaders' inputs from before it is reused. Back-to-back window
+        // draws on the same list with no intervening title compute dispatch
+        // share one barrier.
+        if p.indirect.needs_window_mask_wait(window_fence_enabled)
+            && should_emit_window_mask_wait(&mut self.window_mask_wait, (list.id(), list.compute_epoch()))
+        {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
         }
         let mut run = self.clamp_run.take();
@@ -16443,6 +16457,9 @@ impl State {
         // `indirect_epoch` when `writes_or_replaced` is true; compute dispatches
         // bump here. Read-only mesh draws leave `indirect_epoch` intact so
         // `PromotedStageCache`, `BundleRecordCache`, `Sent`, and CBV caches stay warm.
+        if kind == DISPATCH {
+            list.bump_compute_epoch();
+        }
         if writes_buffers {
             if kind == DISPATCH {
                 list.bump_indirect_epoch();
@@ -16554,6 +16571,17 @@ impl State {
 
 fn window_fence_setting(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
+}
+
+/// Returns `true` and records `key` when `Wait::WindowMask` has not yet been
+/// emitted for `(list_id, compute_epoch)` on the current open command list.
+#[inline]
+fn should_emit_window_mask_wait(last: &mut Option<(u64, u64)>, key: (u64, u64)) -> bool {
+    if *last == Some(key) {
+        return false;
+    }
+    *last = Some(key);
+    true
 }
 
 /// `LARP_WINDOW_FENCE=0` leaves the distant windows to the title's barriers.
@@ -18117,6 +18145,36 @@ mod tests {
         }
         for off in ["0", " 0 \n"] {
             assert!(!window_fence_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn window_mask_wait_deduplicates_until_compute_epoch_or_list_changes() {
+        let mut last = None;
+        // First distant-window indirect draw emits the barrier.
+        assert!(should_emit_window_mask_wait(&mut last, (10, 3)));
+        // Back-to-back window draws on the same list with no intervening compute dispatch skip it.
+        assert!(!should_emit_window_mask_wait(&mut last, (10, 3)));
+        assert!(!should_emit_window_mask_wait(&mut last, (10, 3)));
+        // A compute dispatch bumps compute_epoch and forces a fresh barrier.
+        assert!(should_emit_window_mask_wait(&mut last, (10, 4)));
+        assert!(!should_emit_window_mask_wait(&mut last, (10, 4)));
+        // A new or reset HostList gets a fresh list_id and forces a fresh barrier.
+        assert!(should_emit_window_mask_wait(&mut last, (11, 0)));
+        assert!(!should_emit_window_mask_wait(&mut last, (11, 0)));
+
+        // Every State lifecycle boundary clears window_mask_wait so a fresh barrier emits.
+        let mut state = State::default();
+        for clear in [
+            (|s: &mut State| s.reset(std::ptr::null())) as fn(&mut State),
+            |s| s.tables_done(),
+            |s| s.begin_segment_state(std::ptr::null()),
+            |s| s.mark_replay_needed(false),
+        ] {
+            state.window_mask_wait = Some((11, 0));
+            clear(&mut state);
+            assert_eq!(state.window_mask_wait, None);
+            assert!(should_emit_window_mask_wait(&mut state.window_mask_wait, (11, 0)));
         }
     }
 

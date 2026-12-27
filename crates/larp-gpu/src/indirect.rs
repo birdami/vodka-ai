@@ -10,13 +10,13 @@
 //!
 //! Each clamp of a recording writes a place of the list's scratch buffer
 //! of its own (`HostList::indirect_slot`), which stays in the common state
-//! as the host copies do: what orders the record's write before the
-//! clamp's read is the title's barrier to execute-indirect, widened to the
-//! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
-//! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
-//! by atomics only (in the source below), between clamps unordered. The
-//! executions that read the scratch record no barrier of their own.
+//! as the host copies do: `crate::barriers::clamp_before` orders the record's
+//! (and optional GPU count's) write before the clamp's compute read, and
+//! `crate::barriers::clamp_after` orders the clamp's write (and return of the
+//! source/count buffers) before the fetch in one per-buffer barrier call. The
+//! budget's words are touched by atomics only (in the source below), between
+//! clamps unordered. The executions that read the scratch record no barrier
+//! of their own.
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return
 //! immediately without charging the list's budget or reading uninitialized
@@ -585,9 +585,16 @@ pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
 const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
+fn adaptive_split_setting(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
 pub(crate) fn adaptive_split_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
+    *ON.get_or_init(|| adaptive_split_setting(std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").ok().as_deref()))
 }
 
 /// Only one-dimensional lists with a known entry layout. A texture by
@@ -703,7 +710,7 @@ impl PipelineFlags {
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
 /// redirected full-resolution water resolve, into a
-/// device-local scratch buffer ([`record_clamp_at`]). Each of the [`SPLIT`]
+/// device-local scratch buffer ([`clamp_into_at`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
 /// records set to zero groups. Returns the buffer and its starting offset.
 pub(crate) fn bound_split(
@@ -856,8 +863,9 @@ pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
 /// Records, in `list`, a fast zero-GS compute pass that expands `TOPO(19)`
 /// indirect `DRAW` (`kind == 0`) or `DRAW_INDEXED` (`kind == 1`) argument
 /// records (`3 -> 6` vertices per rectangle) into device-local scratch memory
-/// followed by [`crate::barriers::Wait::ClampAfter`]. Returns the scratch
-/// buffer, byte offset, and resulting `DRAW` record stride.
+/// bracketed by [`crate::barriers::clamp_before`] and
+/// [`crate::barriers::clamp_after`]. Returns the scratch buffer, byte offset,
+/// and resulting `DRAW` record stride.
 pub(crate) fn expand_rect_draw(
     list: &HostList,
     src: (&ID3D12Resource, u64),
@@ -1100,11 +1108,10 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
-/// and charges no budget: no barrier after it. The title's barrier that
-/// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
-/// orders it. Replaces the list's compute root signature and pipeline
-/// (callers bind theirs after). False, with nothing recorded, if the
-/// record or the clamp is not there.
+/// and charges no budget; `crate::barriers::clamp_before` and
+/// `crate::barriers::clamp_after_check` bracket its read of `src`. Replaces
+/// the list's compute root signature and pipeline (callers bind theirs after).
+/// False, with nothing recorded, if the record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
@@ -1121,6 +1128,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     list.note_gpu_work();
+    crate::barriers::clamp_before(list, src, None);
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1136,6 +1144,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
     }
+    crate::barriers::clamp_after_check(list, src);
     true
 }
 
@@ -1149,9 +1158,10 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
-/// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// validates layout and GPU addresses before recording anything, then
+/// `crate::barriers::clamp_before` orders `src` (and optional GPU `count`) for
+/// the clamp's compute read, and `crate::barriers::clamp_after` orders `dst`,
+/// `src`, and GPU `count` before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -1163,77 +1173,88 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    let Some(pass) = prepare_clamp_pass((dst, at), budget, src, count, spec, how) else {
+        return false;
+    };
+    if pass.4 == 0 {
+        return true;
+    }
+    // `REPEAT_RECORD` passes a CPU-written upload scratch word (`bound_run`)
+    // that the GPU never writes and `ExecuteIndirect` never reads.
+    let gpu_count = (how & REPEAT_RECORD == 0).then_some(count).flatten().map(|(b, _)| b);
     // The clamp reads GPU-written arguments and counts before note_gpu_work below.
     list.flush_pending_barriers();
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
-    if recorded {
-        list.note_gpu_work();
-        crate::barriers::clamp_after(list, dst);
-    }
-    recorded
+    crate::barriers::clamp_before(list, src.0, gpu_count);
+    record_passes(c, &list.list, budget, &[pass]);
+    list.note_gpu_work();
+    crate::barriers::clamp_after(list, dst, src.0, gpu_count);
+    true
 }
 
-/// Records the clamp, the records written from `dst_at` bytes into `dst`,
-/// with no barrier and no transition ([`record_passes`]). `how`:
-/// [`IN_PARTS`], one dispatch in parts ([`bound_split`]); 0, not. False,
-/// with nothing recorded, if the layout or the addresses do not fit the
-/// clamp.
+/// Validates layout and computes GPU addresses for one clamp pass without
+/// touching the command list. `how`: [`IN_PARTS`], one dispatch in parts
+/// ([`bound_split`]); 0, not. Returns `None` if the layout or addresses do
+/// not fit the clamp.
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_at(
-    c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+fn prepare_clamp_pass(
     (dst, dst_at): (&ID3D12Resource, u64),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
-) -> bool {
-    let Some(bytes) = validate_layout(
+) -> Option<Pass> {
+    let bytes = validate_layout(
         (kind, stride, records),
         src_offset,
         count.map(|(_, off)| off),
-    ) else {
-        return false;
-    };
+    )?;
     // SAFETY: live D3D12 buffer resources.
     let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
-        return false;
+        return None;
     }
     let (src_gpu, args_offset) = match src_offset
         .checked_add(bytes)
         .filter(|&end| end <= u64::from(u32::MAX))
     {
         Some(_) => (src_base, src_offset as u32),
-        None => {
-            let Some(rebased) = src_base.checked_add(src_offset) else {
-                return false;
-            };
-            (rebased, 0)
-        }
+        None => (src_base.checked_add(src_offset)?, 0),
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
             // SAFETY: a live D3D12 buffer resource.
             let base = unsafe { buf.GetGPUVirtualAddress() };
             if !base.is_multiple_of(4) {
-                return false;
+                return None;
             }
             match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
                 Some(_) => (base, 1u32, off as u32),
-                None => {
-                    let Some(rebased) = base.checked_add(off) else {
-                        return false;
-                    };
-                    (rebased, 1u32, 0u32)
-                }
+                None => (base.checked_add(off)?, 1u32, 0u32),
             }
         }
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
-    record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
+    Some((src_gpu, count_gpu, dst_gpu, constants, records))
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_at(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, u64),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+) -> bool {
+    let Some(pass) = prepare_clamp_pass(dst, budget, src, count, spec, how) else {
+        return false;
+    };
+    record_passes(c, l, budget, &[pass]);
     true
 }
 
@@ -1490,7 +1511,13 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_split_is_opt_in_and_requires_a_known_one_dimensional_list() {
+    fn adaptive_split_defaults_on_with_kill_switch_and_requires_known_list() {
+        for on in [None, Some(""), Some("1"), Some("true"), Some("on"), Some("yes")] {
+            assert!(adaptive_split_setting(on), "{on:?}");
+        }
+        for off in ["0", " 0 \n", "false", "FALSE", "off", "no"] {
+            assert!(!adaptive_split_setting(Some(off)), "{off:?}");
+        }
         fn active_parts(
             enabled: bool,
             hash: &str,
