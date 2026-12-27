@@ -5411,7 +5411,7 @@ mod recording_tests {
                     session.deferred(|d| d.ends_at_write = true);
                     session.card_reads(|r| r.push((7, 10, 20)));
                 },
-                || false,
+                || None,
                 || assert!(record.try_pipelines().is_some()),
             );
             assert!(matches!(state, closing::State::Closed));
@@ -5645,15 +5645,19 @@ static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()))
+    *DEFER.get_or_init(|| defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref(), carriers_on()))
 }
 
-fn defer_close_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+fn defer_close_requested(value: Option<&str>, carriers: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => carriers,
+    }
 }
 
 /// Whether the title recordings of one submission may share host lists
-/// (`LARP_CARRIERS=1`; off by default until it is measured and looked at).
+/// (default on when eligible; `LARP_CARRIERS=0` disables it).
 ///
 /// The title resets a list for every task of a phase, well over a hundred a
 /// frame, and each was a host list of its own: a native `Reset` and `Close`,
@@ -5677,21 +5681,33 @@ fn defer_close_requested(value: Option<&str>) -> bool {
 /// - A list takes a bounded number of recordings and words, so the command
 ///   memory one allocator grows to stays what a large title list asks for.
 ///
-/// Off where each title list is looked at by itself: a diagnostics build
-/// (captures, pass records, per-list timing), `LARP_GPU_TIMING` (each list
-/// runs alone) and `LARP_D3D12_DRED` (its markers name a list's commands).
-/// `LARP_CARRIERS=0`, or unset, is one host list per title recording.
+/// Off where each title list is looked at by itself or defers an evaluation
+/// to submission: a diagnostics build (captures, pass records, per-list
+/// timing), `LARP_GPU_TIMING` (each list runs alone), `LARP_D3D12_DRED` (its
+/// markers name a list's commands), and raw reflections (`LARP_RR_RAW` /
+/// `raw_reflections`, which defer RR evaluate to submission).
+/// `LARP_CARRIERS=0` (`false`/`off`/`no`) forces one host list per title recording.
 pub(crate) fn carriers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = carriers_requested(std::env::var("LARP_CARRIERS").ok().as_deref());
-        let refused = carriers_refused(late(), dred_on(), cfg!(feature = "diagnostics"));
+        let refused = carriers_refused(
+            late(),
+            dred_on(),
+            cfg!(feature = "diagnostics"),
+            crate::rrraw::requested(),
+        );
         let on = asked && refused.is_none();
         if asked {
             tracing::info!(
                 on,
                 refused = refused.unwrap_or("no"),
-                "carriers: the title recordings of a submission share host lists (LARP_CARRIERS=1)"
+                "carriers: the title recordings of a submission share host lists (LARP_CARRIERS)"
+            );
+        } else {
+            tracing::info!(
+                on = false,
+                "carriers: disabled by LARP_CARRIERS; one host list per title recording"
             );
         }
         on
@@ -5710,17 +5726,19 @@ fn budget_is_shared(zeroed: bool, on_card: bool) -> bool {
 }
 
 fn carriers_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 /// Why title recordings do not share host lists here, asked for or not.
-fn carriers_refused(late: bool, dred: bool, diagnostics: bool) -> Option<&'static str> {
+fn carriers_refused(late: bool, dred: bool, diagnostics: bool, raw_reflections: bool) -> Option<&'static str> {
     if diagnostics {
         Some("a diagnostics build looks at each title list by itself")
     } else if !late {
         Some("LARP_GPU_TIMING runs each title list alone")
     } else if dred {
         Some("LARP_D3D12_DRED names the commands of each title list")
+    } else if raw_reflections {
+        Some("raw reflections defer their evaluate to submission")
     } else {
         None
     }
@@ -5784,7 +5802,9 @@ mod closing {
 
     pub(super) enum State<T = ID3D12GraphicsCommandList> {
         Open,
-        Parked,
+        /// Kept open until submit (`tail: false`, `LARP_DEFER_CLOSE`) or also
+        /// claimable as a carrier's open end (`tail: true`, `HostList::close_tail`).
+        Parked { tail: bool },
         Closing(Arc<Ticket<T>>),
         Closed,
     }
@@ -5792,10 +5812,10 @@ mod closing {
     impl<T> State<T> {
         // Preparation may itself record commands, so decide whether to park
         // only after flushing the recording. Submit only finishes parked work.
-        pub(super) fn recorded(prepare: impl FnOnce(), park: impl FnOnce() -> bool, close: impl FnOnce()) -> Self {
+        pub(super) fn recorded(prepare: impl FnOnce(), park: impl FnOnce() -> Option<bool>, close: impl FnOnce()) -> Self {
             prepare();
-            if park() {
-                Self::Parked
+            if let Some(tail) = park() {
+                Self::Parked { tail }
             } else {
                 close();
                 Self::Closed
@@ -5804,15 +5824,16 @@ mod closing {
 
         #[cfg(debug_assertions)]
         pub(super) fn assert_recording(&self) {
-            debug_assert!(matches!(self, Self::Open | Self::Parked));
+            debug_assert!(matches!(self, Self::Open | Self::Parked { .. }));
         }
 
-        /// A list left open is taken for the title recording after it
-        /// ([`HostList::claim_tail`]): it records again, and is no longer
-        /// one of those left open (`retired`). False, with nothing done, for
-        /// any other: one closed, being closed or never left.
+        /// A list left open as a carrier tail is taken for the title recording
+        /// after it ([`HostList::claim_tail`]): it records again, and is no
+        /// longer one of those left open (`retired`). False, with nothing done,
+        /// for any other: one parked only for deferred close (`tail: false`),
+        /// closed, being closed or never left.
         pub(super) fn claim(&mut self, retired: impl FnOnce()) -> bool {
-            if !matches!(self, Self::Parked) {
+            if !matches!(self, Self::Parked { tail: true }) {
                 return false;
             }
             retired();
@@ -5824,7 +5845,7 @@ mod closing {
         pub(super) fn finish(&mut self, parked: impl FnOnce(), join: impl FnOnce(&Ticket<T>), retired: impl FnOnce()) {
             match self {
                 Self::Open | Self::Closed => return,
-                Self::Parked => parked(),
+                Self::Parked { .. } => parked(),
                 Self::Closing(ticket) => join(ticket),
             }
             retired();
@@ -5989,11 +6010,29 @@ mod closing {
         }
 
         #[test]
-        fn worker_close_is_default_and_can_be_rolled_back() {
-            for (value, deferred) in [(None, false), (Some("0"), false), (Some(" 1 "), true), (Some("off"), false)] {
-                assert_eq!(defer_close_requested(value), deferred);
+        fn worker_close_is_default_without_carriers_and_deferred_with_carriers() {
+            for (value, carriers, deferred) in [
+                (None, false, false),
+                (None, true, true),
+                (Some(""), false, false),
+                (Some(""), true, true),
+                (Some("2"), false, false),
+                (Some("2"), true, true),
+                (Some("0"), true, false),
+                (Some("false"), true, false),
+                (Some("off"), true, false),
+                (Some("no"), true, false),
+                (Some(" 1 "), false, true),
+                (Some("true"), false, true),
+                (Some("on"), false, true),
+                (Some("yes"), false, true),
+            ] {
+                assert_eq!(defer_close_requested(value, carriers), deferred, "{value:?} {carriers}");
             }
-            assert_eq!(defer_close(), defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()));
+            assert_eq!(
+                defer_close(),
+                defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref(), carriers_on())
+            );
         }
 
         #[test]
@@ -6010,7 +6049,7 @@ mod closing {
                     || dirty.set(false),
                     || {
                         assert!(!dirty.get());
-                        defer && eligible
+                        (defer && eligible).then_some(false)
                     },
                     close,
                 );
@@ -6027,49 +6066,60 @@ mod closing {
 
         /// A carrier's open end: left open by the recording translated
         /// before its submission, taken once by the recording after it, and
-        /// then closed once by that one. Nothing else can take it, and one
-        /// nothing took is closed once by whoever places the submission.
+        /// then closed once by that one. Nothing else can take it (including
+        /// a list parked only for deferred close), and one nothing took is
+        /// closed once by whoever places the submission.
         #[test]
         fn open_tail_is_claimed_once_and_only_while_left_open() {
             use std::cell::Cell;
             let (closes, parked) = (Cell::new(0), Cell::new(0i32));
             let close = || closes.set(closes.get() + 1);
-            let left_open = |want: bool| {
+            let left_open = |want: Option<bool>| {
                 State::<()>::recorded(|| {}, || {
-                    parked.set(parked.get() + i32::from(want));
+                    parked.set(parked.get() + i32::from(want.is_some()));
                     want
                 }, close)
             };
             let retire = || parked.set(parked.get() - 1);
-            // Left open, then taken: recording again, no native close, and
-            // not counted among the lists left open any more.
-            let mut tail = left_open(true);
-            assert!(matches!(tail, State::Parked));
+            // Left open as a carrier tail, then taken: recording again, no
+            // native close, and not counted among the lists left open any more.
+            let mut tail = left_open(Some(true));
+            assert!(matches!(tail, State::Parked { tail: true }));
             assert!(tail.claim(retire));
             assert!(matches!(tail, State::Open));
             assert_eq!((closes.get(), parked.get()), (0, 0));
             // Once: a second recording finds it recording, not left open.
             assert!(!tail.claim(|| unreachable!()));
             // The recording after it ends the list for good.
-            tail = left_open(false);
+            tail = left_open(None);
             assert!(matches!(tail, State::Closed));
             assert_eq!(closes.get(), 1);
             assert!(!tail.claim(|| unreachable!()));
             tail.finish(|| unreachable!(), |_| unreachable!(), || unreachable!());
-            // Left open and never taken: closed once where the submission is
-            // placed, and counted out once.
-            let mut unused = left_open(true);
+            // Parked only for deferred close (e.g. close_title or non-whole
+            // close_tail): never claimable as a carrier tail, still closed once.
+            let mut deferred = left_open(Some(false));
+            assert!(matches!(deferred, State::Parked { tail: false }));
+            assert!(!deferred.claim(|| unreachable!()));
+            for _ in 0..2 {
+                deferred.finish(close, |_| unreachable!(), retire);
+            }
+            assert!(matches!(deferred, State::Closed));
+            assert_eq!((closes.get(), parked.get()), (2, 0));
+            // Left open as a tail and never taken: closed once where the
+            // submission is placed, and counted out once.
+            let mut unused = left_open(Some(true));
             for _ in 0..2 {
                 unused.finish(close, |_| unreachable!(), retire);
             }
             assert!(matches!(unused, State::Closed));
-            assert_eq!((closes.get(), parked.get()), (2, 0));
+            assert_eq!((closes.get(), parked.get()), (3, 0));
             assert!(!unused.claim(|| unreachable!()));
             // One not eligible (no commands of its own, a write a queue waits
             // for at its end, the cap reached) was closed by its recording.
-            let mut closed = left_open(false);
+            let mut closed = left_open(None);
             assert!(!closed.claim(|| unreachable!()));
-            assert_eq!((closes.get(), parked.get()), (3, 0));
+            assert_eq!((closes.get(), parked.get()), (4, 0));
         }
 
         #[test]
@@ -6077,7 +6127,7 @@ mod closing {
             let mut state = State::<()>::Open;
             // close_inline reports a fatal error and never returns on failure.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                state = State::recorded(|| {}, || false, || panic!("native Close failed"));
+                state = State::recorded(|| {}, || None, || panic!("native Close failed"));
             }));
             assert!(result.is_err());
             assert!(matches!(state, State::Open));
@@ -6134,7 +6184,11 @@ mod closing {
         #[test]
         fn close_join_runs_bookkeeping_once() {
             let c = Closer::new();
-            for mut state in [State::Parked, State::Closing(c.enqueue(&()).unwrap())] {
+            for mut state in [
+                State::Parked { tail: false },
+                State::Parked { tail: true },
+                State::Closing(c.enqueue(&()).unwrap()),
+            ] {
                 let closed = std::cell::Cell::new(0);
                 let mut retired = 0;
                 for _ in 0..4 {
@@ -19272,12 +19326,14 @@ impl HostList {
         *self.close_state() = closing::State::Closed;
     }
 
-    /// Close on the recording worker by default. LARP_DEFER_CLOSE=1 keeps a
-    /// bounded set open for maintenance commands appended by the submitter.
+    /// Close on the recording worker when deferred close is off. When
+    /// `LARP_DEFER_CLOSE` is active (default on with `carriers_on()`), keep a
+    /// bounded set open (`Parked { tail: false }`) for maintenance commands
+    /// appended by the submitter without exposing them as carrier tails.
     pub(crate) fn close_title(&self) {
         let state = closing::State::recorded(
             || self.prepare_close(),
-            || self.try_park(),
+            || self.try_park().then_some(false),
             || self.close_native(),
         );
         *self.close_state() = state;
@@ -19286,14 +19342,21 @@ impl HostList {
     /// [`HostList::close_title`] of a title recording that was translated
     /// before its submission came ([`carriers_on`]): what a close records is
     /// recorded, and with `whole` (nothing of the recording went into
-    /// another host list, and it holds no wait) the list is left open, for
-    /// the recordings that follow it in its submission to go on in
-    /// ([`HostList::claim_tail`]). Whoever places the submission closes it
-    /// if none does ([`HostList::seal_tail`]).
+    /// another host list, and it holds no wait) the list is left open as a
+    /// carrier tail (`Parked { tail: true }`), for the recordings that follow
+    /// it in its submission to go on in ([`HostList::claim_tail`]). Otherwise
+    /// it may still be parked for submitter maintenance (`Parked { tail: false }`)
+    /// when `LARP_DEFER_CLOSE` is on, but cannot be claimed as a carrier tail.
     pub(crate) fn close_tail(&self, whole: bool) {
         let state = closing::State::recorded(
             || self.prepare_close(),
-            || whole && self.try_park_tail() || self.try_park(),
+            || {
+                if whole && self.try_park_tail() {
+                    Some(true)
+                } else {
+                    self.try_park().then_some(false)
+                }
+            },
             || self.close_native(),
         );
         *self.close_state() = state;
@@ -19330,7 +19393,7 @@ impl HostList {
     /// Whether the list was left open for the recordings after it
     /// ([`HostList::close_tail`]) and can still take one.
     pub(crate) fn tail_open(&self) -> bool {
-        self.can_carry() && self.pending_close()
+        self.can_carry() && matches!(*self.close_state(), closing::State::Parked { tail: true })
     }
 
     /// Takes the list left open ([`HostList::close_tail`]) for the title
@@ -19369,13 +19432,16 @@ impl HostList {
     }
 
     /// The title recording in the list is at its end and another follows in
-    /// the same list ([`carriers_on`]): what the title's close records is
-    /// recorded here, in its place (the barriers still to come, the title's
-    /// queries, the budget's notes, the fills held for the close, the
-    /// layer's textures back at rest), and the list stays open: no native
-    /// `Close`.
+    /// the same list ([`carriers_on`]): keep pending enhanced barriers queued
+    /// so they can coalesce with the next segment's opening barriers, and keep
+    /// layer-owned texture states tracked in `away` until the carrier closes
+    /// ([`HostList::prepare_close`]). Still finish per-recording queries,
+    /// indirect budgets, and deferred closes.
     pub(crate) fn end_segment(&self) {
-        self.prepare_close();
+        crate::query::close(self);
+        self.card_budget_out();
+        self.deferred().at_close.run(true);
+        self.writing.store(false, Ordering::Release);
         // The next recording's first clamp zeroes the budget again, as in a
         // list of its own: each title list has the whole of it. Not where
         // it has no copy on the card: no recording goes on behind this one
@@ -19397,11 +19463,22 @@ impl HostList {
     }
 
     /// Closes a list left open ([`HostList::close_tail`]) that no recording
-    /// followed in, before its submission takes it. Not with
-    /// `LARP_DEFER_CLOSE`, which keeps lists open for the submission itself.
-    /// Whether it was open.
+    /// followed in, before its submission takes it. With `LARP_DEFER_CLOSE`,
+    /// clears its carrier-tail flag while keeping the list parked for
+    /// submitter maintenance so no later submission can claim it as a tail.
+    /// Returns whether it was an open carrier tail.
     pub(crate) fn seal_tail(&self) -> bool {
-        !defer_close() && self.close_left_open()
+        if defer_close() {
+            let mut state = self.close_state();
+            if let closing::State::Parked { tail } = &mut *state
+                && *tail
+            {
+                *tail = false;
+                return true;
+            }
+            return false;
+        }
+        self.close_left_open()
     }
 
     /// Closes the list if it was left open ([`HostList::close_tail`], or for
@@ -19434,7 +19511,7 @@ impl HostList {
     }
 
     fn pending_close(&self) -> bool {
-        matches!(*self.close_state(), closing::State::Parked)
+        matches!(*self.close_state(), closing::State::Parked { .. })
     }
 
     fn recording_list(&self) -> &ID3D12GraphicsCommandList {
@@ -19450,7 +19527,7 @@ impl HostList {
 
     fn close_parked_async(&self) {
         let mut state = self.close_state();
-        if !matches!(*state, closing::State::Parked) {
+        if !matches!(*state, closing::State::Parked { .. }) {
             if matches!(*state, closing::State::Closing(_)) {
                 drop(state);
                 self.finish_pending_close();
@@ -20129,6 +20206,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.flush_pending_barriers();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -28736,7 +28814,7 @@ mod removal_report_tests {
         let list = host().unwrap().new_list().unwrap();
         list.prepare_close();
         PENDING_CLOSES.fetch_add(1, Ordering::Relaxed);
-        *list.close_state() = closing::State::Parked;
+        *list.close_state() = closing::State::Parked { tail: false };
         list.close_parked_async();
         list.open_side(LEASE_LIST, &list.list).unwrap();
         assert!(matches!(*list.close_state(), closing::State::Open));
@@ -28744,32 +28822,44 @@ mod removal_report_tests {
         list.release();
     }
 
-    /// `LARP_CARRIERS` is off unless asked for, and off however it is asked
-    /// wherever each title list is looked at by itself.
+    /// `LARP_CARRIERS` defaults on when recordings can share host lists, can
+    /// be opted out (`0`/`off`/`false`/`no`), and is refused wherever each
+    /// title list is looked at by itself or defers RR evaluate to submission.
     #[test]
-    fn carriers_are_opt_in_and_refused_where_lists_are_looked_at_singly() {
+    fn carriers_default_on_and_refused_where_lists_are_looked_at_singly() {
         for (value, asked) in [
-            (None, false), (Some("0"), false), (Some("off"), false), (Some(""), false), (Some("2"), false),
+            (None, true), (Some(""), true), (Some("2"), true),
+            (Some("0"), false), (Some("off"), false), (Some(" OFF "), false),
+            (Some("false"), false), (Some(" False "), false), (Some("no"), false),
             (Some("1"), true), (Some(" ON "), true), (Some("true"), true), (Some("yes"), true),
         ] {
             assert_eq!(carriers_requested(value), asked, "{value:?}");
         }
-        // (late, LARP_D3D12_DRED markers, a diagnostics build)
-        assert_eq!(carriers_refused(true, false, false), None);
-        for (late, dred, diagnostics) in [
-            (false, false, false), (true, true, false), (true, false, true), (false, true, true),
+        // (late, LARP_D3D12_DRED markers, a diagnostics build, raw reflections)
+        assert_eq!(carriers_refused(true, false, false, false), None);
+        for (late, dred, diagnostics, raw_reflections) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+            (false, true, true, true),
         ] {
-            assert!(carriers_refused(late, dred, diagnostics).is_some(), "{late} {dred} {diagnostics}");
+            assert!(
+                carriers_refused(late, dred, diagnostics, raw_reflections).is_some(),
+                "{late} {dred} {diagnostics} {raw_reflections}"
+            );
         }
         // A diagnostics build covers its captures and pass records, which
         // exist nowhere else; this build is one or it is not.
         assert_eq!(
-            carriers_refused(true, false, cfg!(feature = "diagnostics")).is_some(),
+            carriers_refused(true, false, cfg!(feature = "diagnostics"), false).is_some(),
             cfg!(feature = "diagnostics")
         );
-        // Not asked for here: one host list per title recording.
         if std::env::var_os("LARP_CARRIERS").is_none() {
-            assert!(!carriers_on());
+            assert_eq!(
+                carriers_on(),
+                carriers_refused(late(), dred_on(), cfg!(feature = "diagnostics"), crate::rrraw::requested()).is_none()
+            );
         }
     }
 
@@ -28839,7 +28929,7 @@ mod removal_report_tests {
         assert!(!list.shares_budget());
         list.prepare_close();
         PENDING_CLOSES.fetch_add(1, Ordering::Relaxed);
-        *list.close_state() = closing::State::Parked;
+        *list.close_state() = closing::State::Parked { tail: true };
         assert!(list.tail_open() && list.claim_tail());
         assert!(!list.deferred().budget_zeroed);
         assert!(matches!(*list.close_state(), closing::State::Open));
