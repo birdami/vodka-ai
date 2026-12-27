@@ -13,7 +13,7 @@
 //! another program had the right output for itself and gives it back. So somebody here tells the engine then ([`watch`]).
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -22,7 +22,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
-use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
+use windows::Win32::System::Variant::{VT_BLOB, VT_LPWSTR, VT_UI4};
 use windows::core::{GUID, HSTRING, Interface};
 
 use crate::{guard, lock, program};
@@ -61,6 +61,54 @@ pub unsafe extern "system" fn begin(this: *mut c_void, output: *mut c_void, worn
     }
 }
 
+/// Which of its two mixes the engine is asked for (`LARP_SPEAKER_MIX`, the
+/// launcher's "Speaker mix"). The engine asks for its two-channel headphone
+/// mix on every output seen so far, which leaves a 5.1 or 7.1 surround output
+/// with front left and right only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeakerMix {
+    /// The speaker mix on an output set up for more than two channels, else
+    /// the engine's own choice.
+    Auto,
+    Speakers,
+    Headphones,
+    /// The engine's own choice, untouched.
+    Game,
+}
+
+impl SpeakerMix {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("speakers") => Self::Speakers,
+            Some("headphones") => Self::Headphones,
+            Some("game") => Self::Game,
+            _ => Self::Auto,
+        }
+    }
+
+    fn from_env() -> Self {
+        static MIX: OnceLock<SpeakerMix> = OnceLock::new();
+        *MIX.get_or_init(|| Self::parse(std::env::var("LARP_SPEAKER_MIX").ok().as_deref()))
+    }
+
+    /// The `worn` argument to give the engine (it reads the low byte),
+    /// for an output of `channels` channels (`None`: unreadable).
+    fn worn_flag(self, channels: Option<u16>, worn: u32) -> u32 {
+        let wants_worn = match self {
+            Self::Game => return worn,
+            Self::Speakers => false,
+            Self::Headphones => true,
+            Self::Auto if channels.is_some_and(|n| n > 2) => false,
+            Self::Auto => return worn,
+        };
+        if wants_worn == yes(worn) {
+            worn
+        } else {
+            u32::from(wants_worn)
+        }
+    }
+}
+
 /// # Safety
 /// The engine's function and arguments.
 unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, worn: u32, changed: u32, settings: *const c_void) -> u32 {
@@ -68,6 +116,19 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     let begin = move |output, worn| unsafe { engines(this, output, worn, changed, settings) };
     // SAFETY: the output is the engine's as long as it is in here.
     let named = unsafe { IMMDevice::from_raw_borrowed(&output) };
+    let title_worn = worn;
+    let mix = SpeakerMix::from_env();
+    let channels = guard(None, || endpoint_channels(named));
+    let worn = mix.worn_flag(channels, title_worn);
+    if worn != title_worn {
+        tracing::info!(
+            ?mix,
+            ?channels,
+            title_worn = yes(title_worn),
+            worn = yes(worn),
+            "sound: speaker mix setting overrides the engine's headphones choice"
+        );
+    }
     guard((), || rich_again(named));
     let mut answer = begin(output, worn);
     if yes(answer) {
@@ -75,7 +136,7 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
         became(this, Now::Plays);
     } else if let (true, say) = others_too(FAILED.fetch_add(1, Relaxed)) {
         answer = guard(0, || {
-            let (answer, now) = elsewhere(named, worn, program::stereo_switch(), &begin, say);
+            let (answer, now) = elsewhere(named, title_worn, worn, mix, program::stereo_switch(), &begin, say);
             became(this, now);
             answer
         });
@@ -219,6 +280,8 @@ struct Output {
     name: Option<String>,
     /// Windows' `EndpointFormFactor`.
     form: Option<u32>,
+    /// Channels in Windows' `PKEY_AudioEngine_DeviceFormat` (`WAVEFORMATEX`).
+    channels: Option<u16>,
     /// How many formats of spatial sound it has.
     formats: u32,
 }
@@ -275,7 +338,15 @@ unsafe fn in_stereo(switch: *mut u8, begin: impl FnOnce() -> u32) -> u32 {
     }
 }
 
-fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn Fn(*mut c_void, u32) -> u32, say: bool) -> (u32, Now) {
+fn elsewhere(
+    named: Option<&IMMDevice>,
+    title_worn: u32,
+    worn: u32,
+    mix: SpeakerMix,
+    switch: *mut u8,
+    begin: &dyn Fn(*mut c_void, u32) -> u32,
+    say: bool,
+) -> (u32, Now) {
     let mut failed = None;
     if let Some(named) = named {
         let (output, why) = look_at(named);
@@ -306,7 +377,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
     let outputs: Vec<Output> = devices.iter().map(|device| look_at(device).0).collect();
     for at in in_order(&outputs, failed.as_deref()) {
         let (output, raw) = (&outputs[at], devices[at].as_raw());
-        let worn = output.worn(worn);
+        let worn = mix.worn_flag(output.channels, output.worn(title_worn));
         let mut answer = begin(raw, worn);
         if !yes(answer) {
             // SAFETY: the engine's switch.
@@ -350,6 +421,33 @@ fn id_of(output: &IMMDevice) -> Option<String> {
 
 const NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
 const FORM: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e), pid: 0 };
+/// `PKEY_AudioEngine_DeviceFormat`: the format chosen for the output in
+/// Windows' sound settings, a `WAVEFORMATEX` blob.
+const DEVICE_FORMAT: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xf19f064d_082c_4e27_bc73_6882a1bb8e4c), pid: 0 };
+
+/// `nChannels` of a `WAVEFORMATEX` blob (bytes `2..4`), if long enough.
+fn wave_format_channels(blob: &[u8]) -> Option<u16> {
+    Some(u16::from_le_bytes([*blob.get(2)?, *blob.get(3)?]))
+}
+
+/// Channels the output is configured for in Windows' sound settings.
+fn endpoint_channels(device: Option<&IMMDevice>) -> Option<u16> {
+    let device = device?;
+    // SAFETY: read-only property store; PROPVARIANT is cleared before returning.
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let mut value = store.GetValue(&DEVICE_FORMAT).ok()?;
+        let inner = &value.Anonymous.Anonymous;
+        let channels = (inner.vt == VT_BLOB && !inner.Anonymous.blob.pBlobData.is_null())
+            .then(|| {
+                let blob = &inner.Anonymous.blob;
+                wave_format_channels(std::slice::from_raw_parts(blob.pBlobData, blob.cbSize as usize))
+            })
+            .flatten();
+        let _ = PropVariantClear(&mut value);
+        channels
+    }
+}
 
 /// What the output says, and why it has no format of spatial sound if it has none.
 fn look_at(device: &IMMDevice) -> (Output, Option<windows::core::Error>) {
@@ -375,6 +473,13 @@ fn look_at(device: &IMMDevice) -> (Output, Option<windows::core::Error>) {
                     output.form = Some(value.Anonymous.ulVal);
                 }
             });
+            read(&DEVICE_FORMAT, &mut |value| {
+                let value = &value.Anonymous.Anonymous;
+                if value.vt == VT_BLOB && !value.Anonymous.blob.pBlobData.is_null() {
+                    let blob = &value.Anonymous.blob;
+                    output.channels = wave_format_channels(std::slice::from_raw_parts(blob.pBlobData, blob.cbSize as usize));
+                }
+            });
         }
         let formats = device
             .Activate::<ISpatialAudioClient>(CLSCTX_ALL, None)
@@ -395,7 +500,7 @@ mod tests {
     use super::*;
 
     fn output(id: &str, form: Option<u32>, formats: u32) -> Output {
-        Output { id: Some(id.into()), name: None, form, formats }
+        Output { id: Some(id.into()), name: None, form, channels: None, formats }
     }
 
     #[test]
@@ -491,5 +596,41 @@ mod tests {
         }
         assert_eq!((CALLS.get(), FAILED.load(Relaxed)), (1 + PATIENCE as usize, PATIENCE));
         assert_eq!((begin(1), FAILED.load(Relaxed)), (0x101, 0));
+    }
+
+    #[test]
+    fn speaker_mix_follows_the_setting_and_auto_goes_by_channel_count() {
+        use SpeakerMix::{Auto, Game, Headphones, Speakers};
+        for (raw, mix) in [
+            (None, Auto),
+            (Some(""), Auto),
+            (Some("auto"), Auto),
+            (Some("  SPEAKERS "), Speakers),
+            (Some("Headphones"), Headphones),
+            (Some("game"), Game),
+            (Some("unknown"), Auto),
+        ] {
+            assert_eq!(SpeakerMix::parse(raw), mix);
+        }
+
+        // Auto clears the headphone mix on 5.1 (6 ch) and 7.1 (8 ch) outputs,
+        // and preserves the engine's flag (including upper register bits) on stereo or unknown.
+        assert_eq!(Auto.worn_flag(Some(6), 0x101), 0);
+        assert_eq!(Auto.worn_flag(Some(8), 1), 0);
+        assert_eq!(Auto.worn_flag(Some(6), 0x200), 0x200);
+        assert_eq!(Auto.worn_flag(Some(2), 0x101), 0x101);
+        assert_eq!(Auto.worn_flag(None, 0x101), 0x101);
+
+        // Forced modes and Game passthrough.
+        assert_eq!(Speakers.worn_flag(Some(2), 0x101), 0);
+        assert_eq!(Headphones.worn_flag(Some(6), 0x200), 1);
+        assert_eq!(Headphones.worn_flag(Some(6), 0x201), 0x201);
+        assert_eq!(Game.worn_flag(Some(8), 0x101), 0x101);
+
+        // WAVEFORMATEX channel extraction (bytes 2..4 LE).
+        assert_eq!(wave_format_channels(&[]), None);
+        assert_eq!(wave_format_channels(&[0xFE, 0xFF, 6]), None);
+        assert_eq!(wave_format_channels(&[0xFE, 0xFF, 6, 0, 0x80, 0xBB, 0, 0]), Some(6));
+        assert_eq!(wave_format_channels(&[0x03, 0x00, 2, 0]), Some(2));
     }
 }
