@@ -1654,8 +1654,30 @@ fn with_inline_retry<T>(f: impl FnOnce() -> T) -> T {
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
+    // Asked right before a root signature or pipeline is refused for good.
+    note_refusal(error);
     !super::inline_v2::trying_pair() && error.code() == windows::Win32::Foundation::E_INVALIDARG
         && (can_reduce || INLINE_RETRY.replace(false))
+}
+
+thread_local! {
+    /// The host refused a pipeline on this thread for want of memory
+    /// ([`take_out_of_memory`]).
+    static OUT_OF_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes a refusal that says nothing about the pipeline itself: the PC was
+/// out of memory, and the same call can succeed later.
+pub(super) fn note_refusal(error: &windows::core::Error) {
+    if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        OUT_OF_MEMORY.set(true);
+    }
+}
+
+/// Whether the host refused a pipeline on this thread for want of memory
+/// since this was last asked.
+pub(super) fn take_out_of_memory() -> bool {
+    OUT_OF_MEMORY.take()
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -3445,6 +3467,24 @@ pub(super) mod tests {
         masks.table(3, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
         masks.table(4, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
         assert_eq!((masks.data, masks.rtas), (0b01100, 0));
+    }
+
+    #[test]
+    fn only_a_refusal_for_want_of_memory_is_noted_and_only_once() {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY};
+        let _ = take_out_of_memory();
+        for lasting in [E_FAIL, E_INVALIDARG] {
+            note_refusal(&lasting.into());
+            assert!(!take_out_of_memory());
+        }
+        note_refusal(&E_OUTOFMEMORY.into());
+        // A later refusal of the same build does not hide it.
+        note_refusal(&E_INVALIDARG.into());
+        assert!(take_out_of_memory());
+        assert!(!take_out_of_memory());
+        // `build` asks this before it gives up on a root signature or pipeline.
+        assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
+        assert!(take_out_of_memory());
     }
 
     #[test]
