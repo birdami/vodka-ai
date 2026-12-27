@@ -64,6 +64,29 @@ test('Play when done is consumed once and only a successful current run establis
   assert.equal(s.shadersReady(), false)
 })
 
+test('a native preparation that ends well is remembered although it reports no translation counts', () => {
+  const storage = new Map()
+  const s = fixture(true, storage)
+  s.config.launch.renderer = 'native'
+  s.beginPreparation()
+  s.setPlayWhenDone(true)
+  s.process = { kind: 'shaders', active: false }
+  s.shaderStats.ingest('PROGRESS 5/5')
+  assert.equal(s.finishPreparation(), true)
+  assert.equal(s.shadersReady(), true)
+
+  const again = fixture(true, storage)
+  again.config.launch.renderer = 'native'
+  assert.equal(again.shadersReady(), true)
+  again.config.launch.renderer = 'normal'
+  assert.equal(again.shadersReady(), false)
+
+  s.beginPreparation()
+  s.process = { kind: 'shaders', active: false, failed: true }
+  assert.equal(s.finishPreparation(), false)
+  assert.equal(s.shadersReady(), false)
+})
+
 test('prepared shaders are still ready after the launcher is started again', () => {
   const prepared = () => {
     const storage = new Map(), s = fixture(true, storage)
