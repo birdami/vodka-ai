@@ -43,7 +43,8 @@ jobs:
         run: npm install --global pnpm@11.21.0
       # Another DXC version compiles different bytes, and the package check
       # refuses them. Reuse the files of the last official release in this
-      # history, whose sources match. A copy of the project has no releases.
+      # history. A copy of the project has no releases. The build compiles the
+      # programs edited since, with the DXC that made their pinned files.
       - name: Take the shader replacements of the last official release
         run: |
           $hub = 'https://git.gtahub.st/ClemEsBot1/vodka-continued'
@@ -51,8 +52,9 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not get the release tags from GTA Hub' }
           $tag = git describe --tags --abbrev=0 --match 'vodka-continued-*'
           if ($LASTEXITCODE -or -not $tag) { throw 'No earlier release' }
-          git diff --quiet $tag HEAD -- shaders
-          if ($LASTEXITCODE) { throw "shaders/ changed since $tag. Build this release locally." }
+          $edited = @(git diff --name-only --no-renames $tag HEAD -- shaders)
+          if ($LASTEXITCODE) { throw "Could not compare shaders/ with $tag" }
+          if ($edited -notmatch '^shaders/replace/[0-9a-f]{16}\.\w+\.hlsl$') { throw "Not only single programs changed in shaders/ since $tag. Build this release locally." }
           foreach ($file in 'vodka-continued-win64.zip', 'SHA256SUMS.txt') {
             curl.exe -fsSL --retry 5 -o (Join-Path $env:RUNNER_TEMP $file) "$hub/releases/download/$tag/$file"
             if ($LASTEXITCODE) { throw "Could not download $file of $tag" }
@@ -66,6 +68,17 @@ jobs:
           Copy-Item $from.FullName target\shader-replace -Recurse
           # The build compiles a file again only when its source is newer.
           Get-ChildItem target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = Get-Date }
+          if ($edited) {
+            foreach ($file in $edited) {
+              Get-ChildItem target\shader-replace -Recurse -File -Filter "$([IO.Path]::GetFileNameWithoutExtension($file)).dxil" | Remove-Item
+            }
+            $sdk = Join-Path $env:RUNNER_TEMP 'sdk.zip'
+            curl.exe -fsSL --retry 5 -o $sdk 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/10.0.26100.7705/microsoft.windows.sdk.cpp.10.0.26100.7705.nupkg'
+            if ($LASTEXITCODE) { throw 'Could not download DXC' }
+            if ((Get-FileHash $sdk -Algorithm SHA256).Hash -ne 'ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424') { throw 'Wrong checksum of DXC' }
+            Expand-Archive $sdk (Join-Path $env:RUNNER_TEMP 'sdk')
+            "DXC=$(Join-Path $env:RUNNER_TEMP 'sdk\c\bin\10.0.26100.0\x64\dxc.exe')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          }
       - name: Build the package
         run: .\scripts\build-release.ps1 -SkipInstaller
       - uses: actions/upload-artifact@v4
