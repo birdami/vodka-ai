@@ -149,8 +149,8 @@ fn blocked_frame_generation() -> SettingsView {
         title: "Frame generation type".into(),
         notice: Some("DLSS was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation \
                       or DLSS INT8 in the launcher, then restart the game. To use frame generation now, pick FSR.".into()),
-        about: "DLSS works on RTX 40 and 50. On RTX 20 and 30 it needs Unlock frame generation or DLSS INT8 in the \
-                launcher. FSR and XeSS give 2x on NVIDIA and AMD GPUs. XeSS applies after a restart.".into(),
+        about: "DLSS runs on RTX 40/50. 5x and 6x need RTX 50 and driver support. RTX 20/30 need Unlock frame generation \
+                or DLSS INT8 in the launcher. FSR and XeSS offer 2x on NVIDIA and AMD. Restart for XeSS.".into(),
         facts: [("Applies", "After a restart"), ("Generating now", "Off"), ("Ready now", "FSR"), ("Default", "Auto (FSR)")]
             .map(|(name, value)| (name.into(), value.into())).into(),
         reset: true,

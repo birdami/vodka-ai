@@ -62,6 +62,8 @@ const TITLE_CASE: Values = {
   '2x': '2×',
   '3x': '3×',
   '4x': '4×',
+  '5x': '5×',
+  '6x': '6×',
   low: 'Low',
   medium: 'Medium',
   high: 'High',
@@ -168,12 +170,19 @@ function frameGenerationOptions(): SegmentedOption[] {
   const gen = settingValue('frame_generator')
   const xessNonIntel = gen === 'xess' && !isIntelGpu()
   const fsrOnly2x = gen === 'fsr' || (!isNvidiaGpu() && gen === 'default')
-  if (!xessNonIntel && !fsrOnly2x) return segmentedTitleControls.frame_generation
+  const nativeMfg = isNvidiaGpu() && ['blackwell', 'rtx50'].includes(state.hardware?.arch ?? '')
+    && (gen === 'dlss' || gen === 'default')
+  const options = segmentedTitleControls.frame_generation.filter(opt =>
+    nativeMfg || !['5x', '6x'].includes(opt.value) || opt.value === settingValue('frame_generation'),
+  )
+  if (!xessNonIntel && !fsrOnly2x) return options.map(opt =>
+    !nativeMfg && ['5x', '6x'].includes(opt.value) ? { ...opt, disabled: true } : opt,
+  )
   const reason = fsrOnly2x
     ? 'FSR Frame Generation supports 2× only.'
     : 'Intel XeSS Frame Generation runs at 2× on NVIDIA/AMD GPUs (3×/4× require Intel Arc).'
-  return segmentedTitleControls.frame_generation.map(opt =>
-    opt.value === '3x' || opt.value === '4x' ? { ...opt, disabled: true, title: reason } : opt,
+  return options.map(opt =>
+    ['3x', '4x', '5x', '6x'].includes(opt.value) ? { ...opt, disabled: true, title: reason } : opt,
   )
 }
 
@@ -385,7 +394,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
     if (isNrChild && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (!isNvidiaGpu() && ['dlssPreset', 'rrPreset', 'fgPreset', 'dlssInt8', 'ray_reconstruction', 'raw_reflections', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
@@ -421,6 +430,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_generation' && !fgOff && isNvidiaGpu() && (gen === 'dlss' || gen === 'default')) {
     const driver = nvidiaDriver(state.hardware?.driverVersion)
     if (driver >= 621) return { disabled: false, offHint: t('With driver {0}, the game often crashes while DLSS frame generation is on. In our crash reports, 617.42 crashes much less often.', driver.toFixed(2)) }
+  }
+  if (key === 'fgPreset' && (fgOff || up === 'off' || !['dlss', 'default'].includes(gen))) {
+    return { disabled: true, offHint: t('Enable DLSS Frame Generation first.') }
   }
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
@@ -470,7 +482,9 @@ function renderSegmentedHtml(
     options = options.filter(option => option.value !== 'dlss')
     if (key === 'upscaler' && current === 'dlss') current = 'default'
   }
-  if (key === 'frame_generation' && options.some(opt => opt.value === current && opt.disabled)) current = '2x'
+  if (key === 'frame_generation' && options.some(opt => opt.value === current && opt.disabled)) {
+    current = options.filter(opt => !opt.disabled).at(-1)?.value ?? '2x'
+  }
   if (key === 'upscaler_sharpener' && (settingValue('upscaler') === 'fsr' || !isNvidiaGpu())) {
     // FSR uses its built-in RCAS for saved DLSS CAS profiles.
     options = options.filter(option => option.value !== 'cas')

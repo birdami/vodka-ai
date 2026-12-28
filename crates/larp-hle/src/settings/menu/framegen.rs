@@ -168,7 +168,7 @@ fn limit(live: &Live, c: Choice) -> Report {
     let why = match (backend, live.dlss_stack) {
         (Backend::Fsr, _) => format!("FSR supports up to {most}x."),
         (Backend::Xess, _) => format!("XeSS supports up to {most}x on this GPU."),
-        (Backend::Dlss, DlssStack::Native) if most == 2 => {
+        (Backend::Dlss, DlssStack::Native) if most == 2 && c.rate <= 4 => {
             "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart.".into()
         }
         (Backend::Dlss, DlssStack::Int8) => format!("DLSS INT8 supports up to {most}x on this GPU."),

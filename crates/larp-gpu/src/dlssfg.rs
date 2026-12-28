@@ -2,10 +2,10 @@
 //! generators: NVIDIA's DLSS frame generation, through NVIDIA Streamline
 //! ([`crate::streamline`]), or AMD's FSR frame generation
 //! ([`crate::fsrfg`]). How many frames are generated to each of
-//! the title's (none, or one, two or three: 2x to 4x) and by which
+//! the title's (none, or one to five: 2x to 6x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
-//! generator offers ([`offered`]: DLSS up to three, FSR one); off until
+//! generator offers ([`offered`]: DLSS up to five, FSR one); off until
 //! asked. Unless one is named, DLSS generates where Streamline is loaded
 //! and offers it, else FSR where AMD's runtime does. Either generator works
 //! with either of the layer's upscalers: both answer the title's upscaler
@@ -102,8 +102,8 @@ pub use live::{Backend, Blocked, Cap, DlssStack, Live, live};
 pub(crate) use live::OBSERVED;
 use live::Refusal;
 
-/// The most frames generated to one of the title's (a 4x rate).
-const MOST_GENERATED: u32 = 3;
+/// The most frames generated to one of the title's (6x including the rendered frame).
+pub(crate) const MOST_GENERATED: u32 = 5;
 
 /// The state our input copies are in between the lists that use them.
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -222,7 +222,11 @@ fn raise_most(known: &AtomicU32, most: u32) {
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
 /// Streamline has said since (capped only if Streamline explicitly stepped down).
 fn most_now(generator: Generator, offered: u32) -> u32 {
-    let base = most_for(generator, offered, DLSS_MOST.load(Relaxed));
+    let mut base = most_for(generator, offered, DLSS_MOST.load(Relaxed));
+    // The optional hooks have only been validated through 4x.
+    if generator == Generator::Dlss && base > 3 && crate::streamline::dlss_fg_unlocker_active() {
+        base = 3;
+    }
     match (generator, crate::streamline::stepped_down_max()) {
         (Generator::Dlss, Some(cap)) => base.min(cap),
         _ => base,
@@ -255,7 +259,7 @@ pub fn default_generator() -> Generator {
 }
 
 /// The generator that generates when frames are asked for, and the most
-/// frames it can generate to one of the title's (DLSS 1 to 3, FSR 1); or
+/// frames it can generate to one of the title's (DLSS 1 to 5, FSR 1); or
 /// why there is no frame generation in this run (no upscaler of the
 /// layer's, no camera hook, no Streamline, no AMD runtime, given up after
 /// failures, ...).
@@ -293,13 +297,13 @@ pub fn ask_generator(which: Option<u32>) {
 }
 
 /// Multiplier (`2..=4`) requested via `settings.ini` when `frame_generator = xess`
-/// (`3`) and `frame_generation` is non-zero (`1..=3` generated frames), else `0`.
+/// (`3`), clamping imported DLSS rates to the XeSS ceiling.
 pub(crate) fn asked_xess_multiplier() -> u32 {
     if ASKED_GENERATOR.load(Relaxed) != 3 {
         return 0;
     }
     let generated = ASKED.load(Relaxed);
-    if (1..=3).contains(&generated) { generated + 1 } else { 0 }
+    if generated == 0 { 0 } else { generated.min(3) + 1 }
 }
 
 /// XeSS presents in this run. The swap chain settles that when it is made.
@@ -569,7 +573,7 @@ fn available_dlss() -> Result<u32, Refusal> {
     }
     // The MFG Unlocker generates up to 4x whatever Streamline reports (#198).
     if crate::streamline::mfg_unlocker_loaded() {
-        return Ok(MOST_GENERATED);
+        return Ok(3);
     }
     // One until Streamline says more ([`DLSS_MOST`]).
     Ok(crate::streamline::dlssg_state().map_or(1, |(_, _, most)| most.clamp(1, MOST_GENERATED)))
@@ -3902,6 +3906,17 @@ mod tests {
             seen = recent_presents(seen, true, Some((0, 2, 1)));
         }
         assert!(dlss_status(1, 3, Some(seen)).ends_with("2.0x."));
+    }
+
+    #[test]
+    fn dlss_count_is_bounded_by_the_sdk_and_never_extends_fsr() {
+        use super::{Generator, most_for};
+        for n in 1..=5 {
+            assert_eq!(most_for(Generator::Dlss, 1, n), n);
+            assert_eq!(most_for(Generator::Dlss, n, 1), n);
+            assert_eq!(most_for(Generator::Fsr, 1, n), 1);
+        }
+        assert_eq!(most_for(Generator::Dlss, 1, 99), 5);
     }
 
     #[test]

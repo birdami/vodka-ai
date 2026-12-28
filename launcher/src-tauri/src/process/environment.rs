@@ -81,6 +81,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
     "LARP_RR_PRESET",
+    "LARP_DLSS_FG_PRESET",
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
     "LARP_DLSS_INT8_FG",
@@ -418,6 +419,37 @@ fn build_for_adapter(
         && let Some(rate) = choice.xess
     {
         child.env("LARP_XESS_FG", rate.to_string());
+    }
+    let upscaler_off = match ctx
+        .inherited("LARP_UPSCALER")
+        .and_then(std::ffi::OsStr::to_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("0" | "off") => true,
+        Some("1" | "2" | "3" | "dlss" | "fsr" | "xess") => false,
+        _ => saved_settings.get("upscaler").is_some_and(|s| s == "off"),
+    };
+    if kind == Kind::Play && !upscaler_off && choice.starts_dlss() && launch.fg_preset != DEFAULT {
+        // DLSSGOptions has no model field. Native Windows consumes this in
+        // the pre-launch profile helper. Wine reads DRS from DXVK-NVAPI.
+        child.env("LARP_DLSS_FG_PRESET", &launch.fg_preset);
+        #[cfg(target_os = "linux")]
+        {
+            let preset = match launch.fg_preset.as_str() {
+                "A" => "render_preset_a",
+                "B" => "render_preset_b",
+                "C" => "render_preset_c",
+                "off" => "off",
+                _ => anyhow::bail!("Choose a supported DLSS FG preset"),
+            };
+            let enable = preset != "off";
+            child.env("DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE", if enable { "on" } else { "off" })
+                .env("DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION", preset);
+            if enable {
+                child.env("DXVK_NVAPI_DRS_SL_DLSS_OVERRIDE", "on");
+            }
+        }
     }
     let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {

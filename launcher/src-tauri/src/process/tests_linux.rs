@@ -53,7 +53,7 @@ fn fake_package(command: &mut Command, root: &Path) {
     ] {
         fs::write(&runner,r#"#!/bin/bash
 printf '%s\n' "$@" > "$RECORD"
-printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" > "$RECORD.env"
+printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" "$LARP_RR_PRESET" "$LARP_DLSS_PRESET" "$DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE" "$DXVK_NVAPI_DRS_NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION" "$DXVK_NVAPI_DRS_SL_DLSS_OVERRIDE" > "$RECORD.env"
 if [[ $2 == prepare-shaders && -f $RECORD.legacy ]]; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
 echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped)'
 "#).unwrap();
@@ -87,8 +87,13 @@ fn native_argv_environment_checks_and_fallback() {
         assert_eq!(c.paths.larp_exe, root.join("install/vodka-continued.exe"));
         assert_eq!(c.paths.data_dir, root.join(".local/share/vodka/data"));
         assert_eq!(c.paths.cache_dir, root.join(".cache/vodka"));
+        assert!(c.linux.pins.is_empty());
         c.paths.game_dir = root.join("日本 '$ test");
         c.linux.wine_prefix = root.join("wine");
+        c.launch.fg_preset = "C".into();
+        c.linux.pins.insert("frame_generation".into(), "6x".into());
+        c.launch.rr_preset = "F".into();
+        c.launch.dlss_preset = "K".into();
         c.linux
             .pins
             .insert("upscaler_mode".into(), "quality".into());
@@ -205,12 +210,25 @@ fn native_argv_environment_checks_and_fallback() {
                         r"Z:\run\media\test\fsr",
                         "40",
                         "0.6666666666666666",
-                        "",
+                        "6x",
                         "custom",
                         "7"
                     ]
                 );
                 assert_eq!(lines[8], mapped(&c.paths.game_dir));
+                assert_eq!(&lines[9..11], ["F", "K"]);
+                if kind == Kind::Play {
+                    assert_eq!(&lines[11..], ["on", "render_preset_c", "on"]);
+                    let mut disabled = c.clone();
+                    disabled.linux.pins.insert("upscaler".into(), "off".into());
+                    let ctx = LaunchContext::new(&mut disabled, kind).unwrap();
+                    let mut disabled_cmd = planned(&ctx, &disabled, dir, kind, false).unwrap();
+                    assert!(disabled_cmd.output().unwrap().status.success());
+                    let env = fs::read_to_string(root.join("record.env")).unwrap();
+                    assert_eq!(env.lines().skip(11).collect::<Vec<_>>(), ["", "", ""]);
+                } else {
+                    assert_eq!(&lines[11..], ["", "", ""]);
+                }
             }
         }
         assert!(!root.join("hook-ran").exists());

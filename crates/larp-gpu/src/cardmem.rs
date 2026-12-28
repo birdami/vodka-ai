@@ -921,7 +921,7 @@ fn feature_reserve_bytes(rr: bool, nr: bool, fg_generated_each: u32, frame_warp:
         reserve += NR_ROOM;
     }
     if fg_generated_each > 0 {
-        let extra = u64::from(fg_generated_each.saturating_sub(1).min(2));
+        let extra = u64::from(fg_generated_each.saturating_sub(1).min(crate::dlssfg::MOST_GENERATED - 1));
         reserve += FG_BASE_ROOM + extra * FG_EXTRA_FRAME_ROOM;
     }
     if frame_warp {
@@ -1344,6 +1344,7 @@ mod tests {
         assert_eq!(feature_reserve_bytes(false, false, 1, false), 512 << 20);
         assert_eq!(feature_reserve_bytes(false, false, 2, false), 640 << 20);
         assert_eq!(feature_reserve_bytes(false, false, 3, false), 768 << 20);
+        assert_eq!(feature_reserve_bytes(false, false, 5, false), 1024 << 20);
         assert_eq!(feature_reserve_bytes(false, false, 0, true), 256 << 20);
         // Stacked RR + NR + 4x MFG + Frame Warp reserves 2,304 MiB.
         assert_eq!(feature_reserve_bytes(true, true, 3, true), 2304 << 20);

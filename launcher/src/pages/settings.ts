@@ -245,8 +245,8 @@ function decorateRow(row: HTMLElement, key: string): void {
   if (!cell || ['aspectRatio', 'palette', 'version', 'desktopShortcut', 'playtime', 'keybinds', 'buttons', 'experimental', 'driverProfile', 'preset'].includes(key)) return
   const existing = cell.querySelector<HTMLButtonElement>('.revert-btn')
   if (existing) {
-    // A locked model is still the saved fallback, including for the R shortcut.
-    if (key === 'dlssPreset' || key === 'rrPreset') return
+    // Keep the inactive model saved for fallback, including on the R shortcut.
+    if (key === 'dlssPreset' || key === 'rrPreset' || key === 'fgPreset') return
     // A disabled dependency can still have an explicit preference to clear.
     if (key !== 'frame_generator' || !state.hardwarePending) existing.disabled = false
     return
@@ -294,7 +294,7 @@ function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
     }
     return ''
   }
-  if (host.querySelector('#row-frame_generation, #row-frame_generator, #row-useMfgUnlocker, #row-neural_rendering, #row-dlssInt8')) {
+  if (host.querySelector('#row-frame_generation, #row-frame_generator, #row-fgPreset, #row-useMfgUnlocker, #row-neural_rendering, #row-dlssInt8')) {
     return neuralRenderingWarning() + runtimeNote('dlss')
   }
   return ''

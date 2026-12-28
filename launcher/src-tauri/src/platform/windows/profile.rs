@@ -18,8 +18,18 @@ pub(crate) fn ps_single_quote(text: &str) -> String {
 /// A declined UAC prompt exits 1223 (ERROR_CANCELLED), not `exit $null` (0).
 #[cfg(windows)]
 pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+    elevate_profile(exe, root, None)
+}
+
+fn elevate_profile(exe: &Path, root: &Path, preset: Option<&str>) -> bool {
+    // Only literal tokens are allowed in the elevated command.
+    let arguments = match preset {
+        None => "'nvprofile'".to_owned(),
+        Some(p @ ("A" | "B" | "C" | "off")) => format!("'nvprofile','--fg-preset','{p}'"),
+        _ => return false,
+    };
     let script = format!(
-        "try {{ $p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode",
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList {arguments} -WorkingDirectory {} -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
     );
@@ -33,7 +43,7 @@ pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
             &script,
         ])
         .status()
-        .is_ok_and(|s| s.success() || s.code() == Some(3))
+        .is_ok_and(|s| s.success() || (preset.is_none() && s.code() == Some(3)))
 }
 
 pub(crate) fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Option<Command> {
@@ -45,24 +55,32 @@ pub(crate) fn nvprofile_probe(gpu: Option<&str>, exe: &Path, root: &Path) -> Opt
     Some(probe)
 }
 
-/// Silently ensures the NVIDIA driver shader-heap profile is registered for
-/// `vodka-continued.exe` before launching Play; prompts UAC once only when exit code 2
-/// indicates the profile needs administrator privileges to be created/updated.
-pub(crate) fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output) {
+/// Silently ensures the NVIDIA driver shader-heap profile (and any requested FG
+/// preset) is registered for `vodka-continued.exe` before launching Play; prompts
+/// UAC once only when exit code 2 (or 4 when an FG preset is requested; older
+/// cores return 2 for unknown flags) indicates administrator privileges are needed.
+pub(crate) fn ensure_nvprofile(exe: &Path, root: &Path, output: &mut Output, preset: Option<&str>) {
     let Some(mut probe) = nvprofile_probe(crate::hardware::detect().gpu.as_deref(), exe, root)
     else {
         return;
     };
+    if let Some(value) = preset {
+        probe.args(["--fg-preset", value]);
+        output.note(format!("Requesting DLSS FG driver profile override: {value}"));
+    }
     let Ok(status) = probe.status() else {
+        output.note("Could not run the NVIDIA profile helper.");
         return;
     };
-    if status.code() == Some(2) {
-        output.message("Applying NVIDIA driver shader profile (UAC prompt)…");
-        output.note("NVIDIA driver shader heap profile needs one-time administrator approval.");
-        if run_nvprofile_elevated(exe, root) {
-            output.note("NVIDIA driver shader heap profile applied.");
+    if status.code() == Some(if preset.is_some() { 4 } else { 2 }) {
+        output.message("Applying NVIDIA driver profile (UAC prompt)…");
+        output.note("NVIDIA driver profile changes need administrator approval.");
+        if elevate_profile(exe, root, preset) {
+            output.note("NVIDIA driver profile applied.");
         } else {
-            output.note("Skipped NVIDIA driver shader heap profile (elevation canceled or failed); continuing launch.");
+            output.note("Skipped NVIDIA driver profile changes (elevation canceled or failed); continuing launch.");
         }
+    } else if preset.is_some() && !status.success() {
+        output.note("The NVIDIA profile helper could not apply the requested DLSS FG preset.");
     }
 }

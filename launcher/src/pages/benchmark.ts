@@ -49,6 +49,7 @@ const SAVED: [string, string][] = [
   ['neural_rendering', 'Neural Rendering'],
   ['frame_warp', 'Reflex Frame Warp'],
   ['rr_preset', 'DLSS RR preset'],
+  ['fg_preset', 'DLSS FG preset'],
   ['hdr', 'HDR'],
 ]
 const STATUS: Record<string, string> = {

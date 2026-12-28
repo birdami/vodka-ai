@@ -26,7 +26,7 @@
 //!   `NvAPI_DRS_SetSetting` to a user without them with
 //!   `NVAPI_INVALID_USER_PRIVILEGE` (-137, `nvapi_lite_common.h`), and the
 //!   game is not started as administrator. So the steps are also the
-//!   command `vodka-continued.exe nvprofile` ([`command`]). If it exits with code 2,
+//!   command `vodka-continued.exe nvprofile` ([`command`]). On code 2 (4 with an FG preset),
 //!   run it once as administrator. At each start the game checks the same
 //!   setting ([`apply`]) and only writes it if needed.
 //!
@@ -128,6 +128,7 @@ struct Api {
     create_application: unsafe extern "C" fn(Handle, Handle, *mut Application) -> i32,
     find_application_by_name: unsafe extern "C" fn(Handle, *mut u16, *mut Handle, *mut Application) -> i32,
     set_setting: unsafe extern "C" fn(Handle, Handle, *mut Setting) -> i32,
+    get_profile_info: Option<unsafe extern "C" fn(Handle, Handle, *mut Profile) -> i32>,
     get_setting: unsafe extern "C" fn(Handle, Handle, u32, *mut Setting) -> i32,
 }
 
@@ -235,6 +236,9 @@ fn load() -> Result<Api, String> {
             set_setting: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Handle, Handle, *mut Setting) -> i32>(
                 find(SET_SETTING, "NvAPI_DRS_SetSetting")?,
             ),
+            get_profile_info: find(0x61CD_6FD6, "NvAPI_DRS_GetProfileInfo").ok().map(|f| {
+                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(Handle, Handle, *mut Profile) -> i32>(f)
+            }),
             get_setting: std::mem::transmute::<
                 *mut c_void,
                 unsafe extern "C" fn(Handle, Handle, u32, *mut Setting) -> i32,
@@ -249,9 +253,73 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
+// NVIDIA NvApiDriverSettings.h. These are driver profile settings, not
+// fields of sl::DLSSGOptions. SL_DLSS_OVERRIDE is shared with other features.
+const FG_OVERRIDE: u32 = 0x10E4_1E03;
+const FG_PRESET: u32 = 0x10E4_1DF1;
+const SL_OVERRIDE: u32 = 0x10E4_1E06;
+
+fn fg_settings(preset: &str) -> Option<&'static [(u32, u32)]> {
+    match preset {
+        "A" => Some(&[(FG_OVERRIDE, 1), (FG_PRESET, 1), (SL_OVERRIDE, 1)]),
+        "B" => Some(&[(FG_OVERRIDE, 1), (FG_PRESET, 2), (SL_OVERRIDE, 1)]),
+        "C" => Some(&[(FG_OVERRIDE, 1), (FG_PRESET, 3), (SL_OVERRIDE, 1)]),
+        // Leave the shared Streamline switch alone when disabling FG overrides.
+        "off" => Some(&[(FG_OVERRIDE, 0), (FG_PRESET, 0)]),
+        _ => None,
+    }
+}
+
+fn update_fg(session: &Session<'_>, profile: Handle, preset: &str) -> Result<bool, Refused> {
+    let values = fg_settings(preset).ok_or("invalid DLSS FG preset")?;
+    let api = session.api;
+    let mut info = zeroed::<Profile>();
+    info.version = crate::reflex::version::<Profile>();
+    let get_info = api.get_profile_info.ok_or("NVAPI has no NvAPI_DRS_GetProfileInfo")?;
+    // SAFETY: live session and profile, V1 output buffer.
+    ok(unsafe { get_info(session.handle, profile, &mut *info) }, "NvAPI_DRS_GetProfileInfo")?;
+    if info.applications != 1 {
+        return Err("refusing to change DLSS FG in a shared driver profile".into());
+    }
+    let mut changed = false;
+    for &(id, value) in values {
+        let mut current = zeroed::<Setting>();
+        current.version = crate::reflex::version::<Setting>();
+        // SAFETY: session owns the application profile and the V1 output lives through this call.
+        let status = unsafe { (api.get_setting)(session.handle, profile, id, &mut *current) };
+        if status != SETTING_NOT_FOUND {
+            ok(status, "NvAPI_DRS_GetSetting (DLSS FG)")?;
+            if current.kind != 0 {
+                return Err("expected a DWORD for DLSS FG".into());
+            }
+            if current.location == 0 && current.current.dword == value {
+                continue;
+            }
+        }
+        let mut setting = zeroed::<Setting>();
+        setting.version = crate::reflex::version::<Setting>();
+        setting.id = id;
+        setting.current.dword = value;
+        // SAFETY: V1 DWORD setting, scoped to this application's profile.
+        ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting (DLSS FG)")?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+#[test]
+fn fg_profile_only_touches_the_expected_driver_keys() {
+    for (name, value) in [("A", 1), ("B", 2), ("C", 3)] {
+        assert_eq!(fg_settings(name).unwrap(), [(0x10e41e03, 1), (0x10e41df1, value), (0x10e41e06, 1)]);
+    }
+    assert_eq!(fg_settings("off").unwrap(), [(0x10e41e03, 0), (0x10e41df1, 0)]);
+    assert!(fg_settings("default").is_none());
+    assert!(fg_settings("F").is_none());
+}
+
 /// Has the bit in the setting of this program's profile (the module's
 /// comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
+fn write(api: &Api, fg_preset: Option<&str>) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -319,8 +387,15 @@ fn write(api: &Api) -> Result<Done, Refused> {
         ok(unsafe { (api.set_setting)(session.handle, profile, &mut *setting) }, "NvAPI_DRS_SetSetting")?;
     }
     if added || now != before {
+        // Commit the shader heap independently of optional FG settings.
         // SAFETY: the session.
         ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings")?;
+    }
+    if let Some(preset) = fg_preset
+        && update_fg(&session, profile, preset)?
+    {
+        // SAFETY: the same session, after all FG settings succeeded.
+        ok(unsafe { (api.save_settings)(session.handle) }, "NvAPI_DRS_SaveSettings (DLSS FG)")?;
     }
     Ok(Done { added, before, now })
 }
@@ -341,6 +416,10 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    ensure_with_fg(None)
+}
+
+fn ensure_with_fg(fg_preset: Option<&str>) -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
@@ -353,7 +432,7 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
+    match write(&api, fg_preset) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
@@ -404,10 +483,17 @@ pub(crate) fn apply() {
 /// `vodka-continued.exe nvprofile`: [`ensure`], said in one line on standard output. The
 /// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
-/// driver settings).
-pub fn command() -> i32 {
+/// driver settings), 4 administrator rights needed with --fg-preset.
+/// Reserve 2 for CLI parse errors when probing older cores with that flag.
+pub fn command(fg_preset: Option<&str>) -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure() {
+    let outcome = ensure_with_fg(fg_preset);
+    if let Some(preset) = fg_preset
+        && matches!(outcome, Outcome::Set(_) | Outcome::Written(_))
+    {
+        println!("NVIDIA driver profile: DLSS FG override set to {preset} for {path}");
+    }
+    match outcome {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
@@ -426,10 +512,10 @@ pub fn command() -> i32 {
         }
         Outcome::Refused { why, needs_administrator } => {
             if needs_administrator {
-                println!("NVIDIA driver profile: writing the shader heap setting needs administrator rights ({why})");
-                2
+                println!("NVIDIA driver profile: saving settings needs administrator rights ({why})");
+                if fg_preset.is_some() { 4 } else { 2 }
             } else {
-                println!("NVIDIA driver profile: the shader heap setting could not be written ({why})");
+                println!("NVIDIA driver profile: could not save settings ({why})");
                 1
             }
         }

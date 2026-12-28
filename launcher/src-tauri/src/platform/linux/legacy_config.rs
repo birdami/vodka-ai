@@ -64,7 +64,7 @@ fn parse_legacy_settings(bytes: &[u8], mut config: Config) -> Result<Config> {
                 "Ultra performance",
             ],
         ),
-        ("frame_generation", &["Off", "Inherit", "2x", "3x", "4x"]),
+        ("frame_generation", &["Off", "Inherit", "2x", "3x", "4x", "5x", "6x"]),
     ] {
         if let Some(v) = choice(key, allowed)? {
             let id = if key == "upscaler_scale" {

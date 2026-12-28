@@ -183,6 +183,7 @@ impl LaunchContext {
             "LARP_DLSS_INT8",
             "LARP_DLSS_PRESET",
             "LARP_RR_PRESET",
+            "LARP_DLSS_FG_PRESET",
         ] {
             env.0.remove(OsStr::new(key));
         }

@@ -322,6 +322,13 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'fgPreset',
+    label: 'DLSS FG preset',
+    description: 'Applies at launch. Windows saves the override in the app profile. Driver keeps it. Off disables it. Proton applies it per launch.',
+    control: 'select',
+    choices: [['default', 'Driver'], ['A', 'A'], ['B', 'B'], ['C', 'C · Performance'], ['off', 'Off']],
+  },
+  {
     key: 'dlssInt8',
     label: 'DLSS INT8 Acceleration (RTX 20/30)',
     description: 'Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.',
@@ -748,6 +755,7 @@ export const upscalingTabFields: string[] = [
   'ray_reconstruction',
   'raw_reflections',
   'rrPreset',
+  'fgPreset',
   'dlssPreset',
   ...neuralRenderingFields,
   'upscaler_sharpening',
@@ -1001,6 +1009,8 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '2x', label: '2×' },
     { value: '3x', label: '3×' },
     { value: '4x', label: '4×' },
+    { value: '5x', label: '5×' },
+    { value: '6x', label: '6×' },
   ],
   frame_generator: [
     { value: 'default', label: 'Auto' },

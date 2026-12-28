@@ -107,7 +107,7 @@ pub(super) struct Refusal {
     pub why: String,
 }
 
-/// The highest rate a generator runs at (2 to 4).
+/// The highest rate a generator runs at (2 to 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cap {
     pub most: u32,
@@ -187,7 +187,7 @@ fn assess(dlss: Result<(u32, bool), Blocked>, fsr: Result<u32, Blocked>, xess: X
         )
     };
     let xess = match xess {
-        Xess::Presents(most) => Ok(Cap { most: most.min(MOST_GENERATED + 1), known: true }),
+        Xess::Presents(most) => Ok(Cap { most: most.min(4), known: true }),
         Xess::Failed => Err(Blocked::Unsupported("XeSS could not start in this session. The log has the details.")),
         Xess::Idle { installed: true } => Err(Blocked::Startup),
         Xess::Idle { installed: false } => Err(Blocked::NotInstalled),
@@ -251,7 +251,9 @@ pub fn live() -> Live {
     } else {
         Xess::Idle { installed: crate::xefg::installed() }
     };
-    let known = DLSS_MOST_SETTLED.load(Relaxed) || streamline::stepped_down_max().is_some();
+    let known = DLSS_MOST_SETTLED.load(Relaxed)
+        || streamline::stepped_down_max().is_some()
+        || streamline::mfg_unlocker_loaded();
     Live {
         dlss_stack: if streamline::mfg_unlocker_resident() {
             DlssStack::Unlocker
@@ -297,7 +299,8 @@ mod tests {
         for (most, settled, cap) in [
             (1, false, Cap { most: 2, known: false }), // RTX 50 before its first generated frame
             (1, true, Cap { most: 2, known: true }),   // RTX 40 without the unlocker
-            (3, false, Cap { most: 4, known: true }),
+            (3, false, Cap { most: 4, known: false }),
+            (5, false, Cap { most: 6, known: true }),
         ] {
             assert_eq!(assess(Ok((most, settled)), Ok(1), IDLE).of(Backend::Dlss), Ok(cap));
         }
@@ -353,7 +356,7 @@ mod tests {
         let seen = Observed::new();
         assert_eq!(seen.get(), None);
         for backend in Backend::ALL {
-            for rate in 2..=4 {
+            for rate in 2..=6 {
                 seen.shown(backend, rate);
                 assert!(seen.generating());
                 assert_eq!(seen.get(), Some((backend, rate)));

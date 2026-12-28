@@ -1,5 +1,10 @@
 // Bản dịch tiếng Việt của @anlegame cho trình khởi chạy VODKA.
 export default {
+  "DLSS FG preset": "Cấu hình DLSS FG",
+  "Choose a supported DLSS FG preset": "Chọn cấu hình DLSS FG được hỗ trợ",
+  "C · Performance": "C · Hiệu năng",
+  "Enable DLSS Frame Generation first.": "Hãy bật tính năng tạo khung hình DLSS trước.",
+  "Applies at launch. Windows saves the override in the app profile. Driver keeps it. Off disables it. Proton applies it per launch.": "Áp dụng khi khởi chạy. Windows lưu thiết lập ghi đè trong hồ sơ ứng dụng. Chọn Trình điều khiển để giữ nguyên hoặc Tắt để vô hiệu hóa. Proton áp dụng cho từng lần chạy.",
   "Simple": "Đơn giản",
   "Settings menu key": "Phím mở menu cài đặt",
   "First-person key": "Phím góc nhìn thứ nhất",
@@ -768,7 +773,7 @@ export default {
   "Appearance & Language": "Giao diện & Ngôn ngữ",
   "Applies NVIDIA driver profile tweaks via <code>vodka nvprofile</code> (may ask for admin rights).": "Áp dụng tinh chỉnh hồ sơ driver NVIDIA qua <code>vodka nvprofile</code> (có thể yêu cầu quyền quản trị).",
   "Apply": "Áp dụng",
-  "Applying NVIDIA driver shader profile (UAC prompt)…": "Đang áp dụng hồ sơ shader driver NVIDIA (hộp thoại UAC)…",
+  "Applying NVIDIA driver profile (UAC prompt)…": "Đang áp dụng hồ sơ trình điều khiển NVIDIA (hộp thoại UAC)…",
   "Applying NVIDIA shader profile (UAC prompt)…": "Đang áp dụng hồ sơ shader NVIDIA (hộp thoại UAC)…",
   "Applying NVIDIA shader profile": "Đang áp dụng hồ sơ shader NVIDIA",
   "Apply Best RTX Setup": "Áp dụng thiết lập RTX tốt nhất",
@@ -2212,7 +2217,7 @@ export default {
   "File exceeds the download limit": "Tệp vượt quá giới hạn tải xuống",
   "Mip bias must be a finite number": "Mip bias phải là một số hữu hạn",
   "Missing file name": "Thiếu tên tệp",
-  "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.": "Số khung hình được tạo thêm giữa các khung hình của game: một, hai hoặc ba cho mỗi khung (2x đến 4x; FSR là 2x; XeSS là 2x trên NVIDIA/AMD và tối đa 4x trên Intel Arc). Cần upscaling DLSS, FSR hoặc XeSS.",
+  "Pictures generated between the title's frames: up to five with DLSS on supported RTX 50 GPUs (2x to 6x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.": "Số khung hình được tạo thêm giữa các khung hình của game: tối đa năm khung với DLSS trên GPU RTX 50 được hỗ trợ (2x đến 6x; FSR là 2x; XeSS là 2x trên NVIDIA/AMD và tối đa 4x trên Intel Arc). Cần upscaling DLSS, FSR hoặc XeSS.",
   "Release is missing SHA256SUMS.txt \u2014 cannot verify update integrity": "Bản phát hành thiếu SHA256SUMS.txt - không thể xác minh tính toàn vẹn của bản cập nhật",
   "Release is missing vodka-continued-win64.zip": "Bản phát hành thiếu vodka-continued-win64.zip",
   "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (1.0.2.1).": "Điều chỉnh trực tiếp mật độ người đi bộ và tình huống nền xuất hiện (0% đến 150%) để giảm tải AI và draw trên CPU (1.0.2.1).",

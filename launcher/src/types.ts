@@ -49,6 +49,7 @@ export interface LaunchOptions {
   viceCityPack: boolean
   dlssPreset: string
   rrPreset: string
+  fgPreset: string
   dlssInt8: string
   rt: string
   mipBias: number | null
