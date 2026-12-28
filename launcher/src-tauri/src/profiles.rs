@@ -159,6 +159,7 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "customEnv",
         "renderer",
         "resizableBar",
+        "pathTracing",
     ] {
         fields.remove(local_key);
     }

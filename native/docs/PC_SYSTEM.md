@@ -68,8 +68,8 @@ Whoever has it open just then is waited for, up to three seconds; if it cannot b
 Most options are fields of the engine's own settings, for which the console's version has no menu. They go into every block of settings the engine is
 about to make current, the first one included. Some are ours: `frame_rate` also sets how long a frame takes (`render/frames.rs`), `display_mode` the
 window, `texture_detail`, `first_person` (F7), the people and cars in the streets, and the four effects of the screen that the engine has no setting
-for. `upscaler`, `upscaler_mode`, `frame_generation` and `reflex` are there with NVIDIA's files
-(`render/dlss.rs`, `render/streamline.rs`). The rest belong to things this program does not have yet,
+for. `upscaler`, `upscaler_mode`, `frame_generation` and `frame_generator` depend on the installed runtimes
+(see [PC_RENDER.md](PC_RENDER.md#frame-generation)). `reflex` needs Streamline. The rest belong to things this program does not have yet,
 such as the high range. The log names those that are set.
 
 `frame_rate = auto` goes by the screen the window is on, and follows it to another one or to another rate (`system/window.rs`). The engine's field
@@ -101,12 +101,14 @@ given one change at a time: while a former one still waits, the next one does to
 | `threads` | eight recording threads instead of five |
 | `jobs` | workers look a moment longer for the next job before they sleep (below) |
 | `batches` | room for four times as many batches of jobs at once: when there is none left the engine stops itself, and on a busy PC batches last longer. `LARP_JOBPOOL_SCALE=<0 to 64>` says how many times (0 or 1: as the engine has it) |
+| `uploads` | a job that waits for loading work ends once its own list is empty: it went by a count all threads share, and could move memory past the end of its stack |
 | `order` | the longest recording job goes first (below) |
 | `halves` | two threads record the lighting (below) |
 | `beside` | dispatches run beside the drawing, though there are eight recording threads (below) |
 | `ranges`, `tables` | two races between recording threads that a PC's speed brings out |
+| `requests` | a request that is emptied while the engine works on it is left alone: the engine read what it no longer held |
 | `textures` | streaming of textures names files and levels instead of memory |
-| `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); the dark edges when aiming |
+| `small` | the upscaler there is only on the console; a limit on how far the camera turns in a frame; how far reflected light reaches at the finest quality; the limit on how far apart the light's probes are, which the engine overwrote (after "ultra" every other quality was dark, dotted and slow); the dark edges when aiming; a shader that frames on their way still draw with stays when a setting has it made anew |
 | `budget` | room for the back buffers of this output |
 | `rain_range` | the ground's fog jumped in the rain |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
@@ -148,23 +150,24 @@ frame's, which one was the last, and the longest ones.
 With the longest job first it is the lighting's job alone that says when a frame is recorded: in a drive through the city it was the last one done in 97 of
 100 frames, 10.7 of 11.0 ms, and the next longest takes 6.3. So two threads record it (`engine/halves.rs`).
 
-The engine queues the job once; in place of that call ours queues it twice, and each record says which half it is. Both threads go through the engine's own
-function. The first leaves it about half way, at the cut. The second goes all the way, but leaves out the 82 steps in front of the cut that give the card
-work: they are in the first one's list. What the function says in front of the cut on top of them (states of textures, targets, what the shared tables
-show) both do, for it counts for the list it is said in. The card runs the lists in the frame's order, whoever recorded them, so what one step has it write
-the next still has it read.
+With the split enabled the engine queues two consecutive jobs. Both threads set up their own contexts. The first records ten steps and leaves
+at the start of pass 0x45 (+0x15B4DC1). The second skips those steps and records the rest. The card runs their lists in job order.
+The scheduler treats the two parts as separate kinds and takes the first out of the ring before the second.
 
-In the processor's memory a step in front of the cut counts lights that one behind it asks for, and three numbers go from behind the cut to the next frame's
-front. The second half waits at the step that asks until the first is past the one that counts, and all of them are right. It gets there some
-milliseconds later, so that is rare; the log says how often it waited, and how long.
+Pass 0x45 can change a flag at +0x9DD8F64 through the call at +0x15B4E8A. Building table 4 at +0x15B5787 can read that flag. The two
+operations now run on the same thread in their original order. The numbers passed to +0x369A50 identify passes. The table bind here goes through +0x52D22E0.
 
-The two are kinds of their own for the order above ("lighting" and "lighting, second half"), and no thread takes the second as long as the first is in the
-ring.
+The previous cut at +0x15B62DC repeated more than context setup. On the branch at +0x15B54CC both threads could reach +0x15B5532. Its helper
+at +0xFFD5A0 advances the same counter (+0x766B550) and writes the old value at offset 0x20 in a mapped buffer. The new cut puts that branch
+entirely on the second thread. It also keeps the light count and context bindings at +0x15B57E3 together with the later dispatches. The wait at
++0x15B64FF only ordered CPU accesses. It could not carry bindings from one context to the other and is no longer needed.
 
-**The job is whole unless asked for** (24 Dec): in halves the shadows are far too dark, and why is not known (27 to 30 of 100 pixels of a view of the city at noon
-under a tenth of white, 9 to 11 with the job whole). `LARP_PC_JOB_HALVES=1` has it in halves, `turns` whole and in halves by turns of ten seconds (the switch is there to
-find the fault, until 31 January 2027). After a start with one of the two, a scene's `halves on|off` does the same in a world
-that stands still, where the pictures of both can be compared.
+**The job stays whole by default.** With the previous cut, 27 to 30 of 100 pixels of a city view at noon were under a tenth of white, compared
+with 9 to 11 in the whole job. The cause of the pixel difference remains unconfirmed. The earlier cut needs the same comparison
+and new timings because it moves work to the second thread.
+
+`LARP_PC_JOB_HALVES=0` keeps the job whole, `1` splits it and `turns` alternates every ten seconds. After a start with `1` or `turns`, use
+`halves on|off` in a still scene to compare the pictures. The diagnostic switch is due for review by 31 January 2027.
 
 ### Dispatches beside the drawing
 

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 //! What is changed in the engine itself, apart from the functions that reached for the console (those are [`crate::render`]'s, [`crate::system`]'s
 //! and the sound's): mistakes of its own that a PC brings out, sizes it has for one screen only, and what the player's settings ask of it.
 //!
@@ -20,10 +21,13 @@ pub(crate) mod order;
 pub mod rain;
 mod rain_range;
 mod ranges;
+pub(crate) mod reflections;
+mod requests;
 mod small;
 mod tables;
 mod textures;
 pub mod threads;
+mod uploads;
 pub mod view_angle;
 mod weather;
 
@@ -78,10 +82,13 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: by contract.
     unsafe {
         ranges::install(base, hooks)?;
+        requests::install(base)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
+        reflections::install(base)?;
         small::install(base, hooks)?;
         jobs::install(base)?;
+        uploads::install(base)?;
         batches::install(base)?;
         order::install(base, hooks)?;
         halves::install(base)?;

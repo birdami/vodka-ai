@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's launcher and tool fixes from #442 (10467411).
 //! The native renderer (`native/` in the repository): another program that draws
 //! from the game's own data instead of what the console version records. It
 //! understands the same settings, saves and `LARP_*` variables, so its command
@@ -16,7 +17,25 @@ pub(super) fn chosen(config: &Config, kind: Kind) -> bool {
 
 pub(super) fn command(normal: &Command, config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let nvidia = crate::hardware::detect().vendor_id == Some(0x10de);
-    Ok(command_for(&root.join(FOLDER).join(EXE), normal, config, root, kind, nvidia))
+    let mut child = command_for(&root.join(FOLDER).join(EXE), normal, config, root, kind, nvidia);
+    if kind == Kind::Play {
+        // The normal runner receives the VRAM cap in argv, outside the copied environment.
+        if let Some(mb) = config.launch.card_budget {
+            child.arg("--card-budget").arg(mb.to_string());
+        }
+        // Match the bindings selected by the desktop command, including its fallback directory.
+        if let Some(file) = normal.get_envs()
+            .find(|(key, _)| key.eq_ignore_ascii_case("LARP_MNK_BINDINGS"))
+            .and_then(|(_, value)| value)
+            && let Some(style) = crate::bindings::controller_prompts(Path::new(file))?
+        {
+            child.arg(format!("--controller-only={style}"));
+        }
+        if config.launch.gpu_crash_diagnostics {
+            child.args(["--dred", "full"]);
+        }
+    }
+    Ok(child)
 }
 
 /// What it says before it prepares, and before the game starts (`PREPARING` and `STARTING` in `native/apps/launcher`).
@@ -46,21 +65,24 @@ pub(super) const ANY_RADEON: &str = "LARP_NATIVE_RADEON";
 /// Why this PC cannot run it, as far as the launcher knows (`nativeBlocked` in `controls.ts` says the same).
 /// The renderer itself checks the card before it prepares anything.
 pub(super) fn refused(arch: &str, os: &str, any_radeon: bool) -> Option<&'static str> {
-    if matches!(arch, "rdna2" | "rdna3" | "rdna4") && !any_radeon {
-        return Some("Native does not work reliably on Radeon cards yet. The graphics card can stop responding soon after the start. Choose Normal.");
+    if matches!(arch, "rdna2" | "rdna3") && !any_radeon {
+        return Some("Native does not run reliably on Radeon RX 6000 and RX 7000 cards yet. Choose Normal.");
     }
     let build: u32 = os.split("10.0.").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-    (build < 26100).then_some("Native needs Windows 11 24H2 or newer.")
+    (build < 19045).then_some("Native needs Windows 10 22H2 or newer.")
 }
 
 /// Fetches the native renderer if an update by an older launcher left it out.
-pub(super) fn ensure_there(root: &Path, fetch: impl FnOnce() -> Result<()>) -> Result<()> {
-    if root.join(FOLDER).join(EXE).is_file() {
-        return Ok(());
+pub(super) fn ensure_there(root: &Path, can_fetch: bool, fetch: impl FnOnce() -> Result<()>) -> Result<()> {
+    const MISSING: &str = "The native renderer is missing next to vodka-continued.exe. Extract the complete vodka-continued-win64.zip again or choose Normal under Settings → Graphics → Renderer.";
+    let folder = root.join(FOLDER);
+    let complete = || crate::updater::native_binaries().all(|name| folder.join(name).is_file());
+    if !complete() {
+        ensure!(can_fetch, MISSING);
+        fetch().context(MISSING)?;
+        ensure!(complete(), MISSING);
     }
-    fetch().context(
-        "The native renderer is missing next to vodka-continued.exe. Extract the complete vodka-continued-win64.zip again or choose Normal under Settings → Graphics → Renderer.",
-    )
+    Ok(())
 }
 
 fn command_for(exe: &Path, normal: &Command, config: &Config, root: &Path, kind: Kind, nvidia: bool) -> Command {
@@ -77,10 +99,19 @@ fn command_for(exe: &Path, normal: &Command, config: &Config, root: &Path, kind:
         };
     }
     let launch = &config.launch;
-    // The normal runtime takes these two as arguments.
+    // The normal runtime takes these settings as arguments.
     child.env("LARP_CONSOLE", &launch.console);
     if let Some(mb) = launch.stream_budget {
         child.env("LARP_STREAM_BUDGET_MB", mb.to_string());
+    }
+    if let Some(mb) = launch.card_budget {
+        child.env("LARP_CARD_BUDGET_MB", mb.to_string());
+    } else {
+        child.env_remove("LARP_CARD_BUDGET_MB");
+    }
+    child.env_remove("VODKA_NATIVE_VISE");
+    if kind == Kind::Play && !launch.disable_native_mods && crate::mods::native_vise_enabled(root) {
+        child.env("VODKA_NATIVE_VISE", "1");
     }
     child.env("VODKA_NATIVE_ROOT", config.paths.cache_dir.join(FOLDER));
     child
@@ -89,6 +120,9 @@ fn command_for(exe: &Path, normal: &Command, config: &Config, root: &Path, kind:
         .arg("--hosted");
     if nvidia {
         child.arg("--nvidia");
+    }
+    if kind == Kind::Play && launch.prepare_mode == "full" && !launch.lazy_pipelines {
+        child.arg("--warmup-learned");
     }
     child
 }
@@ -114,6 +148,7 @@ mod tests {
         config.launch.renderer = "native".into();
         config.launch.console = "series-x".into();
         config.launch.stream_budget = Some(4096);
+        config.launch.card_budget = Some(6144);
         config
     }
 
@@ -129,9 +164,13 @@ mod tests {
             assert_eq!(child.get_program(), exe);
             let mut want = vec![args.into(), config.paths.game_dir.clone().into_os_string(), "--hosted".into()];
             want.extend(nvidia.then(|| std::ffi::OsString::from("--nvidia")));
+            if kind == Kind::Play {
+                want.push("--warmup-learned".into());
+            }
             assert_eq!(child.get_args().collect::<Vec<_>>(), want);
             let envs: std::collections::HashMap<_, _> = child.get_envs().collect();
             let has = |name: &str| envs[std::ffi::OsStr::new(name)].unwrap().to_owned();
+            assert_eq!(has("LARP_CARD_BUDGET_MB"), "6144");
             assert_eq!(has("LARP_CONSOLE"), "series-x");
             assert_eq!(has("LARP_STREAM_BUDGET_MB"), "4096");
             assert_eq!(Path::new(&has("LARP_DATA_DIR")), config.paths.data_dir);
@@ -140,20 +179,79 @@ mod tests {
     }
 
     #[test]
+    fn hosted_input_and_diagnostics_follow_play_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config(temp.path());
+        config.launch.gpu_crash_diagnostics = true;
+        config.launch.card_budget = Some(6144);
+        let file = temp.path().join("bindings.ini");
+        fs::write(&file, "Enabled=0\nPrompts=ps").unwrap();
+        let mut normal = Command::new("normal");
+        normal.env("Larp_Mnk_Bindings", &file);
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = command(&normal, &config, temp.path(), kind).unwrap();
+            assert_eq!(child.get_args().any(|a| a == "--controller-only=playstation"), kind == Kind::Play);
+            assert_eq!(child.get_args().any(|a| a == "--dred"), kind == Kind::Play);
+            let mut args = child.get_args();
+            let budget = args.find(|a| *a == "--card-budget").and_then(|_| args.next());
+            assert_eq!(budget, (kind == Kind::Play).then_some(std::ffi::OsStr::new("6144")));
+            assert!(child.get_envs().any(|(k,v)| k == "LARP_STREAM_BUDGET_MB" && v == Some(std::ffi::OsStr::new("4096"))));
+        }
+    }
+
+    #[test]
+    fn only_play_with_mods_can_forward_the_verified_vise_adapter() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config(temp.path());
+        let root = temp.path().join("app");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("vise_core.dll"), []).unwrap();
+        let mut proxy = b"MZ...vise_core_bootstrap\0".to_vec();
+        proxy.extend("VISE_XINPUT_NO_BOOTSTRAP\0".encode_utf16().flat_map(u16::to_le_bytes));
+        fs::write(root.join("xinput1_4.dll"), proxy).unwrap();
+        let exe = root.join(FOLDER).join(EXE);
+        let mut normal = Command::new("normal");
+        normal.env("VODKA_NATIVE_VISE", "1").env("LARP_MODS_DIR", "custom")
+            .env("LARP_MODS_DIR_ONLY", "1").env("LARP_ULTRAWIDE", "1");
+        for (kind, disabled, expected) in [(Kind::Play, false, true), (Kind::Play, true, false), (Kind::Shaders, false, false)] {
+            config.launch.disable_native_mods = disabled;
+            let child = command_for(&exe, &normal, &config, &root, kind, false);
+            let envs: std::collections::HashMap<_, _> = child.get_envs().collect();
+            assert_eq!(envs[OsStr::new("VODKA_NATIVE_VISE")], expected.then_some(OsStr::new("1")));
+            assert_eq!(envs[OsStr::new("LARP_MODS_DIR")], Some(OsStr::new("custom")));
+            for key in ["LARP_MODS_DIR_ONLY", "LARP_ULTRAWIDE"] {
+                assert_eq!(envs[OsStr::new(key)], Some(OsStr::new("1")));
+            }
+        }
+    }
+
+    #[test]
+    fn an_unset_card_budget_clears_a_stale_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = config(temp.path());
+        config.launch.card_budget = None;
+        let mut normal = Command::new("normal");
+        normal.env("LARP_CARD_BUDGET_MB", "8192");
+        let child = command_for(Path::new(EXE), &normal, &config, temp.path(), Kind::Play, false);
+        let envs: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(envs[std::ffi::OsStr::new("LARP_CARD_BUDGET_MB")], None);
+    }
+
+    #[test]
     fn cards_and_windows_versions_it_does_not_run_on_are_refused() {
         let new = "Windows 11 · 10.0.26300";
-        for arch in ["turing", "ampere", "ada", "blackwell", "unknown"] {
+        for arch in ["turing", "ampere", "ada", "blackwell", "rdna4", "unknown"] {
             assert_eq!(refused(arch, new, false), None, "{arch}");
         }
-        for arch in ["rdna2", "rdna3", "rdna4"] {
+        for arch in ["rdna2", "rdna3"] {
             assert!(refused(arch, new, false).unwrap().contains("Radeon"), "{arch}");
             assert_eq!(refused(arch, new, true), None, "{arch}");
         }
-        assert!(refused("rdna4", "Windows 11 · 10.0.22631", true).unwrap().contains("24H2"));
-        for old in ["Windows 11 · 10.0.22631", "Windows 10 · 10.0.19045"] {
-            assert!(refused("ada", old, false).unwrap().contains("24H2"), "{old}");
+        assert!(refused("rdna2", "Windows 10 · 10.0.19044", true).unwrap().contains("22H2"));
+        for os in ["Windows 11 · 10.0.26100", "Windows 11 · 10.0.22631", "Windows 10 · 10.0.19045"] {
+            assert_eq!(refused("ada", os, false), None, "{os}");
         }
-        assert_eq!(refused("ada", "Windows 11 · 10.0.26100", false), None);
         assert_eq!(refused("ada", "Windows 11", false), None);
     }
 
@@ -171,17 +269,54 @@ mod tests {
     }
 
     #[test]
+    fn shorter_preparation_and_lazy_pipelines_skip_learned_warmup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut config = config(root);
+        for (mode, lazy) in [("balanced", false), ("fast", false), ("full", true)] {
+            config.launch.prepare_mode = mode.into();
+            config.launch.lazy_pipelines = lazy;
+            let child = command_for(Path::new(EXE), &Command::new("normal"), &config, root, Kind::Play, false);
+            assert!(!child.get_args().any(|arg| arg == "--warmup-learned"));
+        }
+    }
+
+    #[test]
+    fn only_complete_native_installations_can_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let missing = ensure_there(root, false, || unreachable!()).unwrap_err();
+        assert!(format!("{missing:#}").ends_with("Graphics → Renderer."));
+        let offline = ensure_there(root, true, || anyhow::bail!("offline")).unwrap_err();
+        assert_eq!(format!("{offline:#}"), format!("{missing}: offline"));
+        let folder = root.join(FOLDER);
+        fs::create_dir(&folder).unwrap();
+        let binaries = [EXE, "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe"];
+        for name in binaries {
+            fs::write(folder.join(name), b"binary").unwrap();
+        }
+        for name in binaries {
+            let path = folder.join(name);
+            fs::remove_file(&path).unwrap();
+            for can_fetch in [false, true] {
+                let error = ensure_there(root, can_fetch, || {
+                    assert!(can_fetch);
+                    Ok(())
+                }).unwrap_err();
+                assert_eq!(format!("{error:#}"), missing.to_string());
+            }
+            ensure_there(root, true, || Ok(fs::write(&path, b"binary")?)).unwrap();
+            ensure_there(root, true, || unreachable!()).unwrap();
+        }
+    }
+
+    #[test]
     fn only_play_and_preparation_are_the_native_renderers() {
         let temp = tempfile::tempdir().unwrap();
         let mut config = config(temp.path());
         assert!(chosen(&config, Kind::Play) && chosen(&config, Kind::Shaders) && !chosen(&config, Kind::Profile));
         let normal = Command::new("normal");
         let root = temp.path().join("app");
-        let missing = ensure_there(&root, || anyhow::bail!("offline")).unwrap_err();
-        assert!(format!("{missing:#}").contains("choose Normal") && format!("{missing:#}").ends_with("offline"));
-        fs::create_dir_all(root.join(FOLDER)).unwrap();
-        fs::write(root.join(FOLDER).join(EXE), b"exe").unwrap();
-        ensure_there(&root, || unreachable!()).unwrap();
         command(&normal, &config, &root, Kind::Play).unwrap();
         config.launch.renderer = "normal".into();
         assert!(!chosen(&config, Kind::Play));

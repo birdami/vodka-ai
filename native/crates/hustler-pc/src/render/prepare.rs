@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Forward desktop Stop to the early preparation wait.
 // VODKA Continued, 2026-12-26. Learned pipeline warmup inspired by Nyutt, Hustler PR 2 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/2 at 5bf114b3874421cdaf37449dabb40c0758f8686b
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
@@ -39,6 +40,7 @@ use super::costs::{Costs, Kind, Turn, some_first};
 use super::desc::Pipeline;
 use super::driver::Place;
 use super::finished::Finished;
+use super::kin;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines};
 use super::start::{Places, folder, kept, known};
@@ -99,7 +101,7 @@ impl Ready {
             let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
             compiled::name(compiled::name(of, &is.map_or(u64::MAX, |m| m.len()).to_le_bytes()), &time.to_le_bytes())
         });
-        let of = compiled::name(of, &fading_in(folder).to_le_bytes());
+        let of = kin::word(compiled::name(of, &fading_in(folder).to_le_bytes()));
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
     }
 
@@ -360,6 +362,12 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
     let (mut tried, mut shown, mut said, mut last, mut part) = (now, now && waiting::open(), false, Far::default(), 0.0_f32);
     let mut look = |far: Far| {
         last = far;
+        if early && crate::start::desktop::stopped() {
+            if shown {
+                waiting::over();
+            }
+            return false;
+        }
         if !tried && (far.work >= SEEN || began.elapsed() >= LONG) {
             tried = true;
             shown = waiting::open();
@@ -414,7 +422,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
         }
         Err(why) => tracing::warn!(why, "PC renderer: pipelines are not compiled before play"),
     }
-    if shown && waiting::wish() == Wish::End {
+    if (shown && waiting::wish() == Wish::End) || (early && crate::start::desktop::stopped()) {
         tracing::info!("the player closed the window before the game had begun");
         gone(0);
     }

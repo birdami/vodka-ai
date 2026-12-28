@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Account for file textures released before placement.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -221,7 +222,7 @@ impl Landed {
 
 /// What a texture is called in the game's files, and its first level: the same name is the same picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Name {
+pub(super) struct Name {
     path: u32,
     index: u32,
     first: u32,
@@ -283,9 +284,20 @@ impl Store {
         }
     }
 
-    /// There is nothing in this one, whoever has it: nobody finds it any more. (That happens too seldom to keep its name with it.)
-    fn forget(&mut self, tex: &Arc<Tex>) {
-        let Some((&name, s)) = self.named.iter().find(|(_, s)| Arc::ptr_eq(&s.tex, tex)) else { return };
+    /// A copy or allocation retry can finish after the last handle left. Its name may
+    /// already belong to a replacement. Charge only the original idle entry, once.
+    fn placed(&mut self, name: Name, tex: &Arc<Tex>) {
+        if let Some(s) = self.named.get_mut(&name)
+            && s.users == 0 && s.bytes == 0 && Arc::ptr_eq(&s.tex, tex)
+        {
+            s.bytes = tex.bytes();
+            self.kept_bytes += s.bytes;
+        }
+    }
+
+    /// A failed texture cannot serve a later request, even if its handle has gone.
+    fn forget(&mut self, name: Name, tex: &Arc<Tex>) {
+        let Some(s) = self.named.get(&name).filter(|s| Arc::ptr_eq(&s.tex, tex)) else { return };
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
@@ -746,7 +758,7 @@ impl Files {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
         let found = name.and_then(|n| store.find(n, &r.key));
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
-        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::with_name(&self.card, &r.key, l, first, name)));
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -882,12 +894,12 @@ impl Files {
             let mut books = self.books();
             let Some(r) = books.get(b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
-            let (cpu_read, shifted, kind, key, held) = (r.cpu_read, r.shifted, r.kind, r.key, r.latest.as_ref().map(|t| t.held));
+            let (cpu_read, shifted, kind, held) = (r.cpu_read, r.shifted, r.kind, r.latest.as_ref().map(|t| t.held));
             let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
             c.since.get_or_insert_with(Instant::now);
             match (r.layout.clone(), c.tex.clone()) {
                 (Some(l), Some(tex)) if !failed => {
-                    let image = (shifted && c.first > 0).then(|| tiles::from_level(&key, c.first).map(|l| (l, c.first))).flatten();
+                    let image = (shifted && c.first > 0).then(|| tiles::from_level(&l, c.first).map(|l| (l, c.first))).flatten();
                     // A read of the whole texture for a few new levels: it also brings those an earlier change should have, if that came to nothing or may.
                     let all = b.offset == 0 && b.bytes as u64 >= l.size && kind == Kind::InPlace && !shifted && !tiles::volume(&l);
                     let more = all && c.new.0 < c.new.1 && c.new.1 < l.desc.mips && (held.is_none_or(|h| h > c.new.1) || front != Some(c.id));
@@ -1136,8 +1148,10 @@ impl Files {
         self.odd("a texture that came to nothing", || format!("{handle:#x} from {} on", tex.held));
         let mut books = self.books();
         let Books { all, store, .. } = &mut *books;
+        if let Some(name) = tex.name {
+            store.forget(name, tex);
+        }
         let Some(r) = record(all, handle) else { return };
-        store.forget(tex);
         if r.latest.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex)) {
             r.latest = r.shown.clone();
             r.name = None;
@@ -1154,6 +1168,9 @@ impl Files {
         let told = {
             let mut books = self.books();
             if let Some(tex) = tex {
+                if let Some(name) = tex.name {
+                    books.store.placed(name, tex);
+                }
                 // (Those that show something else by now are forgotten from time to time.)
                 let mut by = lock(&tex.by);
                 if by.len() >= 16 && by.len().is_power_of_two() {
@@ -1686,3 +1703,35 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn shifted_cube_with_implicit_mips_reaches_every_face_on_the_card() {
+    use tiles::tests::{described, painted};
+
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let gpu = super::testgpu::Gpu::get().expect("a graphics device");
+    let files = Files::new(&gpu.device).unwrap();
+    let desc = described(3, 256, 256, 6, 0, 95);
+    let full = tiles::layout(&desc).unwrap();
+    let small = tiles::layout(&described(3, 64, 64, 6, 7, 95)).unwrap();
+    let (tiled, expected) = painted(&small, 6);
+    let handle = files.hand_out(&Range { kind: Kind::Whole, desc, first: 2, cpu_read: false, shifted: true, content: None });
+    let at = files.read_into(handle, 0, tiled.len() as u64);
+    let Landing::Texture(buffer, 0) = files.landing(at as usize, tiled.len()) else { panic!("a whole texture read") };
+    // SAFETY: the read owns the requested space until the bytes land.
+    unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at, tiled.len()) };
+    files.bytes_landed(&buffer, 0, tiled.len(), true);
+    files.issued(handle);
+    files.settle();
+
+    let tex = files.books().get(handle).unwrap().shown.clone().expect("all six faces arrived");
+    for level in 0..small.desc.mips {
+        let want: Vec<u8> = (0..6).flat_map(|face| expected[&(level, face)].iter().copied()).collect();
+        let got = files.card.read(&tex, &full, level + 2).expect("read back the cube");
+        assert!(got == want, "cube level {level}");
+    }
+    files.release(handle);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}

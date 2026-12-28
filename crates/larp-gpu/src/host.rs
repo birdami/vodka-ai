@@ -27,6 +27,7 @@ use crate::hostmem::Pool;
 mod cardwait;
 mod ending;
 mod hitch_detail;
+mod hitch_log;
 mod sweepfree;
 mod vblanks;
 mod fedscatter;
@@ -3644,6 +3645,11 @@ pub(crate) fn time_hitch<T>(slot: usize, work: impl FnOnce() -> T) -> T {
     let result = work();
     note_hitch_us(slot, start.elapsed().as_micros() as u64);
     result
+}
+
+fn hitch_threshold_set() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("LARP_HITCH_MS").is_ok_and(|v| v.trim().parse::<u64>().is_ok()))
 }
 
 fn hitch_threshold_us() -> u64 {
@@ -23091,6 +23097,7 @@ struct Meter {
     intervals: Vec<u32>,
     gate: crate::frame::GateStats,
     adaptive_wait_us: u64,
+    hitches: hitch_log::HitchLog,
     prep_copies: HitchCopies,
     back_copies: HitchCopies,
     /// The caption the window had, once read.
@@ -23121,6 +23128,7 @@ impl Meter {
             intervals: Vec::new(),
             gate: Default::default(),
             adaptive_wait_us: 0,
+            hitches: hitch_log::HitchLog::default(),
             prep_copies: HitchCopies::default(),
             back_copies: HitchCopies::default(),
             caption: None,
@@ -23198,7 +23206,18 @@ impl Meter {
                 present_us: h_us[HITCH_PRESENT],
                 paced_us,
             });
-            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
+            if let Some(rest) = self.hitches.over(now) {
+                tracing::warn!(
+                    frames = rest.frames,
+                    longest_ms = format_args!("{:.1}", f64::from(rest.longest_us) / 1e3),
+                    average_ms = format_args!("{:.1}", rest.total_us as f64 / f64::from(rest.frames) / 1e3),
+                    "hitches: more slow frames in the last seconds, without a line each (LARP_HITCH_MS=65 writes all)"
+                );
+            }
+            // Someone who set a threshold looks for hitches and wants them all.
+            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active()
+                && (hitch_threshold_set() || self.hitches.admits(now, dt_us))
+            {
                 let (recovers, wait_us) = FRAME_BATCH_STATS.get().map_or((0, 0), |take| take());
                 // Samples overlap across workers and nested waits. They
                 // cannot be summed or subtracted from wall-clock time.
@@ -23691,14 +23710,16 @@ impl Host {
 
     /// Presents the picture that lists on the graphics queue wrote, the last
     /// of them signalled as `value` of `fence` (0: they have run). Called with
-    /// [`Host::present_lock`] held.
+    /// [`Host::present_lock`] held; Streamline's own calls wait for the
+    /// present (`crate::streamline::present_sync`). When it was made, and its
+    /// result.
     pub(crate) fn present_behind(
         &self,
         swap_chain: &IDXGISwapChain3,
         (sync_interval, flags): (u32, DXGI_PRESENT),
         fence: &ID3D12Fence,
         value: u64,
-    ) -> windows::core::HRESULT {
+    ) -> (std::time::Instant, windows::core::HRESULT) {
         let ordered = |what: &str, result: windows::core::Result<()>| {
             if let Err(e) = result {
                 fail_hr(e.code(), format_args!("the swap chain's queue could not be {what} ({e})"));
@@ -23707,12 +23728,14 @@ impl Host {
         if let Some(own) = self.present_queue.as_ref().filter(|_| value != 0) {
             ordered("told to wait for the picture", own.behind(fence, value));
         }
-        // SAFETY: the lists behind `value` fill the current buffer of this live swap chain.
-        let hr = unsafe { swap_chain.Present(sync_interval, flags) };
+        let made = crate::streamline::present_sync(|| {
+            // SAFETY: the lists behind `value` fill the current buffer of this live swap chain.
+            (std::time::Instant::now(), unsafe { swap_chain.Present(sync_interval, flags) })
+        });
         if let Some(own) = &self.present_queue {
             ordered("signalled behind a present", own.presented());
         }
-        hr
+        made
     }
 
     /// Waits until the last present and what was generated to it are done
@@ -23770,6 +23793,9 @@ impl Host {
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
         let size @ [width, height] = [desc.Width as u32, desc.Height];
+        if width == 0 || height == 0 {
+            return None;
+        }
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -23782,6 +23808,7 @@ impl Host {
             }
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let _sl_present_thread = crate::streamline::enter_present_thread();
         // Guest order may end before DXGI. Keep Reflex ownership serialized
         // by the presenter itself through every early return.
         let _reflex = crate::reflex::present_prepare();
@@ -23817,6 +23844,9 @@ impl Host {
             // Advance the target-view epoch strictly before `ResizeBuffers`
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
+            // The next hook switches DLSS-G off; it may also let FSR's last
+            // presents go, so the buffers wait for those below.
+            self.drain_presents();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
             self.drain_presents();
@@ -24065,11 +24095,11 @@ impl Host {
                 let reflex_frame = crate::reflex::presenting_frame();
                 let present_t0 = std::time::Instant::now();
                 crate::reflex::present_call_begin(reflex_frame);
-                let hr = {
+                let (present_entry, hr) = {
                     let _guard = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    entry = std::time::Instant::now();
                     self.present_behind(&p.swap_chain, (sync_interval, flags), &self.fences[crate::queues::GRAPHICS], composed)
                 };
+                entry = present_entry;
                 crate::reflex::present_call_end(reflex_frame);
                 presented(hr);
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);

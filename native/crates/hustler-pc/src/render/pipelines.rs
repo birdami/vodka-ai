@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-27. Share processed and pending pipeline counts with the progress bar.
+// VODKA Continued, 2026-12-27. Sample advisor backlog without traversing the signature cache.
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Use the build compiler and shader source in the native tests.
 //! The engine's pipelines as pipelines of the card.
@@ -99,8 +102,10 @@ pub struct Made {
     /// For [`Self::wait`]: whether there is the one or the other. Whoever takes the state away holds this meanwhile.
     done: Mutex<bool>,
     told: Condvar,
-    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
+    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`], [`SOON`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
     asked: AtomicU8,
+    /// When it was asked for as [`SOON`].
+    soon: OnceLock<Instant>,
     /// The thread that makes it behind the game's own threads, while it does ([`Self::hurry`]). 0: none. Written with [`Self::done`] held.
     behind: AtomicU32,
     /// What its state is made of. None: there will be none.
@@ -124,14 +129,16 @@ struct State {
 
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
-const NOW: u8 = 2;
-const BEGUN: u8 = 3;
+/// The engine has just created it, and is about to draw with it.
+const SOON: u8 = 2;
+const NOW: u8 = 3;
+const BEGUN: u8 = 4;
 
 /// So many states stay at the most, but for those wanted lately. (In the game the driver has 0.3 MB for each. A long trip through all of the map's
 /// kinds of places draws with some 4,500, one place with 1,500.)
 pub(crate) const KEPT: usize = 4096;
 /// Whoever waits for a pipeline this long sees it.
-const LONG: Duration = Duration::from_millis(20);
+pub(super) const LONG: Duration = Duration::from_millis(20);
 /// How many of those are told of.
 const TOLD: u64 = 64;
 
@@ -170,9 +177,15 @@ impl Made {
         Some(&self.there()?.state)
     }
 
+    // Adapted from TrustNo1/Darner b34f30b1 (GPL-3.0-or-later).
     fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
-        unsafe { self.state.load(Ordering::SeqCst).as_ref() }
+        let now = || unsafe { self.state.load(Ordering::SeqCst).as_ref() };
+        // A draw can see null while take checks for recent use. Wait for it to restore or retire the state.
+        now().or_else(|| {
+            let _whole = lock(&self.done);
+            now()
+        })
     }
 
     /// Sets the pipeline state in `list`. False: there is none (yet).
@@ -209,6 +222,11 @@ impl Made {
         }
     }
 
+    /// When it was asked for, if that was because the engine had created it during play ([`Pipelines::soon`]).
+    pub(super) fn asked_soon(&self) -> Option<Instant> {
+        self.soon.get().copied()
+    }
+
     /// Why there is no pipeline state and never will be.
     pub fn failed(&self) -> Option<&str> {
         self.failed.get().map(String::as_str)
@@ -240,8 +258,8 @@ impl Made {
     /// for ahead of its time first: the thread that makes things ahead may be the one to come to it.)
     fn begin(&self) -> Option<bool> {
         let _whole = lock(&self.done);
-        let before = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).ok()?;
-        if before == AHEAD {
+        let before = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | SOON | NOW).then_some(BEGUN)).ok()?;
+        if before != NOW {
             // SAFETY: this thread's own number.
             self.behind.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
         }
@@ -285,12 +303,12 @@ impl Made {
     /// Takes the state away, unless a draw wanted it after turn `until`. It can be asked for again then.
     fn take(&self, until: u32) -> Option<Box<State>> {
         meanwhile(0);
-        // (A draw that finds none meanwhile comes to this lock too, in [`Shared::ask`].)
         let mut done = lock(&self.done);
         let state = self.state.swap(std::ptr::null_mut(), Ordering::SeqCst);
         if state.is_null() {
             return None;
         }
+        meanwhile(2);
         if self.last.load(Ordering::SeqCst) > until {
             self.state.store(state, Ordering::SeqCst);
             return None;
@@ -320,6 +338,7 @@ impl Made {
             done: Mutex::new(false),
             told: Condvar::new(),
             asked: AtomicU8::new(NOT_ASKED),
+            soon: OnceLock::new(),
             behind: AtomicU32::new(0),
             recipe,
             name,
@@ -407,6 +426,7 @@ struct Shared {
 #[derive(Default)]
 struct Queues {
     now: VecDeque<Arc<Made>>,
+    soon: VecDeque<Arc<Made>>,
     ahead: VecDeque<Arc<Made>>,
     /// Threads that make something ahead now.
     at_ahead: usize,
@@ -488,6 +508,20 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD)
+    }
+
+    // The advisor samples off the renderer. A queue count must not lock
+    // or traverse the signature cache as a full statistics report does.
+    pub(crate) fn progress(&self) -> (u64, u64) {
+        let s = &*self.shared;
+        let [made, failed, asked] = [&s.made, &s.failed, &s.asked].map(|n| n.load(Ordering::Acquire));
+        let finished = made + failed;
+        (finished, asked.saturating_sub(finished))
+    }
+
+    /// [`Self::prepare`] for one the engine has just created during play: before all that is made ahead, by as many threads as may do that at a time.
+    pub(super) fn soon(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        self.shared.ask(of, quad, SOON)
     }
 
     pub fn stats(&self) -> Stats {
@@ -648,8 +682,8 @@ impl Drop for Pipelines {
         let left: Vec<Arc<Made>> = {
             let mut q = lock(&self.shared.queues);
             q.over = true;
-            let Queues { now, ahead, .. } = &mut *q;
-            now.drain(..).chain(ahead.drain(..)).collect()
+            let Queues { now, soon, ahead, .. } = &mut *q;
+            now.drain(..).chain(soon.drain(..)).chain(ahead.drain(..)).collect()
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
@@ -688,6 +722,9 @@ impl Shared {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
             let whole = lock(&made.done);
             let before = made.asked.fetch_max(urgency, Ordering::AcqRel);
+            if before < SOON && urgency == SOON {
+                let _ = made.soon.set(Instant::now());
+            }
             if before == BEGUN && urgency == NOW {
                 made.hurry(&whole);
             }
@@ -701,9 +738,13 @@ impl Shared {
                 }
             }
             if made.failed().is_none() {
-                // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
+                // One less urgent so far stands in that queue too: whoever comes to it second finds it begun.
                 let mut q = lock(&self.queues);
-                if urgency == NOW { q.now.push_back(made.clone()) } else { q.ahead.push_back(made.clone()) }
+                match urgency {
+                    NOW => q.now.push_back(made.clone()),
+                    SOON => q.soon.push_back(made.clone()),
+                    _ => q.ahead.push_back(made.clone()),
+                }
                 drop(q);
                 self.work.notify_one();
             }
@@ -785,7 +826,7 @@ impl Shared {
         }
     }
 
-    /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
+    /// The first of what draws want, else the first of what the engine has just created or of what is made ahead (then `true` beside it). Waits for one; none when it is over.
     fn next(&self) -> Option<(Arc<Made>, bool)> {
         let mut q = lock(&self.queues);
         loop {
@@ -796,7 +837,7 @@ impl Shared {
                 return Some((made, false));
             }
             if q.at_ahead < self.most_ahead
-                && let Some(made) = q.ahead.pop_front()
+                && let Some(made) = q.soon.pop_front().or_else(|| q.ahead.pop_front())
             {
                 q.at_ahead += 1;
                 return Some((made, true));
@@ -1349,9 +1390,7 @@ pub(crate) mod tests {
     use crate::d3d::tests::{buffer, mapped, transition};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 
-    // -------------------------------------------------------------------
     // Without a card.
-    // -------------------------------------------------------------------
 
     fn described(vertex: u64, pixel: Option<u64>, graphics: Graphics) -> Pipeline {
         Pipeline { compute: None, mesh: None, vertex: Some(vertex), pixel, graphics: Some(graphics) }
@@ -1487,9 +1526,7 @@ pub(crate) mod tests {
         assert_eq!((s.0[4], s.0[8] >> 32, s.0.len()), (15 | 62 << 32, 1, 9));
     }
 
-    // -------------------------------------------------------------------
     // On this machine's card (skipped where there is none, or no compiler for the small programs).
-    // -------------------------------------------------------------------
 
     fn shader_output() -> std::path::PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -1594,6 +1631,7 @@ pub(crate) mod tests {
         let c = pipelines.get(&described(V_CORNERS, None, Graphics { topology: TOPOLOGY_RECTANGLES, ..g }), false);
         assert!(Arc::ptr_eq(&a.plan, &c.plan) && !Arc::ptr_eq(&a, &c));
         assert_eq!((a.rectangles, c.rectangles), (Rectangles::No, Rectangles::GeometryStage));
+        assert_eq!(pipelines.progress(), (0, 4));
         assert_eq!(pipelines.stats(), Stats { waiting: 4, signatures: 2, plans: 2, ..Stats::default() });
     }
 
@@ -1617,7 +1655,35 @@ pub(crate) mod tests {
         // Made once though it came twice.
         let stats = pipelines.stats();
         assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
+        assert_eq!(pipelines.progress(), (stats.made + stats.failed, stats.waiting));
         assert!(ahead.iter().all(|m| m.state().is_some()) && lock(&pipelines.shared.queues).now.is_empty());
+    }
+
+    /// What the engine creates during play goes before what is made ahead, behind what a draw waits for, and a draw that comes to it hurries it.
+    #[test]
+    fn what_the_engine_has_just_created_is_made_before_the_rest() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let (Some(device), Some(pack)) = (device(), small_pack("soon")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let ahead = [1, 2].map(|n| pipelines.prepare(&with_mask(n), false));
+        // The second was asked for ahead before; the third a draw wants meanwhile.
+        let soon = [5, 2, 6].map(|n| pipelines.soon(&with_mask(n), false));
+        let wanted = pipelines.get(&with_mask(6), false);
+        assert!(Arc::ptr_eq(&wanted, &soon[2]) && Arc::ptr_eq(&ahead[1], &soon[1]));
+        let order: Vec<(Arc<Made>, bool)> = (0..6).map(|_| pipelines.shared.next().unwrap()).collect();
+        let want = [(&wanted, false), (&soon[0], true), (&soon[1], true), (&wanted, true), (&ahead[0], true), (&ahead[1], true)];
+        for ((made, was_ahead), (want, ahead_too)) in order.iter().zip(want) {
+            assert!(Arc::ptr_eq(made, want) && *was_ahead == ahead_too);
+            pipelines.shared.make_one(made);
+        }
+        let stats = pipelines.stats();
+        assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
+        assert!(soon.iter().all(|m| m.state().is_some() && m.asked_soon().is_some()) && ahead[0].asked_soon().is_none());
+        // Asked for once more it is not made again.
+        pipelines.soon(&with_mask(1), false);
+        let q = lock(&pipelines.shared.queues);
+        assert!(q.now.is_empty() && q.soon.is_empty() && q.ahead.is_empty());
     }
 
     #[test]
@@ -1819,7 +1885,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// What this thread does once at each place of [`meanwhile`].
-        pub(super) static MEANWHILE: std::cell::RefCell<[Option<Box<dyn FnOnce()>>; 2]> = const { std::cell::RefCell::new([None, None]) };
+        pub(super) static MEANWHILE: std::cell::RefCell<[Option<Box<dyn FnOnce()>>; 3]> = const { std::cell::RefCell::new([None, None, None]) };
     }
 
     #[test]
@@ -1844,10 +1910,24 @@ pub(crate) mod tests {
                 *lock(&had) = made.state().unwrap().as_raw() as usize;
             }
         };
-        MEANWHILE.set([Some(Box::new(draw)), None]);
+        MEANWHILE.set([Some(Box::new(draw)), None, None]);
         turns(1);
         assert!(MEANWHILE.with_borrow(|m| m[0].is_none()), "nobody looked for idle ones");
         assert_eq!((made.state().map_or(0, |s| s.as_raw() as usize), going(), pipelines.stats().gone), (*lock(&had), 0, 0));
+        turns(STAYS - 1);
+        assert!(made.state().is_some() && going() == 0);
+        // A draw comes while it is out only to see whether it can go: it has it all the same, whether it asks or only looks.
+        let (drew, how) = std::sync::mpsc::channel();
+        let draw = {
+            let (pipelines, made) = (pipelines.clone(), made.clone());
+            move || {
+                std::thread::spawn(move || drew.send((pipelines.want(&made), made.state().is_some())).unwrap());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        MEANWHILE.set([None, None, Some(Box::new(draw))]);
+        turns(1);
+        assert_eq!((how.recv().unwrap(), going(), pipelines.stats().gone), ((true, true), 0, 0));
         turns(STAYS - 1);
         assert!(made.state().is_some() && going() == 0);
         // A draw comes when nobody can keep it any more: it asks for it, and does not miss that it has to be made again.
@@ -1864,7 +1944,7 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
         };
-        MEANWHILE.set([None, Some(Box::new(draw))]);
+        MEANWHILE.set([None, Some(Box::new(draw)), None]);
         turns(1);
         assert_eq!(how.recv().unwrap(), (false, true));
         let s = pipelines.stats();
@@ -1878,7 +1958,7 @@ pub(crate) mod tests {
         use std::collections::HashSet;
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
-        use super::super::programs::Programs;
+        use super::super::programs::{Description, Programs};
         /// So many pipelines, and threads that draw with eight of them for a while and then with others.
         const OF: usize = 64;
         const THREADS: usize = 4;
@@ -1892,8 +1972,8 @@ pub(crate) mod tests {
             ];
             [&[1, 0][..], &V_TRIANGLE.to_le_bytes(), &[1], &of.concat()].concat().into()
         };
-        let all: Vec<Arc<[u8]>> = (1..=OF as u32).map(words).collect();
-        let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
+        let all: Vec<_> = (1..=OF as u32).map(words).map(Description::new).collect();
+        let describe = Box::new(move |programs: &Programs, object: usize| all[object - 1].program(programs, object));
         let programs = Programs::new(Pipelines::new(&device, pack, 3).unwrap().at_most(8), describe, Duration::from_secs(20));
         /// How often a thread came round, and the state it draws with now.
         #[derive(Default)]
@@ -2378,9 +2458,7 @@ pub(crate) mod tests {
         assert!(again == QUAD_MASK_SHADER, "quad mask differs from the build. Check DXC and dxil.dll, then rebuild hustler-pc");
     }
 
-    // -------------------------------------------------------------------
     // With the game's files and on the card.
-    // -------------------------------------------------------------------
 
     fn kind(p: &Pipeline, quad: bool) -> String {
         let Some(g) = &p.graphics else { return "compute".to_owned() };

@@ -1,4 +1,10 @@
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's launcher and tool fixes from #442 (10467411).
 use super::*;
+
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+use super::native as hosted;
 
 // umu probes our Wine Z: argument as a Unix path. Keep passing that argument
 // for GE's stdout and exit status. Only clarify the exact probe for the
@@ -153,7 +159,7 @@ impl Runner {
         ensure!(active.kind.is_none(), "An operation is already running");
         *active = Active {
             kind: Some(kind),
-            cancelled: false,
+            ..Active::default()
         };
         Ok(Operation(self.clone()))
     }
@@ -170,6 +176,10 @@ impl Runner {
     pub fn stop(&self) -> Result<()> {
         let mut active = self.active.lock().unwrap();
         if active.kind.is_some() {
+            #[cfg(windows)]
+            if let Some(event) = &active.native_stop {
+                native::signal(event)?;
+            }
             active.cancelled = true;
         }
         Ok(())
@@ -234,14 +244,14 @@ impl Runner {
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
         #[cfg(windows)]
-        if native::chosen(&config, kind)
-            && let Some(why) = native::refused(
+        if hosted::chosen(&config, kind)
+            && let Some(why) = hosted::refused(
                 &hardware.arch,
                 &hardware.os,
                 config::custom_env(&config.launch.custom_env)
                     .unwrap_or_default()
                     .iter()
-                    .any(|(name, value)| name == native::ANY_RADEON && value == "1"),
+                    .any(|(name, value)| name == hosted::ANY_RADEON && value == "1"),
             )
         {
             anyhow::bail!(why);
@@ -249,7 +259,7 @@ impl Runner {
         let mut first = planned(&ctx, &config, &root, kind, false)?;
         self.check_cancelled()?;
         #[cfg(windows)]
-        if kind == Kind::Play && native::chosen(&config, kind) {
+        if kind == Kind::Play && hosted::chosen(&config, kind) {
             crate::save_import::before_native(&config.paths.data_dir)
                 .context("Your saves could not be backed up, so the native renderer was not started. Free up space on their drive or choose Normal under Settings → Graphics → Renderer.")?;
         }
@@ -411,7 +421,7 @@ impl Runner {
                             }
                             #[cfg(windows)]
                             if let Some(crash) = &mut crash
-                                && native::chosen(&config, kind)
+                                && hosted::chosen(&config, kind)
                             {
                                 crash.step_before_report(crash::NATIVE_STEP);
                             }
@@ -462,10 +472,9 @@ impl Runner {
     ) -> Result<RunReport> {
         let kind = output.status.kind;
         #[cfg(windows)]
-        if native::chosen(config, kind) {
-            let shown = std::cell::RefCell::new(&mut *output);
-            native::ensure_there(root, || {
-                shown.borrow_mut().message("Downloading the native renderer…");
+        if hosted::chosen(config, kind) {
+            hosted::ensure_there(root, crate::updater::can_fetch_native(), || {
+                output.message("Downloading the native renderer…");
                 crate::updater::fetch_native(root, &|_, _| {})
             })?;
             self.check_cancelled()?;
@@ -507,7 +516,7 @@ impl Runner {
             }
         }
         #[cfg(windows)]
-        let native = native::chosen(config, kind);
+        let native = hosted::chosen(config, kind);
         #[cfg(not(windows))]
         let native = false;
         let report = self.execute(
@@ -664,12 +673,12 @@ impl Runner {
                 }
                 #[cfg(windows)]
                 if native && output.status.kind == Kind::Play {
-                    match native::stage(line) {
-                        Some(native::Stage::Preparing) => {
+                    match hosted::stage(line) {
+                        Some(hosted::Stage::Preparing) => {
                             output.status.preparing = true;
                             update = Some("Preparing shaders".into());
                         }
-                        Some(native::Stage::Started) => {
+                        Some(hosted::Stage::Started) => {
                             output.status.preparing = false;
                             output.status.done = None;
                             output.status.total = None;
@@ -883,7 +892,7 @@ fn a_stop_during_the_checks_keeps_the_last_failed_attempt() {
         crate::diagnostics::report_for_tests(&Config::default(), temp.path(), &history)
     };
     let mut launch = Config::default().launch;
-    launch.console = "series-x".into();
+    launch.console = "series-s".into();
     {
         let mut history = runner.history.lock().unwrap();
         let first = history.begin(Kind::Play);
@@ -903,7 +912,7 @@ fn a_stop_during_the_checks_keeps_the_last_failed_attempt() {
     assert!(text.contains(", stopped from the launcher\n"));
     assert!(text.contains("Last failed attempt: #1 Play, "));
     assert!(text.contains("failed: The graphics driver stopped responding.\n"));
-    assert!(text.contains("  Launch settings: as current except console=\"series-x\"\n"));
+    assert!(text.contains("  Launch settings: as current except console=\"series-s\"\n"));
 
     // A real error before the process starts is still a failure.
     let operation = runner.reserve(Kind::Play).unwrap();

@@ -1,3 +1,8 @@
+// VODKA Continued, 2026-12-27. Use the same effective VRAM budget for texture trimming and reuse.
+// VODKA Continued, 2026-12-26. Reuse the newest matching file texture without scanning its queue.
+// VODKA Continued, 2026-12-26. Drain spare textures in arrival order under memory pressure.
+// VODKA Continued, 2026-12-26. Account for file textures released before placement.
+// VODKA Continued, 2026-12-27. Empty a heap only when each of its textures has a stretch in the others (awwab12).
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The card's side of the files' textures (`docs/PC_RENDER.md`, "The files' textures"): memory for them, the textures ([`Tex`]), room in which the
 //! processor lays their rows out ([`Card::lay`]), and the queue that copies those ([`Worker`]).
@@ -42,8 +47,6 @@ const MOVES: [(usize, u64); 2] = [(48, 8 << 20), (256, 48 << 20)];
 /// A heap that is not empty after so long is used again, and left alone for a while.
 const STUBBORN: Duration = Duration::from_secs(3);
 const REST: Duration = Duration::from_secs(20);
-/// The card is short of memory when Windows lets us have less than so much more.
-const SHORT: u64 = 768 << 20;
 /// Textures nobody has any more stay for the next ones of their kind: so many bytes of them, for so long. (None while the card is short.)
 const SPARE: u64 = 192 << 20;
 const SPARE_FOR: Duration = Duration::from_secs(5);
@@ -69,7 +72,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// What nobody has of a heap, in stretches that do not touch.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Stretches {
     free: BTreeMap<u64, u64>,
     longest: u64,
@@ -110,6 +113,12 @@ impl Stretches {
         self.free.insert(at, len);
         self.longest = self.longest.max(len);
     }
+}
+
+/// Whether there is a stretch for each of these in the heaps `others`, dealt out as [`Card::take`] does. (That enough is free in all says little: it
+/// may lie in short stretches. What finds none gets a new heap, which is the emptiest then and is chosen next, and so on for good.)
+fn all_fit(sizes: &[u64], mut others: Vec<Stretches>) -> bool {
+    sizes.iter().all(|&bytes| others.iter_mut().any(|s| s.take(bytes).is_some()))
 }
 
 /// What a texture is made by. One object is as good as another made by the same.
@@ -156,14 +165,47 @@ impl Spares {
 
     /// The last that came of a kind, if its place is `good`.
     fn take(&mut self, like: &Like, good: impl FnOnce(&Place) -> bool) -> Option<(ID3D12Resource, Place)> {
-        let number = self.all.get(like)?.back()?.0;
-        good(&self.came.get(&number)?.1).then(|| self.remove(number)).flatten()
+        let queue = self.all.get_mut(like)?;
+        let number = queue.back()?.0;
+        let std::collections::btree_map::Entry::Occupied(entry) = self.came.entry(number) else { return None };
+        if !good(&entry.get().1) {
+            return None;
+        }
+        // Only this spare can be reused. Leave both indexes intact until its heap is accepted.
+        let (_, resource) = queue.pop_back()?;
+        let (_, place, _) = entry.remove();
+        self.bytes -= place.bytes;
+        if queue.is_empty() {
+            self.all.remove(like);
+        }
+        Some((resource, place))
     }
 
     /// The oldest, if there are more than there may be.
     fn too_many(&mut self) -> Option<(ID3D12Resource, Place)> {
         let number = *self.came.first_key_value().filter(|_| self.bytes > self.most)?.0;
         self.remove(number)
+    }
+
+    /// All spares in arrival order. Each description's queue has the same order as its entries
+    /// in `came`, even after individual removals. Release the resources outside the lock.
+    fn drain(&mut self) -> Vec<(ID3D12Resource, Place)> {
+        // An empty map can still have storage for the next spare.
+        if self.came.is_empty() {
+            return Vec::new();
+        }
+        let mut over = Vec::with_capacity(self.came.len());
+        for (number, (like, place, _)) in std::mem::take(&mut self.came) {
+            let queue = self.all.get_mut(&like).expect("a queue for every spare");
+            let (n, resource) = queue.pop_front().expect("a queued spare");
+            if queue.is_empty() {
+                self.all.remove(&like);
+            }
+            debug_assert_eq!(n, number);
+            over.push((resource, place));
+        }
+        self.bytes = 0;
+        over
     }
 
     /// Those that have been here for so long, and those whose place is not `good`.
@@ -186,6 +228,17 @@ struct Heap {
     closing: Option<Instant>,
     /// That came to nothing, then.
     rests: Option<Instant>,
+}
+
+impl Heap {
+    /// How long the stretches of its textures are: up to where the next one or a free one begins. (What nobody has any more does not move.)
+    fn taken(&self) -> Vec<u64> {
+        let ends = |at: u64| {
+            let next = self.of.range(at + 1..).next().map_or(self.bytes, |(&n, _)| n);
+            self.stretches.free.range(at..).next().map_or(next, |(&f, _)| f.min(next))
+        };
+        self.of.iter().filter(|(_, t)| t.strong_count() > 0).map(|(&at, _)| ends(at) - at).collect()
+    }
 }
 
 /// A stretch of a heap: of which kind and number, where, and how long.
@@ -222,6 +275,8 @@ enum Stand {
 
 /// A texture of the files' on the card, with the levels from one on.
 pub(super) struct Tex {
+    /// The original file name, even if its handle has gone by the time the copy finishes.
+    pub(super) name: Option<super::files::Name>,
     me: Weak<Tex>,
     card: Arc<Card>,
     desc: D3D12_RESOURCE_DESC1,
@@ -244,6 +299,10 @@ pub(super) struct Tex {
 impl Tex {
     /// For the levels of `key` from `first` on. The card is asked for it when somebody needs it.
     pub(super) fn new(card: &Arc<Card>, key: &Key, layout: &Layout, first: u32) -> Arc<Tex> {
+        Self::with_name(card, key, layout, first, None)
+    }
+
+    pub(super) fn with_name(card: &Arc<Card>, key: &Key, layout: &Layout, first: u32, name: Option<super::files::Name>) -> Arc<Tex> {
         let l = &layout.desc;
         let held = first.min(l.mips - 1);
         let top = |n: u32| (n >> held).max(1);
@@ -266,6 +325,7 @@ impl Tex {
         };
         let finest = Rows::of(layout, base, 1).bytes();
         Arc::new_cyclic(|me| Tex {
+            name,
             me: me.clone(),
             card: card.clone(),
             desc,
@@ -623,6 +683,7 @@ impl Card {
         // SAFETY: a plain creation.
         unsafe { self.device.CreateHeap(&desc, &mut heap) }.inspect_err(|_| self.full.store(true, Relaxed)).map_err(err("a heap for textures"))?;
         let heap = heap.ok_or("no heap for textures")?;
+        super::card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_LOW);
         let mut stretches = Stretches::of(size);
         let at = stretches.take(bytes).ok_or("a heap too short")?;
         let of = BTreeMap::from([(at, of.clone())]);
@@ -692,7 +753,15 @@ impl Card {
             let full = if short { 7 } else { 6 };
             let fits = |h: &Heap| h.used <= h.bytes / 8 * full && h.used + h.used / 4 <= free - (h.bytes - h.used);
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
-            if let Some(h) = heaps.iter_mut().flatten().filter(|h| h.closing.is_none() && h.used > 0 && fits(h) && rested(h)).min_by_key(|h| h.used) {
+            let open = |h: &Heap| h.closing.is_none();
+            let mut some: Vec<(u64, usize)> =
+                (heaps.iter().enumerate()).filter_map(|(n, h)| h.as_ref().filter(|h| open(h) && h.used > 0 && fits(h) && rested(h)).map(|h| (h.used, n))).collect();
+            some.sort_unstable();
+            let chosen = some.into_iter().map(|(_, n)| n).find(|&n| {
+                let others = heaps.iter().enumerate().filter(|&(o, _)| o != n).filter_map(|(_, h)| h.as_ref().filter(|h| open(h)).map(|h| h.stretches.clone()));
+                heaps[n].as_ref().is_some_and(|h| all_fit(&h.taken(), others.collect()))
+            });
+            if let Some(h) = chosen.and_then(|n| heaps[n].as_mut()) {
                 h.closing = Some(Instant::now());
                 moves.extend(h.of.values().cloned());
             }
@@ -724,14 +793,14 @@ impl Card {
         heaps.iter().flatten().flatten().fold((0, spares.bytes), |(all, free), h| (all + h.bytes, free + h.bytes - h.used))
     }
 
-    /// What Windows lets us have of the card's memory, and what we have.
+    /// The current local budget after the launch cap, and the actual usage.
     pub(super) fn budget(&self) -> Option<(u64, u64)> {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
-        let room = super::card::pretended(info.Budget);
-        self.short.store(info.CurrentUsage + SHORT > room, Relaxed);
-        Some((room, info.CurrentUsage))
+        let budget = super::card::local_budget(super::card::pretended(info.Budget));
+        self.short.store(super::card::low_memory(info.CurrentUsage, budget), Relaxed);
+        Some((budget, info.CurrentUsage))
     }
 
     fn chunk(&self, bytes: u64) -> Result<Arc<Chunk>, String> {
@@ -1255,15 +1324,22 @@ impl Worker {
         card.choose();
         let over = {
             let mut spares = lock(&card.spares);
-            let heaps = lock(&card.heaps);
-            let good = |p: &Place| heaps[p.kind].get(p.heap).is_some_and(|h| h.as_ref().is_some_and(|h| h.closing.is_none()));
-            spares.over(if short { Duration::ZERO } else { SPARE_FOR }, good)
+            if short {
+                spares.drain()
+            } else {
+                let heaps = lock(&card.heaps);
+                let good = |p: &Place| heaps[p.kind].get(p.heap).is_some_and(|h| h.as_ref().is_some_and(|h| h.closing.is_none()));
+                spares.over(SPARE_FOR, good)
+            }
         };
         over.into_iter().for_each(|one| card.free(one));
         let chunks = {
             let mut room = lock(&card.room);
-            if room.used.is_some_and(|u| u.elapsed() >= KEPT) && room.all.len() > CHUNKS_KEPT {
-                room.now = None;
+            if room.all.len() > CHUNKS_KEPT && (short || super::card::short() || room.used.is_some_and(|u| u.elapsed() >= KEPT)) {
+                // Keep laying rows in a buffer that still has uploads in flight.
+                if room.now.as_ref().is_some_and(|(c, _)| Arc::strong_count(c) == 2) {
+                    room.now = None;
+                }
                 let (free, held): (Vec<_>, Vec<_>) = room.all.drain(..).partition(|c| Arc::strong_count(c) == 1);
                 let mut free = free.into_iter();
                 room.all = held;
@@ -1309,6 +1385,50 @@ mod tests {
         assert_eq!((s.longest, s.free.clone()), (100, BTreeMap::from([(0, 100)])));
         assert_eq!(s.take(100), Some(0));
         assert_eq!((s.longest, s.take(1)), (0, None));
+    }
+
+    #[test]
+    fn what_has_no_stretch_elsewhere_stays_where_it_is() {
+        // Two heaps of 16 with 6 free each, in stretches of 3: 12 are free, and none of them takes 4.
+        let torn = || {
+            let mut s = Stretches::of(16);
+            assert_eq!([3, 5, 3, 5].map(|n| s.take(n)), [Some(0), Some(3), Some(8), Some(11)]);
+            s.give(0, 3);
+            s.give(8, 3);
+            s
+        };
+        assert!(!all_fit(&[4], vec![torn(), torn()]));
+        assert!(all_fit(&[3, 3, 3, 3], vec![torn(), torn()]));
+        assert!(!all_fit(&[3, 3, 3, 3, 1], vec![torn(), torn()]));
+        assert!(all_fit(&[], Vec::new()) && !all_fit(&[1], Vec::new()));
+    }
+
+    #[test]
+    fn a_short_card_gives_back_only_idle_buffers_for_rows() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        // Fill each buffer in two halves and hold the last as an upload in flight would.
+        let mut uploads: Vec<_> = (0..2 * (CHUNKS_KEPT + 2)).map(|_| card.room(CHUNK / 2, false).unwrap().0).collect();
+        let busy = uploads.pop().unwrap();
+        drop(uploads);
+        Worker::tidy(&card);
+        assert_eq!(lock(&card.room).all.len(), CHUNKS_KEPT + 2);
+        super::super::card::PRETEND_SHORT.set(true);
+        Worker::tidy(&card);
+        super::super::card::PRETEND_SHORT.set(false);
+        {
+            let room = lock(&card.room);
+            assert_eq!(room.all.len(), CHUNKS_KEPT + 1);
+            assert!(room.all.iter().any(|c| Arc::ptr_eq(c, &busy)));
+        }
+        drop(busy);
+        card.short.store(true, Relaxed);
+        Worker::tidy(&card);
+        let room = lock(&card.room);
+        assert!(room.now.is_none());
+        assert_eq!(room.all.len(), CHUNKS_KEPT);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     fn settle(card: &Card, worker: &mut Worker) -> Vec<u64> {
@@ -1445,6 +1565,54 @@ mod tests {
     }
 
     #[test]
+    fn draining_spares_keeps_each_resource_with_its_place() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let make = |width| {
+            let k = described(3, width, 64, 1, 1, 28);
+            let l = tiles::layout(&k).expect("a layout");
+            let t = Tex::new(&card, &k, &l, 0);
+            let m = t.there().expect("a texture");
+            (t, (m.resource.as_raw(), m.place))
+        };
+        let (a, first) = make(64);
+        let (b, second) = make(128);
+        let (c, third) = make(64);
+        let (d, fourth) = make(64);
+        let like = d.like();
+        drop((a, b, c, d));
+        Worker::default().turn(&card, &mut |_| ());
+        {
+            let mut spares = lock(&card.spares);
+            let bytes = spares.bytes;
+            // Rejecting the newest must not take an older match or lose the rejected one.
+            assert!(spares.take(&like, |p| *p != fourth.1).is_none());
+            assert_eq!((spares.bytes, spares.came.len(), spares.all[&like].len()), (bytes, 4, 3));
+        }
+        let (live, reused) = make(64);
+        assert_eq!(reused, fourth);
+        let gone = lock(&card.spares).drain();
+        let places: Vec<_> = gone.iter().map(|(r, p)| (r.as_raw(), *p)).collect();
+        assert_eq!(places, [first, second, third]);
+        gone.into_iter().for_each(|one| card.free(one));
+        assert_eq!(lock(&card.spares).bytes, 0);
+        let (all, free) = card.memory();
+        assert_eq!(all - free, live.bytes());
+        drop(live);
+        card.short.store(true, Relaxed);
+        Worker::default().turn(&card, &mut |_| ());
+        {
+            let spares = lock(&card.spares);
+            assert!(spares.came.is_empty() && spares.all.is_empty());
+            assert_eq!(spares.bytes, 0);
+        }
+        let (all, free) = card.memory();
+        assert_eq!(all, free);
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    #[test]
     fn what_somebody_waits_for_goes_first() {
         let _card_test = crate::d3d::tests::one_at_a_time();
         let mut all: VecDeque<u32> = (0..8).collect();
@@ -1559,6 +1727,31 @@ mod tests {
                 assert!(card.read(t, l, level).expect("read") == pieces[&(level, 0)], "level {level}");
             }
         }
+        assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
+    }
+
+    /// Two textures of 5.4 MiB lie in each heap of 16, and a third fits nowhere: a third of the memory is free and none of it is of use. All stay where
+    /// they are. (They moved into new heaps again and again.)
+    #[test]
+    fn what_fits_nowhere_else_does_not_move() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let card = Card::new(&gpu.device).expect("a card");
+        let mut worker = Worker::default();
+        let k = described(3, 2048, 2048, 1, 12, 98);
+        let l = tiles::layout(&k).expect("a layout");
+        let all: Vec<_> = (0..20).map(|_| Tex::new(&card, &k, &l, 0)).collect();
+        for (n, t) in all.iter().enumerate() {
+            card.send(Job { handle: n as u64, into: t.clone(), uploads: Vec::new(), kept: None, since: Instant::now() });
+        }
+        let (began, mut moved) = (Instant::now(), 0);
+        while began.elapsed() < Duration::from_secs(3) {
+            worker.turn(&card, &mut |d| moved += usize::from(matches!(d, Done::Moved(_))));
+            worker.wait(&card);
+        }
+        println!("{moved} moved: {}", card.line());
+        assert!(all.iter().all(|t| t.there().is_some()) && card.memory().1 >= 2 * HEAP[1], "{}", card.line());
+        assert_eq!((moved, card.counts.emptied.load(Relaxed)), (0, 0), "{}", card.line());
         assert_eq!((gpu.complaints(), card.counts.failed.load(Relaxed)), (Vec::new(), 0));
     }
 

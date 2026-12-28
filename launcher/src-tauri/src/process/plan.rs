@@ -63,6 +63,7 @@ pub(super) fn configure_for_vendor(
         config.launch.dlss_preset = DEFAULT.into();
         config.launch.fg_preset = DEFAULT.into();
         config.launch.rr_preset = "auto".into();
+        config.launch.path_tracing = false;
     }
     Ok(nvidia)
 }

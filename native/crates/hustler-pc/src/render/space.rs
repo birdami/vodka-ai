@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
+// VODKA Continued, 2026-12-26. Reuse the granule's block on native buffer registration.
+// VODKA Continued, 2026-12-27. Heaps tried for the arena and dropped are not counted any more, after Darner ee2db096 by dude-VIctory-lmao (GPL-3.0-or-later).
 // VODKA Continued, 2026-12-26. Take the smallest free short range directly after the tail fills.
 // VODKA Continued, 2026-12-26. Record each short alias owner for direct retirement.
 // VODKA Continued, 2026-12-26. Adapted from tikD1337, Darner #1237, GPL-3.0-or-later.
@@ -430,6 +433,35 @@ struct Shown {
     later: [OnceLock<ID3D12Resource>; 2],
     heap: ID3D12Heap,
     flags: D3D12_RESOURCE_FLAGS,
+    /// No earlier block overlaps this one, even partly.
+    first: bool,
+}
+
+/// A later block can span an older, smaller one. Preserve the first covering block in that case.
+fn covering(address: u64, end: u64, blocks: usize, tag: impl FnOnce() -> u16, block: impl Fn(usize) -> (u64, u64, bool)) -> Result<usize, (u64, u64)> {
+    // Keep the short linear search for a handful of blocks.
+    if blocks > 4
+        && let Some(n) = usize::from(tag() & BLOCK).checked_sub(1)
+        && n < blocks
+    {
+        let (from, to, first) = block(n);
+        if first && from <= address && end <= to {
+            return Ok(n);
+        }
+    }
+    // On a miss these bounds exclude all earlier blocks. A partial overlap leaves no room for the request.
+    let (mut left, mut right) = (0, u64::MAX);
+    for n in 0..blocks {
+        let (from, to, _) = block(n);
+        if from > address {
+            right = right.min(from);
+        } else if to < end {
+            left = left.max(to);
+        } else {
+            return Ok(n);
+        }
+    }
+    Err((left, right))
 }
 
 /// See the module.
@@ -726,6 +758,38 @@ impl Space {
             return Some((&s.resource, address - s.from));
         }
         Some((&self.window_at(address)?.resource, address % STEP))
+    }
+
+    /// A texture can reuse the title's bytes before the previous buffer's last lists finish.
+    /// Those lists still use the card's tile. Only copy to an already open, writable block
+    /// of the title's own memory. Never redirect the window or shorten the tile's lifetime.
+    pub(super) fn retiring_rows(&self, address: u64, bytes: u64) -> Option<(&ID3D12Resource, u64)> {
+        if bytes == 0 || bytes > STEP || !Self::holds(address, bytes) {
+            return None;
+        }
+        let blocks = {
+            let b = self.lock();
+            let mut retiring = false;
+            for (g, _) in Self::touched(address, bytes) {
+                if b.held.contains_key(&g) {
+                    return None;
+                }
+                if b.places.contains_key(&g) {
+                    if !b.left.contains_key(&g) {
+                        return None;
+                    }
+                    retiring = true;
+                }
+            }
+            if !retiring {
+                return None;
+            }
+            self.counts.shows.load(Relaxed) as usize
+        };
+        // These blocks stay for the life of the space. Do not open memory by address here.
+        let s = self.shown[..blocks].iter().filter_map(OnceLock::get).find(|s| s.from <= address && address + bytes <= s.to)?;
+        let at = address - s.from;
+        (s.first && s.flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && at + bytes <= 1 << 32).then_some((&s.resource, at))
     }
 
     /// How many bytes from an address on lie in the buffer [`Self::place`] says.
@@ -1057,13 +1121,20 @@ impl Space {
         let end = address + len.max(1);
         let blocks = self.counts.shows.load(Relaxed) as usize;
         // (Opened already, while the card had memory of its own for these bytes.)
-        if let Some(n) = self.shown.iter().take(blocks).position(|s| s.get().is_some_and(|s| s.from <= address && end <= s.to)) {
-            self.lies_in(n, address, end);
-            return Ok(());
-        }
+        let tag = || self.shown_at(address / GRANULE);
+        let block = |n: usize| self.shown[n].get().map_or((0, 0, false), |s| (s.from, s.to, s.first));
+        let (left, right) = match covering(address, end, blocks, tag, block) {
+            Ok(n) => {
+                self.lies_in(n, address, end);
+                return Ok(());
+            }
+            Err(gap) => gap,
+        };
         let cell = self.shown.get(blocks).ok_or("too many blocks of the title's memory")?;
-        let made = self.open(address, end, asks)?;
+        let mut made = self.open(address, end, asks)?;
         let (from, to) = (made.from, made.to);
+        // An opened range can be much larger than the request. Check the whole range once, before publishing it.
+        made.first = left <= from && to <= right;
         let _ = cell.set(made);
         self.counts.shows.fetch_add(1, Relaxed);
         self.counts.shown.fetch_add(to - from, Relaxed);
@@ -1116,7 +1187,7 @@ impl Space {
         let (resource, flags) = made(both).or_else(|_| made(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))?;
         // SAFETY: a plain query.
         let va = unsafe { resource.GetGPUVirtualAddress() };
-        Ok(Shown { resource, va, from, to, later: Default::default(), heap, flags })
+        Ok(Shown { resource, va, from, to, later: Default::default(), heap, flags, first: false })
     }
 
     /// The whole granules some bytes lie in, if there is memory behind them that was asked for at one time.
@@ -1681,13 +1752,18 @@ impl Space {
         }
         if card != 0 {
             // (What does not fit is kept until the end: it fills the holes between others' addresses that the next would go to.)
-            let mut others = Vec::new();
+            let (mut others, mut found) = (Vec::new(), None);
             while others.len() < 64 && (others.len() as u64 + 1) * (card + own) <= TRIED {
                 let (a, b) = (self.heap(card)?, self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
                 if b.cpu == a.cpu + card as usize {
-                    return Ok(vec![(card, a), (own, b)]);
+                    found = Some(vec![(card, a), (own, b)]);
+                    break;
                 }
                 others.push((a, b));
+            }
+            self.counts.heaps.fetch_sub(others.len() as u64 * (card + own), Relaxed);
+            if let Some(found) = found {
+                return Ok(found);
             }
         }
         Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
@@ -1734,7 +1810,7 @@ impl Space {
         unsafe {
             self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
             let heap = heap.ok_or("no heap")?;
-            card::stays(&self.device, &heap, false);
+            card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_HIGH);
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
                 .map_err(err("a heap's buffer"))?;
@@ -1772,7 +1848,7 @@ impl Space {
             self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
             let heap = heap.ok_or("no heap")?;
             if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
-                card::stays(&self.device, &heap, false);
+                card::priority(&self.device, &heap, D3D12_RESIDENCY_PRIORITY_HIGH);
             }
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
@@ -1955,6 +2031,25 @@ mod tests {
 
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn a_disjoint_block_skips_the_scan_but_an_overlap_keeps_the_first_match() {
+        let blocks = [(0, 10, true), (10, 20, true), (20, 30, true), (30, 40, true), (40, 50, true), (32, 60, false)];
+        let find = |address, end, tag| covering(address, end, blocks.len(), || tag, |n| blocks[n]).ok();
+        assert_eq!(covering(42, 61, blocks.len(), || 0, |n| blocks[n]), Err((60, u64::MAX)));
+        assert_eq!(covering(19, 25, blocks.len(), || 0, |n| blocks[n]), Err((20, 20)));
+        for flags in [0, LOOSE, NAMED] {
+            assert_eq!(covering(41, 50, blocks.len(), || 5 | flags, |n| {
+                assert_eq!(n, 4, "unrelated block");
+                blocks[n]
+            }), Ok(4));
+            assert_eq!(find(42, 46, 6 | flags), Some(4));
+            assert_eq!(find(42, 51, 5 | flags), Some(5));
+            assert_eq!(find(42, 61, 5 | flags), None);
+            assert_eq!(find(50, 51, flags), Some(5));
+            assert_eq!(find(42, 43, 7 | flags), Some(4));
+        }
+    }
 
     /// Different bytes for every place: a command that takes a wrong one must not find the same.
     fn bytes_of(n: usize, len: u32) -> Vec<u8> {
@@ -2245,6 +2340,20 @@ mod tests {
     }
 
     #[test]
+    fn heaps_on_the_card_have_high_priority() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        card::PRIORITIES.take();
+        let _heap = space.on_card(HEAP, D3D12_HEAP_FLAG_NONE).expect("a heap");
+        assert_eq!(card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_HIGH]);
+        let _mapped = space.heap(HEAP).expect("a mapped heap");
+        let priorities = if in_place(&gpu.device) { vec![D3D12_RESIDENCY_PRIORITY_HIGH] } else { Vec::new() };
+        assert_eq!(card::PRIORITIES.take(), priorities);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn only_the_last_empty_entry_can_retire_a_heap() {
         let _card_test = crate::d3d::tests::one_at_a_time();
         let Some(gpu) = Gpu::get() else { return };
@@ -2393,6 +2502,8 @@ mod tests {
             assert_eq!(space.known_bytes(at + 4, 32), Some((space.va(at + 4), 0)));
         }
         assert_eq!(space.known_bytes(address, 0), Some((space.va(address), address)));
+        // The arena, and the card's copy of what the processor reads too. (What was tried until two heaps lay in a row is gone.)
+        assert_eq!(space.counts.heaps.load(Relaxed), len + (116 << 17));
         for (at, n) in [(address - 1, 1), (address + len - 16, 17), (0, 64), (u64::MAX - 31, 64)] {
             assert_eq!(space.known_bytes(at, n), None);
         }
@@ -2653,6 +2764,10 @@ mod tests {
             assert!(show(over, 5000).expect("shown") && space.backed(over, 5000) && space.backed(a, 200_000));
             assert!(show(at + (20 << 20) - 8, 100).is_err());
             assert_eq!(space.counts.shows.load(Relaxed), 1 + n as u64);
+            assert!(space.shown[0].get().unwrap().first);
+            if n == 1 {
+                assert!(!space.shown[1].get().unwrap().first, "the run opened over the end overlaps the first");
+            }
             // What has memory of the card keeps it.
             let card = 70u64 << 30;
             space.hold(card, 100).expect("held");

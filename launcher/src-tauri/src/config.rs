@@ -83,6 +83,8 @@ pub struct LaunchOptions {
     pub renderer: String,
     /// Of this computer: off where it causes trouble. What the firmware has off stays off.
     pub resizable_bar: bool,
+    /// noasden's VIPT (`VODKA_PT_FULL=1`), an experiment: NVIDIA RTX on Windows, the normal renderer.
+    pub path_tracing: bool,
     pub resolution: String,
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
@@ -198,6 +200,7 @@ impl LaunchOptions {
             custom_env: defaults.custom_env,
             renderer: defaults.renderer,
             resizable_bar: defaults.resizable_bar,
+            path_tracing: defaults.path_tracing,
             ..self.clone()
         }
     }
@@ -222,6 +225,7 @@ impl LaunchOptions {
             custom_env: local.custom_env.clone(),
             renderer: local.renderer.clone(),
             resizable_bar: local.resizable_bar,
+            path_tracing: local.path_tracing,
             ..self.clone()
         }
     }
@@ -230,9 +234,10 @@ impl LaunchOptions {
 impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
-            console: "series-s".into(),
+            console: "series-x".into(),
             renderer: RENDERERS[0].into(),
             resizable_bar: true,
+            path_tracing: false,
             resolution: DEFAULT.into(),
             skip_intro: true,
             stream_budget: None,
@@ -1383,6 +1388,16 @@ mod tests {
     }
 
     #[test]
+    fn series_x_is_the_default_for_new_players_only() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().launch.console, "series-x");
+        // Up to 1.1.3 the default was Series S, saved without being asked for.
+        let saved = r#"{"activeProfile": "Default", "launch": {"console": "series-s"}}"#;
+        fs::write(dir.path().join("launcher-config.json"), saved).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().launch.console, "series-s");
+    }
+
+    #[test]
     fn migrates_legacy_rt_off_to_hardware() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
@@ -1425,7 +1440,7 @@ mod tests {
         let loaded = Config::load(dir.path()).unwrap();
         loaded.validate().unwrap();
         assert_eq!(loaded.language, "auto");
-        assert_eq!(loaded.launch.console, "series-s");
+        assert_eq!(loaded.launch.console, "series-x");
         assert_eq!(loaded.launch.resolution, DEFAULT);
         assert_eq!(loaded.launch.prepare_mode, "full");
         assert_eq!(loaded.launch.dlss_preset, DEFAULT);

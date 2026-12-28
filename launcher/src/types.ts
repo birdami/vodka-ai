@@ -40,6 +40,7 @@ export interface LaunchOptions {
   console: string
   renderer: 'normal' | 'native'
   resizableBar: boolean
+  pathTracing: boolean
   resolution: string
   skipIntro: boolean
   streamBudget: number | null
@@ -163,6 +164,7 @@ export interface RuntimeStatus {
 }
 
 export interface Bootstrap {
+  nativePlay?: boolean
   platform: PlatformFacts
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
   firstRun: boolean
@@ -227,6 +229,9 @@ export interface Hardware {
 }
 
 export interface ProcessStatus {
+  native?: boolean
+  nativeMenuKey?: string
+  nativeMenuPending?: boolean
   kind: ProcessKind
   active: boolean
   message: string

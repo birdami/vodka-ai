@@ -1,9 +1,10 @@
+// VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
 use std::sync::atomic::AtomicBool;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Resource};
 
 use super::super::files_tiles::tests::{described, painted};
 use super::super::testgpu::Gpu;
@@ -184,6 +185,19 @@ fn a_large_release_keeps_all_its_slots() {
 }
 
 #[test]
+fn files_have_low_priority_once_per_heap() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(gpu) = Gpu::get() else { return };
+    let card = Card::new(&gpu.device).expect("a card");
+    let key = described(3, 256, 256, 1, 1, 28);
+    let layout = tiles::layout(&key).unwrap();
+    let textures = [(); 2].map(|_| Tex::new(&card, &key, &layout, 0));
+    assert!(textures.iter().all(|t| t.there().is_some()));
+    assert_eq!(super::super::card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_LOW]);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
 fn a_texture_is_shown_when_its_last_byte_is_there() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(b) = Bench::new() else { return };
@@ -274,6 +288,58 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     let (all, free) = f.card.memory();
     assert_eq!(all, free);
     println!("{}", f.line());
+    b.quiet();
+}
+
+#[test]
+fn a_texture_released_before_placement_counts_toward_the_idle_budget() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 9);
+    let f = &b.port;
+    let handle = f.hand_out(&file.range(Kind::InPlace, 0, Some(1)));
+    read_all_from(&b, handle, &file, 0);
+    f.settle();
+    b.holds(handle, &file, 0);
+
+    // Coarser levels arrive by copy, without a read to place the new texture first.
+    f.set_levels(handle, 2);
+    f.issued(handle);
+    let name = Name { path: 7, index: 1, first: 2 };
+    let tex = f.books().store.named[&name].tex.clone();
+    assert_eq!(tex.bytes(), 0);
+    f.release(handle);
+    f.settle();
+    assert!(tex.bytes() > 0);
+    {
+        let mut books = f.books();
+        let store = &mut books.store;
+        let expected = store.named.values().map(|s| s.tex.bytes()).sum::<u64>();
+        assert_eq!(store.kept_bytes, expected);
+        assert_eq!(store.trim(tex.bytes()), 1);
+        assert_eq!(store.kept_bytes, tex.bytes());
+        assert!(Arc::ptr_eq(&store.named[&name].tex, &tex));
+        assert_eq!(store.trim(0), 1);
+        assert_eq!(store.kept_bytes, 0);
+    }
+    assert!(f.wants_reads(f.hand_out(&file.range(Kind::InPlace, 2, Some(1)))));
+    b.quiet();
+}
+
+#[test]
+fn a_failed_texture_is_forgotten_even_after_release() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 9);
+    let f = &b.port;
+    let range = file.range(Kind::InPlace, 4, Some(1));
+    f.card.has_none(true, Duration::ZERO);
+    let handle = f.hand_out(&range);
+    read_all_from(&b, handle, &file, 4);
+    f.release(handle);
+    f.settle();
+    f.card.has_none(false, Duration::ZERO);
+    assert!(f.wants_reads(f.hand_out(&range)));
     b.quiet();
 }
 

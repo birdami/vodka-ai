@@ -163,9 +163,10 @@ To play with saves from LarpCity or another VODKA folder, open **Saves**. **Use 
 
 **Settings → Graphics → Renderer** switches between **Normal** and **Native**. Native draws straight from the game's own data. In our city flight without DLSS it reached 65 instead of 60 FPS on an RTX 4070 SUPER that was told to use 8 GB, with about 0.2 GB more video memory. One PC and one route, so yours will differ.
 
-- **It needs** Windows 11 24H2 and a card with mesh shaders and DXR 1.1. If something is missing, the launcher's log says what.
+- **It needs** Windows 10 22H2 or newer and a card with mesh shaders and DXR 1.1. Radeon RX 6000 and RX 7000 cards are not open yet. Two players ran it on RX 9000 cards without a hang. Before Windows 11 24H2 it uses the Direct3D that comes with VODKA. If something is missing, the launcher's log says what.
 - **Resizable BAR** is used if it is on in your BIOS. Without it native keeps that data in normal memory, which is new and not measured yet. You can turn it off under **Settings → Advanced → Resizable BAR**, for both renderers.
-- **It does not have** HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods yet.
+- **It does not have** path tracing yet.
+- **Mods and Ultrawide** start during play, after preparation and pipeline collection. Choose a resolution preset or select Auto and enable Ultrawide to use the shared `uw-options.ini`.
 - **The first start takes long.** Native prepares its own shaders and then opens the game once to find out which ones it needs. Go through the menu and start the story. The game closes by itself, prepares the rest and opens again. Let that window finish: with **Play now** the game can stand still for a long time.
 - **Your saves and settings are the same** in both. The launcher copies the saves before native starts, if they changed since the last copy. You find the copies under **Saves**.
 - Its shaders and logs are in the folder `native` inside the shader cache folder.
@@ -188,7 +189,7 @@ Use **Mods → New profile** to start with all switches off. Enable the mods you
 
 Close the game before switching mods on or off. The next launch uses the enabled files. Check **System → Logs** for load errors. The optional extra folder is searched first. Duplicate names can be skipped, and ViceHook manages nearby ASI files.
 
-**Native mods** and **VISE** are separate. Disabling native mods leaves VISE active. If VISE is installed, manage its loader, plugins and scripts in its own section. Mods that come as one folder with a `vise.mod.json` belong in the `packages` folder beside the scripts folder. They appear under **Packages** and need a VISE version that loads them. Luau scripts need `vise-luau.asi`. The launcher leaves conflicting files alone.
+**Native mods** and **VISE** are separate. Disabling native mods leaves VISE active with the Normal renderer. With Native it also skips the VISE adapter for that run. If VISE is installed, manage its loader, plugins and scripts in its own section. Mods that come as one folder with a `vise.mod.json` belong in the `packages` folder beside the scripts folder. They appear under **Packages** and need a VISE version that loads them. Luau scripts need `vise-luau.asi`. The launcher leaves conflicting files alone.
 
 For command-line use, `LARP_MODS_DIR` adds a search folder and `LARP_NO_MODS=1` disables native mods. Native loading is based on LarpCity.
 
@@ -374,6 +375,7 @@ Optional environment variables for troubleshooting are listed below. Set them in
 | `LARP_DRIVER_CORES=2` | Experimental. During play, the graphics driver's shader compiler threads share this many processors, so that they compete less with the game on CPUs with few cores. Loading screens use all of them. Off by default. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
+| `LARP_PRELOAD_LATER=0` | Leave out for the run the prepared shaders that the start skipped for want of memory. By default those drawn in earlier sessions are loaded in play, while 1 GB is free. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_D3D12_BG_MODE=no-work` | For [NVIDIA crash #1176](https://git.gtahub.st/github/skuza-oss--vodka/issues/1176) on Windows with Developer Mode already enabled, set this before starting the launcher. After startup pipelines drain, look for `D3D12 background processing mode applied` in the log. This stops new D3D12 background shader recompiles and may reduce performance. Remove the variable and restart the launcher to undo it. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |

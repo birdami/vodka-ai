@@ -46,6 +46,8 @@ test('Resolution fallback matches the native catalog and prefers the live defini
   const native = title.split('key: "resolution"')[1].split('when: When::')[0]
   const sizes = [...native.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1])
   assert.equal(sizes.length, 24)
+  const pc = rust('../../native/crates/larp-game/src/settings.rs').split('key: "resolution"')[1].split('when: When::')[0]
+  assert.deepEqual([...pc.matchAll(/c\("(\d+x\d+)"/g)].map(m => m[1]), sizes)
   assert.deepEqual(controls.resolutionChoices(new Map()), sizes)
   const definitions = new Map([['resolution', { choices: ['1920x1080'] }]])
   assert.deepEqual(controls.resolutionChoices(definitions), ['1920x1080'])
@@ -74,6 +76,11 @@ test('Aspect edits persist only resolution, keep the toggle and update grouped c
   assert.match(select(), /<optgroup label="21:9">/)
   assert.equal(select().match(/<option /g).length, 25)
   assert.equal(app.getFieldDimState('ultrawide').disabled, false)
+  launch.renderer = 'native'
+  assert.equal(app.getFieldDimState('ultrawide').disabled, false)
+  assert.equal(app.getFieldDimState('resolution').disabled, false)
+  assert.match(select(), /5120x1440/)
+  delete launch.renderer
   change('16:9')
   assert.deepEqual(saves[0], { console: 'series-x', resolution: '2560x1440', ultrawide: true })
   assert.equal(app.getFieldDimState('ultrawide').disabled, true)
@@ -843,7 +850,9 @@ test('the renderer is a choice under Graphics on Windows only, and its messages 
     for (const [lang] of LAUNCHER_LANGUAGES.filter(([code]) => code !== 'auto')) {
       await setLanguage(lang)
       // The choice has the word its description opens with, not the one for the display's resolution.
-      assert.ok(t(field.description).slice(0, 40).toLowerCase().includes(t(choice).toLowerCase()), `${lang}: ${t(choice)}`)
+      // It names the renderer: "Nativo" also where the description says "La modalità nativa".
+      const opening = t(field.description).slice(0, 40).toLowerCase(), word = t(choice).toLowerCase()
+      assert.ok(opening.includes(word) || opening.includes(word.replace(/o$/, 'a')), `${lang}: ${t(choice)}`)
       const place = [t('Settings'), t('Graphics'), t('Renderer')].join(' → ')
       for (const message of [backendText(native), backendText(`${backup}: The drive is full`)]) {
         assert.ok(message.includes(place) && message.includes(t('Normal')), `${lang}: ${message}`)
@@ -856,20 +865,21 @@ test('the renderer is a choice under Graphics on Windows only, and its messages 
 test('native is closed to what it does not run on, in the launcher and at the start alike', async () => {
   const { nativeBlocked, nvidiaDriver } = controls
   const os = 'Windows 11 · 10.0.26300'
-  for (const arch of ['turing', 'ampere', 'ada', 'blackwell', 'unknown']) assert.equal(nativeBlocked({ arch, os }), '', arch)
+  for (const arch of ['turing', 'ampere', 'ada', 'blackwell', 'rdna4', 'unknown']) assert.equal(nativeBlocked({ arch, os }), '', arch)
   const card = nativeBlocked({ arch: 'rdna2', os })
-  const windows = nativeBlocked({ arch: 'ada', os: 'Windows 11 · 10.0.22631' })
+  const windows = nativeBlocked({ arch: 'ada', os: 'Windows 10 · 10.0.19044' })
   assert.match(card, /Radeon/)
-  for (const arch of ['rdna3', 'rdna4']) assert.equal(nativeBlocked({ arch, os }), card, arch)
-  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'A=1; LARP_NATIVE_RADEON=1'), '')
-  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'LARP_NATIVE_RADEON=0'), card)
+  assert.equal(nativeBlocked({ arch: 'rdna3', os }), card)
+  for (const build of ['10.0.19045', '10.0.22631']) assert.equal(nativeBlocked({ arch: 'ada', os: `Windows · ${build}` }), '', build)
+  assert.equal(nativeBlocked({ arch: 'rdna2', os }, 'A=1; LARP_NATIVE_RADEON=1'), '')
+  assert.equal(nativeBlocked({ arch: 'rdna2', os }, 'LARP_NATIVE_RADEON=0'), card)
   try {
     for (const [lang] of LAUNCHER_LANGUAGES.filter(([id]) => id !== 'auto')) {
       await setLanguage(lang)
       assert.ok(t(card).includes(t('Normal')) && (lang === 'en' || t(card) !== card), lang)
     }
   } finally { await setLanguage('en') }
-  assert.match(windows, /24H2/)
+  assert.match(windows, /22H2/)
   assert.equal(nativeBlocked({ arch: 'ada', os: 'Windows 11' }), '')
   assert.equal(nativeBlocked(null), '')
   const native = rust('../src-tauri/src/process/native.rs')
@@ -1056,6 +1066,27 @@ test('only zero keyboard gas rise displays Off', () => {
   for (const ms of [1, 100, 150, 300, 400]) assert.equal(nearestGasRamp(ms), '300')
   assert.equal(nearestGasRamp(401), '500')
   assert.equal(nearestGasRamp(5000), '1500')
+})
+
+test('path tracing is an experiment that says why it cannot be turned on, and can always be turned off', () => {
+  const field = launchFields.find(field => field.key === 'pathTracing')
+  assert.equal(field.control, 'toggle')
+  assert.ok(settingsSections([]).find(section => section.id === 'graphics').keys.includes('pathTracing'))
+  const render = readFileSync(new URL('../src/render.ts', import.meta.url), 'utf8')
+  const rules = render.slice(render.indexOf("if (key === 'pathTracing'"), render.indexOf('// Whoever has it on already can always go back.'))
+  const dim = new Function('key', 'state', 'isNvidiaGpu', 'settingValue', 't', rules + '\nreturn { disabled: false }')
+  const ask = (key, { on = false, linux, nvidia = true, renderer = 'normal', nr = 'off' } = {}) =>
+    dim(key, { config: { linux, launch: { pathTracing: on, renderer } } }, () => nvidia, () => nr, (text, ...args) => text.replace('{0}', args[0]))
+  assert.equal(ask('pathTracing').disabled, false)
+  assert.match(ask('pathTracing', { linux: {} }).offHint, /Linux/)
+  assert.match(ask('pathTracing', { nvidia: false }).offHint, /NVIDIA RTX/)
+  assert.match(ask('pathTracing', { renderer: 'native' }).offHint, /Normal renderer/)
+  assert.equal(ask('pathTracing', { nr: 'on' }).offHint, 'Turn off Neural Rendering first.')
+  assert.equal(ask('pathTracing', { on: true, nvidia: false, renderer: 'native', nr: 'on' }).disabled, false)
+  assert.equal(ask('frame_generation').disabled, false)
+  assert.equal(ask('frame_generation', { on: true }).offHint, 'Turn off Path tracing first.')
+  assert.equal(ask('neural_rendering', { on: true }).disabled, true)
+  assert.equal(ask('neural_rendering', { on: true, nr: 'on' }).disabled, false)
 })
 
 test('Resizable BAR follows the firmware and keeps the saved choice', () => {
