@@ -16,7 +16,10 @@
 //   and the normal maps' left, the rings stay;
 // - the row offset of the user data is a 0 of the pixel's own, not the host's dword (USER_ZERO), which only the
 //   interface on NVIDIA has;
-// - UMul's high half (the ground texture feedback's division) is made of 16-bit parts (umul_wide).
+// - UMul's high half (the ground texture feedback's division) is made of 16-bit parts (umul_wide);
+// - the loop over the wind's volumes (up to 128, each some 30 loads and a texture read) runs only where its result
+//   is used. It moves the pattern that wind draws on ground cover, and that is weighed with how much cover the
+//   layers have (_8599) and with a fade by distance (_9297): on bare concrete the title runs it for nothing.
 //
 // The sizes and the bias of sampler 75 on this program's draws, at 2560x1440 (one still view of the deck, each
 // change of mode in the same run): Quality 1712 wide -1.58, Performance 1280 -2, native 2560 -1, the title's own
@@ -4089,7 +4092,9 @@ void frag_main()
     float _9293;
     float _9294;
     float _9295;
-    if (_8845 == 0u)
+    float _9297 = clamp(mad(_8766, _8807.x, _8807.y), 0.0f, 1.0f);
+    // Only ground cover (_8599) near enough (_9297) shows the wind the loop adds up.
+    if ((_8845 == 0u) || !(0.0f < _8599) || !(0.0f < _9297))
     {
         _9293 = 0.0f;
         _9294 = 0.0f;
@@ -4253,7 +4258,6 @@ void frag_main()
         _9294 = _9026;
         _9295 = _9028;
     }
-    float _9297 = clamp(mad(_8766, _8807.x, _8807.y), 0.0f, 1.0f);
     float _9298 = clamp((_8949 == 0.0f) ? 0.0f : _8997, 0.0f, 1.0f);
     precise float _9302 = _9294 + _9004;
     precise float _9303 = _9295 + _9002;
