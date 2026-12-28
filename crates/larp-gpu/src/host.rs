@@ -4782,7 +4782,6 @@ fn create(
             rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,
             "host device: selected hardware adapter"
         );
-        nv_cache_notice(desc.VendorId);
         if crate::pipeline::evidence::session().is_some() && umd.is_some_and(|v| v != 0) {
             let name = description.split('\0').next().unwrap_or_default().trim().to_owned();
             let _ = EVIDENCE_DEVICE.set((name, driver_umd, (desc.DedicatedVideoMemory >> 20) as u64, usage));
@@ -4791,6 +4790,7 @@ fn create(
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
+            nv_cache_notice(driver_source == "wine-skipped");
             let xess_fg = crate::xefg::on();
             let requested = crate::dlssfg::dlss_asked_at_start() || crate::streamline::preload_requested();
             if usage.needs_streamline(xess_fg, requested) {
@@ -22439,17 +22439,18 @@ unsafe extern "system" {
 const NV_CACHE_ENOUGH: u64 = 3_000_000_000;
 
 /// Whether NVIDIA's Linux driver shader cache limit is too small for the title:
-/// under Wine/Proton on an NVIDIA adapter when `__GL_SHADER_DISK_CACHE_SIZE`
-/// (`size`) is unset, unparseable, or below [`NV_CACHE_ENOUGH`].
-fn nv_cache_too_small(wine: bool, vendor: u32, size: Option<&str>) -> bool {
-    wine && vendor == 0x10de && size.and_then(|s| s.trim().parse::<u64>().ok()).is_none_or(|b| b < NV_CACHE_ENOUGH)
+/// under Wine/Proton (`wine`, called only under the selected NVIDIA policy)
+/// when `__GL_SHADER_DISK_CACHE_SIZE` (`size`) is unset, unparseable, or below
+/// [`NV_CACHE_ENOUGH`].
+fn nv_cache_too_small(wine: bool, size: Option<&str>) -> bool {
+    wine && size.and_then(|s| s.trim().parse::<u64>().ok()).is_none_or(|b| b < NV_CACHE_ENOUGH)
 }
 
 /// Logs a warning when [`nv_cache_too_small`] is true (e.g. direct Steam/Proton
 /// launches that bypass `linux/run.sh`).
-fn nv_cache_notice(vendor: u32) {
+fn nv_cache_notice(wine: bool) {
     let size = std::env::var("__GL_SHADER_DISK_CACHE_SIZE").ok();
-    if !nv_cache_too_small(on_wine(), vendor, size.as_deref()) {
+    if !nv_cache_too_small(wine, size.as_deref()) {
         return;
     }
     tracing::warn!(
@@ -22466,19 +22467,18 @@ mod nv_cache_tests {
 
     #[test]
     fn the_cache_notice_comes_under_wine_on_nvidia_when_the_limit_is_low() {
-        assert!(nv_cache_too_small(true, 0x10de, None));
-        assert!(nv_cache_too_small(true, 0x10de, Some("1073741824")));
-        assert!(nv_cache_too_small(true, 0x10de, Some("big")));
-        assert!(nv_cache_too_small(true, 0x10de, Some("1999999999")));
-        assert!(nv_cache_too_small(true, 0x10de, Some(&(NV_CACHE_ENOUGH - 1).to_string())));
-        assert!(!nv_cache_too_small(true, 0x10de, Some(&NV_CACHE_ENOUGH.to_string())));
-        assert!(!nv_cache_too_small(true, 0x10de, Some(" 3221225472 ")));
-        assert!(!nv_cache_too_small(true, 0x10de, Some("4026531840")));
-        assert!(!nv_cache_too_small(true, 0x10de, Some("4294967295")));
-        // Native Windows reads the driver's own setting; other vendors have no such limit.
-        assert!(!nv_cache_too_small(false, 0x10de, None));
-        assert!(!nv_cache_too_small(true, 0x1002, None));
-        assert!(!nv_cache_too_small(true, 0x8086, None));
+        assert!(nv_cache_too_small(true, None));
+        assert!(nv_cache_too_small(true, Some("1073741824")));
+        assert!(nv_cache_too_small(true, Some("big")));
+        assert!(nv_cache_too_small(true, Some("1999999999")));
+        assert!(nv_cache_too_small(true, Some(&(NV_CACHE_ENOUGH - 1).to_string())));
+        assert!(!nv_cache_too_small(true, Some(&NV_CACHE_ENOUGH.to_string())));
+        assert!(!nv_cache_too_small(true, Some(" 3221225472 ")));
+        assert!(!nv_cache_too_small(true, Some("4026531840")));
+        assert!(!nv_cache_too_small(true, Some("4294967295")));
+        // Native Windows reads the driver's own setting.
+        assert!(!nv_cache_too_small(false, None));
+        assert!(!nv_cache_too_small(false, Some("1073741824")));
     }
 }
 
