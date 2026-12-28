@@ -72,12 +72,12 @@ jobs:
             foreach ($file in $edited) {
               Get-ChildItem target\shader-replace -Recurse -File -Filter "$([IO.Path]::GetFileNameWithoutExtension($file)).dxil" | Remove-Item
             }
-            $sdk = Join-Path $env:RUNNER_TEMP 'sdk.zip'
-            curl.exe -fsSL --retry 5 -o $sdk 'https://api.nuget.org/v3-flatcontainer/microsoft.windows.sdk.cpp/10.0.26100.7705/microsoft.windows.sdk.cpp.10.0.26100.7705.nupkg'
+            $dxc = Join-Path $env:RUNNER_TEMP 'dxc.zip'
+            curl.exe -fsSL --retry 5 -o $dxc 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.9.2602.17/microsoft.direct3d.dxc.1.9.2602.17.nupkg'
             if ($LASTEXITCODE) { throw 'Could not download DXC' }
-            if ((Get-FileHash $sdk -Algorithm SHA256).Hash -ne 'ff455660bee071a744715a9665666fa29c07681579d3d815959a9eec5a556424') { throw 'Wrong checksum of DXC' }
-            Expand-Archive $sdk (Join-Path $env:RUNNER_TEMP 'sdk')
-            "DXC=$(Join-Path $env:RUNNER_TEMP 'sdk\c\bin\10.0.26100.0\x64\dxc.exe')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+            if ((Get-FileHash $dxc -Algorithm SHA256).Hash -ne '95703ca504f1c42b8fc3f0d1c4a7fed56bae16299cf253d432bc90c24a86ae9a') { throw 'Wrong checksum of DXC' }
+            Expand-Archive $dxc (Join-Path $env:RUNNER_TEMP 'dxc')
+            "DXC=$(Join-Path $env:RUNNER_TEMP 'dxc\build\native\bin\x64\dxc.exe')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
           }
       - name: Build the package
         run: .\scripts\build-release.ps1 -SkipInstaller

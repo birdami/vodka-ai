@@ -376,7 +376,7 @@ fn shipped_replacements() {
 // replacement shaders, and the 5 PR #2460 (#1601) shadow-tile tracers with
 // Windows SDK 10.0.26100.0 DXC. Added d4f7cbbbf181e452.pixel.dxil
 // (the concrete road, #4431) with the same DXC, and again with the guard on
-// its wind loop (DXC 1.8.2502.11, SDK 10.0.26100.7705). Other files come from
+// its wind loop (DXC 1.9.2602.17). Other files come from
 // the published vodka-continued-win64.zip (SHA-256
 // 1409b689d96a380bb0b36298226e581eb538212732ccae8a753325f211e23760).
 const SHA256SUMS: &str = "\
@@ -529,7 +529,7 @@ b7b10ce45f054ac86f7d5e4c524d55e67a01d48d0c2b350028c74867930dc70e  ca91c1392fd098
 feed89dd705e4d041f46e688c748a56a0597a36de34e21262eaf180f7eecc93c  caf96a3229145fa6.compute.dxil
 157563441e3f0547aeafd7fcfd46d77bf24ecff93b8ea67d0564b701447a2f20  caf96a3229145fa6.compute.views
 b196ea9da16d79f8669f2d38a8e82a7369ba243d256c89c695481e771c6cc09a  d3c330847c597f3c.compute.dxil
-ccb156f86ec7812df4645d1e542fbc960dc1ec29a4b29953b2f7d19c5b5bf47c  d4f7cbbbf181e452.pixel.dxil
+1acc7adb1fe58fcc5bbeb521790689225f676d4f5e15733e63e10017005afc82  d4f7cbbbf181e452.pixel.dxil
 04b49cb90ad78491be59d04952abc188f7d3899f99829cb695341975ce7f9d73  d50c03da6d935d87.compute.dxil
 7ef577d66712aa1179396624ad5dc4103d117ee22e2a63710f37737e358b7f80  d50c03da6d935d87.compute.views
 b7b10ce45f054ac86f7d5e4c524d55e67a01d48d0c2b350028c74867930dc70e  d5f6125b52723fc9.compute.dxil
