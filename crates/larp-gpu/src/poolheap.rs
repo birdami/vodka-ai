@@ -88,7 +88,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
     D3D12_TILE_MAPPING_FLAG_NONE, D3D12_TILE_REGION_SIZE, D3D12_TILED_RESOURCE_COORDINATE,
-    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Heap, ID3D12Resource,
+    D3D12_TILED_RESOURCES_TIER_2, D3D12_TILED_RESOURCES_TIER_3, ID3D12Device, ID3D12Heap, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -1075,20 +1075,9 @@ fn try_layout(
         bytes: u64,
         spans: Vec<PageSpan>,
     }
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-    // SAFETY: a plain query into a structure of the size given.
-    let one_heap = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS,
-            (&raw mut options).cast(),
-            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
-        )
-    }
-    .is_ok()
-        && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
-    let tier = options.TiledResourcesTier.0;
+    let (one_heap, tier) = heap_support(&host.device);
     let tiled = alias_tiled(crate::vendor::policy().tiled_alias_allowed, one_heap, tier);
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
@@ -1827,8 +1816,29 @@ pub(crate) fn report() {
     );
 }
 
+/// Whether one heap takes any resource on this device, and its tiled resources tier.
+fn heap_support(device: &ID3D12Device) -> (bool, i32) {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: a plain query into a structure of the size given.
+    let known = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS,
+            (&raw mut options).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+        )
+    }
+    .is_ok();
+    (known && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0, options.TiledResourcesTier.0)
+}
+
+/// Whether the pool is laid out in tiles on this device, and not as placed resources.
+pub(crate) fn in_tiles(device: &ID3D12Device) -> bool {
+    let (one_heap, tier) = heap_support(device);
+    alias_tiled(crate::vendor::policy().tiled_alias_allowed, one_heap, tier)
+}
+
 /// Even an explicit opt-in needs a mixed heap and Tier 2 tiled resources.
-fn alias_tiled(allowed: bool, one_heap: bool, tier: i32) -> bool {
+pub(crate) fn alias_tiled(allowed: bool, one_heap: bool, tier: i32) -> bool {
     allowed && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0
 }
 

@@ -1001,14 +1001,14 @@ pub(crate) fn share_pool() -> bool {
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: OnceLock<bool> = OnceLock::new();
     ASKED.or_else(|| BY_BUDGET.get().copied()).unwrap_or_else(|| {
-        // The first look may make the device: its policy is known only after it.
+        // The first look may make the device: how it lays the pool out is known only after it.
         let now = figures();
-        let under = share_pool_under(crate::vendor::policy().tiled_alias_allowed);
-        cached_budget_under(&BY_BUDGET, under, || now)
+        let tiled = crate::host::host().is_some_and(|h| crate::poolheap::in_tiles(&h.device));
+        cached_budget_under(&BY_BUDGET, share_pool_under(tiled), || now)
     })
 }
 
-/// The budget under which the pool is shared, by whether it may be laid out in tiles.
+/// The budget under which the pool is shared, by whether it is laid out in tiles.
 fn share_pool_under(tiled: bool) -> u64 {
     if tiled { SHARE_TILED_POOL_UNDER } else { SHARE_POOL_UNDER }
 }
@@ -1040,12 +1040,12 @@ pub(crate) const SHARE_UNDER: u64 = 10 << 30;
 /// which moves copies to the PC's memory, stays at [`SHARE_UNDER`].
 const SHARE_POOL_UNDER: u64 = 12 << 30;
 
-/// [`SHARE_POOL_UNDER`] where the pool may be laid out in tiles
-/// (`tiled_alias_allowed`: not on AMD, not under Wine), which takes about a
-/// third of the memory of a host copy each. It covers 16 GB cards (a budget
-/// of 13.4 to 15.2 GB): as a Series X with PS5 Pro detail at 3440x1440, with
-/// a host copy each, one came within 600 MB of its budget, and some of its
-/// frames took twice as long.
+/// [`SHARE_POOL_UNDER`] where the pool is laid out in tiles
+/// (`crate::poolheap::in_tiles`: not on AMD, not under Wine, and only where the
+/// device can), which takes about a third of the memory of a host copy each.
+/// It covers 16 GB cards (a budget of 13.4 to 15.2 GB): as a Series X with PS5
+/// Pro detail at 3440x1440, with a host copy each, one came within 600 MB of
+/// its budget, and some of its frames took twice as long.
 const SHARE_TILED_POOL_UNDER: u64 = 16 << 30;
 
 // What was given up and what went past the target, since the last line.
@@ -1189,15 +1189,32 @@ mod tests {
 
     #[test]
     fn sixteen_gb_cards_share_the_alias_pool_in_tiles_alone() {
-        for (budget_mb, tiled, shares) in [
-            (10_971, false, true), (10_971, true, true),
-            (13_400, false, false), (13_400, true, true),
-            (15_227, false, false), (15_227, true, true),
-            (22_500, false, false), (22_500, true, false),
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_TILED_RESOURCES_TIER_1, D3D12_TILED_RESOURCES_TIER_2,
+        };
+        // Allowed by the vendor policy, one heap for any resource, the tiled resources tier.
+        let tiles = (true, true, D3D12_TILED_RESOURCES_TIER_2.0);
+        let placed = [
+            (false, true, D3D12_TILED_RESOURCES_TIER_2.0),
+            (true, false, D3D12_TILED_RESOURCES_TIER_2.0),
+            (true, true, D3D12_TILED_RESOURCES_TIER_1.0),
+        ];
+        for (budget_mb, in_tiles, in_place) in [
+            (10_971, true, true),
+            (13_400, true, false),
+            (14_336, true, false),
+            (15_227, true, false),
+            (22_500, false, false),
         ] {
             let f = Figures { budget: budget_mb << 20, system: budget_mb << 20, used: GIB };
-            let shared = cached_budget_under(&OnceLock::new(), share_pool_under(tiled), || Some(f));
-            assert_eq!(shared, shares, "{budget_mb} MB, tiles {tiled}");
+            let shares = |(allowed, one_heap, tier)| {
+                let under = share_pool_under(crate::poolheap::alias_tiled(allowed, one_heap, tier));
+                cached_budget_under(&OnceLock::new(), under, || Some(f))
+            };
+            assert_eq!(shares(tiles), in_tiles, "{budget_mb} MB in tiles");
+            for device in placed {
+                assert_eq!(shares(device), in_place, "{budget_mb} MB placed, {device:?}");
+            }
         }
     }
 
