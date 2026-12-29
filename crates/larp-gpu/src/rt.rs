@@ -4176,6 +4176,8 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    /// True when `info` came from NVAPI's extended BLAS prebuild and recording must use `build_blas_ex`.
+    nvapi_ex: bool,
     /// The same layout signature is used at placement and when recording.
     geom_sig: u64,
     /// Rehydrates and oversized bottom levels use a slab. Other builds
@@ -4197,6 +4199,10 @@ struct Job {
     sources: Vec<Source>,
     #[cfg(feature = "diagnostics")]
     decode_counts: decode_stats::Decodes,
+}
+
+fn allow_blas_backend(top: bool, has_geometries: bool, elide_positions: bool, nvapi_ex: bool) -> bool {
+    top || !has_geometries || !elide_positions || nvapi_ex
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -5156,6 +5162,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        nvapi_ex: false,
         geom_sig: 0,
         placement: Placement::Slab,
         reuse_slab: false,
@@ -5256,7 +5263,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, geometries, instances);
-    job.info = prebuild::query_prebuild(ready, &inputs, geometries, prebuild::Site::Job);
+    let sized = prebuild::query_prebuild(ready, &inputs, geometries, prebuild::Site::Job);
+    job.info = sized.info;
+    job.nvapi_ex = sized.nvapi_ex;
 }
 
 thread_local! {
@@ -5797,7 +5806,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let flags = if h.top && ready.rt_host.full_tlas_builds { h.flags & !PERFORM_UPDATE } else { h.flags };
         let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
-        let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title);
+        let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title).info;
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -6823,6 +6832,15 @@ fn record_jobs(
                     }
                 }
             }
+            if !allow_blas_backend(job.top, !job.geometries.is_empty(), ready.elide_positions, job.nvapi_ex) {
+                tracing::warn!(
+                    dest = format_args!("{:#x}", job.dest),
+                    geometries = job.geometries.len(),
+                    "host ray tracing: refusing plain DXR BLAS while NVAPI op98 position copies are elided"
+                );
+                discard_previous(job.dest, previous.as_ref());
+                continue;
+            }
             let (holds, ranges) = instances.map_or((None, None), |t| {
                 (Some(t.live.holds.clone()), Some(t.live.ranges.clone()))
             });
@@ -7172,10 +7190,15 @@ fn record_jobs(
                 #[cfg(feature = "diagnostics")]
                 l.note_op(|| build_marker(n));
             }
-            let built_nvapi = !jobs[*k].top
-                && ready.nvapi_triangles(&jobs[*k].geometries)
-                && nvapi::build_blas_ex(&l4, desc, info.as_ref());
-            if !built_nvapi {
+            if jobs[*k].nvapi_ex {
+                if !nvapi::build_blas_ex(&l4, desc, info.as_ref()) {
+                    tracing::error!(
+                        dest = format_args!("{:#x}", jobs[*k].dest),
+                        "host ray tracing: NVAPI build_blas_ex failed on extended-sized BLAS; discarding structure"
+                    );
+                    discard(jobs[*k].dest);
+                }
+            } else {
                 l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
             }
         }
