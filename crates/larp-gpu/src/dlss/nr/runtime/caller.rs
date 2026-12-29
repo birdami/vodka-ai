@@ -1,6 +1,8 @@
 //! Adapted from @Git-Uzair and @morphberry, larpcity/larp#3157 (31cad6e).
 //! Only the verified DLSS model sees the alias, only on the thread inside
-//! a direct call, and only for an explicit query about the host executable.
+//! a direct call, and only for an explicit query about the host executable or
+//! about the library this code is in. The original renderer is in the
+//! executable, but the Native one is in `hustler_game.dll`.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HMODULE, SetLastError};
@@ -8,30 +10,46 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     IMAGE_DIRECTORY_ENTRY_IAT, IMAGE_NT_HEADERS64, IMAGE_NT_OPTIONAL_HDR64_MAGIC,
 };
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleW, GetProcAddress,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
 };
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::ProcessStatus::{GetModuleInformation, MODULEINFO};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 thread_local! {
-    static CALLER: Cell<HMODULE> = const { Cell::new(std::ptr::null_mut()) };
+    /// The executable and the module of the code that makes the call.
+    static CALLER: Cell<[HMODULE; 2]> = const { Cell::new([std::ptr::null_mut(); 2]) };
+}
+
+/// The module `code` is in, or null. Takes no reference.
+fn module_of(code: usize) -> HMODULE {
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut module = std::ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the name is only an address to look up.
+    let ok = unsafe { GetModuleHandleExW(flags, code as *const u16, &mut module) };
+    if ok == 0 { std::ptr::null_mut() } else { module }
 }
 
 pub(super) fn scoped<T>(call: impl FnOnce() -> T) -> T {
-    struct Reset(HMODULE);
+    scoped_from(applies as *const () as usize, call)
+}
+
+fn scoped_from<T>(code: usize, call: impl FnOnce() -> T) -> T {
+    struct Reset([HMODULE; 2]);
     impl Drop for Reset {
         fn drop(&mut self) {
             CALLER.set(self.0);
         }
     }
     // SAFETY: null asks for the current executable without taking a reference.
-    let _reset = Reset(CALLER.replace(unsafe { GetModuleHandleW(std::ptr::null()) }));
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let _reset = Reset(CALLER.replace([exe, module_of(code)]));
     call()
 }
 
 fn applies(module: HMODULE) -> bool {
-    !module.is_null() && CALLER.get() == module
+    !module.is_null() && CALLER.get().contains(&module)
 }
 
 unsafe fn alias<T: From<u8>>(dst: *mut T, size: u32) -> u32 {
@@ -289,6 +307,29 @@ mod tests {
                 assert_eq!(&buf, &[110, 118, 110, 0, 1]);
             });
             assert!(!applies(exe));
+        }
+    }
+
+    #[test]
+    fn a_renderer_in_a_library_is_named_like_one_in_the_executable() {
+        // SAFETY: loaded for the life of the process, live names and buffer.
+        unsafe {
+            let exe = GetModuleHandleW(std::ptr::null());
+            assert_eq!(module_of(applies as *const () as usize), exe);
+            assert!(module_of(0).is_null());
+            // Stands in for hustler_game.dll: code outside the executable.
+            let library = GetModuleHandleW(windows_sys::w!("kernel32.dll"));
+            let code = GetProcAddress(library, c"GetProcAddress".as_ptr().cast()).unwrap() as usize;
+            scoped_from(code, || {
+                assert!(applies(library) && applies(exe));
+                let mut buf = [0u16; 10];
+                assert_eq!(wide(library, buf.as_mut_ptr(), 10), 9);
+                assert_eq!(String::from_utf16_lossy(&buf[..9]), "nvngx.dll");
+                assert!(!applies(GetModuleHandleW(windows_sys::w!("ntdll.dll"))));
+                scoped(|| assert!(!applies(library)));
+                assert!(applies(library));
+            });
+            assert!(!applies(library));
         }
     }
 }
