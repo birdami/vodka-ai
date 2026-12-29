@@ -199,7 +199,7 @@ impl Backend {
             Route::SignedDirect => models.signed.first(),
         };
         if !models.direct || models.blocked() {
-            return Err("openNR unavailable with current frame generation settings".into());
+            return Err("DLSS NR cannot run directly with the current frame generation settings".into());
         }
         let (calls, session) = direct::Session::open(model.ok_or(MISSING)?, device, caps)?;
         Ok(Self::Direct(calls, session))
