@@ -842,10 +842,13 @@ fn warm_views(
     } else {
         None
     };
+    // The free RAM and what the calls below may take of it, where that was asked.
+    let mut checked = (None, None);
     let action = state.begin_warm(mode, &views, files, || {
         let first = needs_probe(&views);
         let free = free_ram();
         let needed = free.and_then(|free| probe_ram(free, first, files));
+        checked = (free, needed);
         if free.zip(needed).is_some_and(|(free, needed)| free >= needed) {
             return true;
         }
@@ -862,6 +865,7 @@ fn warm_views(
         return false;
     }
     let run_probe = matches!(action, WarmAction::Probe | WarmAction::ProbeMapped);
+    let mut after = None;
     let status = if action == WarmAction::Trim {
         "already mapped"
     } else {
@@ -870,6 +874,8 @@ fn warm_views(
         let before = Instant::now();
         let result = probe(guard, move || startup_shaders(|| !run_probe || compile(), warm_clamp));
         let elapsed = before.elapsed();
+        // Before the trim below: what the driver read is still counted.
+        after = checked.0.and_then(|_| free_ram());
         state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let previous = views;
         views = scan();
@@ -887,8 +893,12 @@ fn warm_views(
     let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
     let skipped = trim_views(done, &fresh, false, trim);
     let mapped = state.publish_warm();
+    let (free, needed) = checked;
     tracing::info!(
-        probe = run_probe, unmapped_mb = files.map(|f| f.unmapped >> 20), status,
+        probe = run_probe, folder_mb = files.map(|f| f.bytes >> 20),
+        unmapped_mb = files.map(|f| f.unmapped >> 20), status,
+        avail_phys_mb = free.map(|b| b >> 20), needed_mb = needed.map(|b| b >> 20),
+        avail_after_mb = after.map(|b| b >> 20),
         views = views.len(), mapped_mb = last_mapped_mb(), warm_mapped = mapped,
         skipped, elapsed_ms = started.elapsed().as_millis(),
         "driver shader cache: startup warm-map"
@@ -1786,6 +1796,37 @@ mod tests {
         }
         assert_eq!(CLAMPED.load(Ordering::Relaxed), 3);
         assert!(!PROBED.load(Ordering::Relaxed));
+    }
+
+    /// Both calls went well, but the driver mapped no large file for them.
+    #[test]
+    fn a_probe_that_maps_nothing_large_leaves_the_gate_to_a_later_look() {
+        let _serial = STARTUP_TEST.lock().unwrap();
+        for seen in [Vec::new(), vec![cache_view(LARGE_VIEW - PAGE)]] {
+            let ran = std::sync::Arc::new(AtomicU64::new(0));
+            let (compiled, clamped, scanned) = (ran.clone(), ran.clone(), ran.clone());
+            let views = seen.clone();
+            let changed = warm_views(
+                WarmMode::Auto,
+                move || if scanned.load(Ordering::Acquire) == 2 { views.clone() } else { Vec::new() },
+                || Some(vec![("a.nvph".into(), LARGE_VIEW as u64)]),
+                || Some(ONE_FILE_FREE),
+                move || compiled.fetch_add(1, Ordering::AcqRel) == 0,
+                move || clamped.fetch_add(1, Ordering::AcqRel) == 1,
+                |_| 0,
+            );
+            assert_eq!(ran.load(Ordering::Acquire), 2, "the probe, then the clamp");
+            assert_eq!(changed, !seen.is_empty());
+            assert!(!warm_mapped(), "new shaders stay with the workers");
+            // What the trimmer does once a look finds a file at full size.
+            let mut state = lock_for_trim().unwrap();
+            assert!(state.allow_inline);
+            state.done.push(cache_view(LARGE_VIEW));
+            assert!(state.publish_warm());
+            state.done.clear();
+            state.allow_inline = false;
+            assert!(!state.publish_warm());
+        }
     }
 
     #[test]
