@@ -249,12 +249,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_off_word_turns_off_what_is_on_by_itself() {
-        assert!([None, Some("1"), Some("on"), Some("yes")].into_iter().all(stays_on));
-        assert!([Some("0"), Some(" 0 "), Some("OFF"), Some("false"), Some("no")].into_iter().all(|said| !stays_on(said)));
-    }
-
-    #[test]
     fn an_error_is_said_with_its_causes() {
         let inner = std::io::Error::other("the disk is full");
         #[derive(Debug)]
@@ -271,5 +265,11 @@ mod tests {
         }
         assert_eq!(said(Outer(inner)), "making the folder: the disk is full");
         assert_eq!(said("plain"), "plain");
+    }
+
+    #[test]
+    fn only_an_off_word_turns_off_what_is_on_by_itself() {
+        assert!([None, Some("1"), Some("on"), Some("yes")].into_iter().all(stays_on));
+        assert!([Some("0"), Some(" 0 "), Some("OFF"), Some("false"), Some("no")].into_iter().all(|said| !stays_on(said)));
     }
 }
