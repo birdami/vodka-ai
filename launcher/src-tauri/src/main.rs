@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Require all Native programs for separate play.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod benchmark;
@@ -173,8 +174,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
     Ok(Bootstrap {
-        native_play: cfg!(windows) && std::env::current_exe().ok()
-            .and_then(|exe| native_helper(&exe)).is_some(),
+        native_play: native_play_available(),
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
@@ -190,12 +190,25 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
     })
 }
 
+// Keep the inherited cache setting local to the launcher's budget view.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LauncherHardware {
+    #[serde(flatten)]
+    hardware: hardware::Hardware,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_kept_textures_mb: Option<u64>,
+}
+
 #[tauri::command]
-async fn hardware_info() -> Reply<hardware::Hardware> {
+async fn hardware_info() -> Reply<LauncherHardware> {
     async_runtime::spawn_blocking(|| {
         #[cfg(windows)]
         platform::ask_resizable_bar();
-        hardware::detect()
+        LauncherHardware {
+            hardware: hardware::detect(),
+            native_kept_textures_mb: budget::inherited_texture_limit(),
+        }
     })
     .await.map_err(|e|e.to_string())
 }
@@ -491,8 +504,13 @@ fn reset_bindings(
 }
 
 fn native_helper(launcher: &Path) -> Option<PathBuf> {
-    let helper = launcher.parent()?.join("native").join("vodka-native.exe");
-    helper.is_file().then_some(helper)
+    let folder = launcher.parent()?.join("native");
+    updater::native_binaries_present(&folder).then(|| folder.join("vodka-native.exe"))
+}
+
+#[tauri::command]
+fn native_play_available() -> bool {
+    cfg!(windows) && std::env::current_exe().ok().and_then(|exe| native_helper(&exe)).is_some()
 }
 
 #[tauri::command]
@@ -778,19 +796,38 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
+fn get_update_channel(state: State<'_, Launcher>) -> Reply<updater::UpdateChannel> {
     platform::authorize_update()?;
-    async_runtime::spawn_blocking(|| reply(updater::check()))
-        .await
-        .map_err(|error| error.to_string())?
+    Ok(updater::get_update_channel(&state.base))
 }
 
 #[tauri::command]
-async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
+fn set_update_channel(state: State<'_, Launcher>, channel: updater::UpdateChannel) -> Reply<updater::UpdateChannel> {
     platform::authorize_update()?;
-    async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
-        .await
-        .map_err(|error| error.to_string())?
+    let _settings = settings_write(&state.settings_io)?;
+    reply(updater::set_update_channel(&state.base, channel))
+}
+
+#[tauri::command]
+async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
+    platform::authorize_update()?;
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(updater::check_for_channel(updater::get_update_channel(&base)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn previous_releases(state: State<'_, Launcher>) -> Reply<Vec<updater::UpdateInfo>> {
+    platform::authorize_update()?;
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply(updater::previous_releases_for_channel(updater::get_update_channel(&base)))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -799,12 +836,13 @@ async fn install_update(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
     version: Option<String>,
+    approval: updater::UpdateApproval,
 ) -> Reply<updater::UpdateInfo> {
     platform::authorize_update()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(freeze_for_update(&state, || {
-            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
+            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref(), approval)
         }))
     })
     .await
@@ -1207,6 +1245,7 @@ fn main() {
             reset_bindings,
             start_process,
             play_native,
+            native_play_available,
             native_menu_key,
             stop_process,
             benchmark_history,
@@ -1224,6 +1263,8 @@ fn main() {
             cancel_runtime_batch,
             install_runtimes,
             import_runtime,
+            get_update_channel,
+            set_update_channel,
             check_update,
             previous_releases,
             install_update,
