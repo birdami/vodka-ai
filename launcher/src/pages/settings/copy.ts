@@ -406,7 +406,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
   streamBudget: {
     label: 'Texture streaming budget',
-    description: 'Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.',
+    description: 'Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.',
   },
   keptMipsMb: { label: 'Texture cache', description: 'Extra VRAM reserved for textures.' },
   mipBias: {

@@ -462,7 +462,11 @@ test('texture controls explain defaults and retain numeric values in every langu
   }), field.key)
   assert.equal(bias.placeholder, 'Default (off)')
   assert.match(bias.description, /-0\.5 to -1\.0.*shimmer/)
-  assert.match(stream.description, /streaming memory in MB.*Leave blank/)
+  assert.equal(stream.description, settingCopy.streamBudget.description)
+  assert.match(stream.description, /streaming budget in MB.*Leave blank to use the automatic limit/)
+  for (const source of ['../src/controls.ts', '../src/pages/settings/copy.ts']) {
+    assert.ok(!read(source).includes('Leave blank for best quality'), source)
+  }
   assert.deepEqual(Object.values(decorationResolution.choices), [
     '0 (Full resolution)', '1 (Half)', '2 (Quarter)', '3 (One eighth)',
   ])

@@ -282,7 +282,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "عدد مسارات المعالج المستخدمة للرسم. اتركه على «تلقائي» إلا عند الاختبار.",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "يسرّع DLSS على RTX 20/30 ويوفّر توليد الإطارات بتقنية DLSS مباشرةً دون MFG Unlocker.",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "القيم السالبة (من ‎-0.5 إلى ‎-1.0) تزيد وضوح الخامات. خفضها كثيرًا يسبّب وميضًا.",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "يحدّد ذاكرة بث الخامات بالميغابايت (الحد الأدنى 512، مثل 4096 مقابل 4 جيجابايت). اترك الحقل فارغًا لأفضل جودة.",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "ميزانية بث الخامات بالميغابايت (الحد الأدنى 512). اترك الحقل فارغًا لاستخدام الحد التلقائي لهذه GPU. يمكن أن تكون القيمة اليدوية أقل أو أعلى؛ القيمة الأعلى تحتفظ بتفاصيل خامات أكثر وتستهلك VRAM أكثر.",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "حدّ ذاكرة VRAM بالميغابايت (الحد الأدنى 512، مثل 8192 مقابل 8 جيجابايت). اتركه فارغًا للافتراضي.",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "ذاكرة VRAM إضافية للخامات. اترك الحقل فارغًا للاختيار التلقائي.",
   "Matches keyboard keys to your in-game controller layout.": "يطابق مفاتيح لوحة المفاتيح مع توزيع أزرار وحدة التحكم داخل اللعبة.",

@@ -283,7 +283,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "렌더링에 사용할 CPU 스레드 수입니다. 테스트할 때만 자동 설정을 변경하세요.",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "RTX 20/30에서 DLSS를 가속하고 MFG Unlocker 없이 DLSS 프레임 생성을 직접 지원합니다.",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "음수(-0.5~-1.0)는 텍스처를 선명하게 합니다. 너무 낮으면 화면이 반짝입니다.",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "텍스처 스트리밍 메모리 한도(MB, 최소 512, 예: 4 GB는 4096)입니다. 최고 화질을 원하면 비워 두세요.",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "텍스처 스트리밍 예산(MB, 최소 512)입니다. 비워 두면 이 GPU의 자동 한도를 사용합니다. 수동 값은 더 낮거나 높을 수 있으며, 값이 높을수록 더 많은 텍스처 디테일을 유지하고 VRAM을 더 많이 사용합니다.",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "VRAM 예산 한도(MB, 최소 512, 예: 8 GB는 8192)입니다. 기본값을 사용하려면 비워 두세요.",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "텍스처에 추가로 할당할 VRAM입니다. 비워 두면 자동으로 설정됩니다.",
   "Matches keyboard keys to your in-game controller layout.": "키보드 키를 게임 내 컨트롤러 버튼 배치에 맞춥니다.",

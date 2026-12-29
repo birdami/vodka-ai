@@ -284,7 +284,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "用於算繪的 CPU 執行緒數。除非要測試，否則請保留自動設定。",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "在 RTX 20/30 上加速 DLSS，並直接提供 DLSS 影格生成功能，無需 MFG Unlocker。",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "負值（-0.5 到 -1.0）會讓材質更清晰。數值過低會造成閃爍。",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "限制材質串流的記憶體用量（MB，最低 512，例如 4 GB 填 4096）。留白可獲得最佳畫質。",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "材質串流預算（MB，最低 512）。留白即使用此 GPU 的自動上限。手動數值可以更低或更高；數值越高，保留的材質細節越多，佔用的 VRAM 也越多。",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "VRAM 預算上限（MB，最低 512，例如 8 GB 填 8192）。留白使用預設值。",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "額外保留給材質的 VRAM。留白即自動分配。",
   "Matches keyboard keys to your in-game controller layout.": "讓鍵盤按鍵配置與遊戲內的控制器配置一致。",

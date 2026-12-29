@@ -282,7 +282,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "Görüntü işleme için CPU iş parçacıkları. Test yapmıyorsanız Otomatik olarak bırakın.",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "RTX 20/30’da DLSS’yi hızlandırır ve MFG Unlocker olmadan doğrudan DLSS Kare Oluşturma desteği sağlar.",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "Negatif değerler (-0,5 ile -1,0) dokuları keskinleştirir. Çok düşük değerler titreşime yol açar.",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "Doku akışı belleğini MB cinsinden sınırlar (en az 512, örn. 4 GB için 4096). En iyi kalite için boş bırakın.",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "Doku akışı bütçesi (MB, en az 512). Bu GPU’nun otomatik sınırını kullanmak için boş bırakın. Elle girilen bir değer daha düşük veya daha yüksek olabilir; daha yüksek bir değer daha fazla doku ayrıntısını korur ve daha fazla VRAM kullanır.",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "VRAM bütçe sınırı (MB, en az 512, örn. 8 GB için 8192). Varsayılan için boş bırakın.",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "Dokulara ayrılan ek VRAM. Otomatik seçim için boş bırakın.",
   "Matches keyboard keys to your in-game controller layout.": "Klavye tuşlarını oyundaki kumanda düzenine uyarlar.",
