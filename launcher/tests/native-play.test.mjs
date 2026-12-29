@@ -18,7 +18,7 @@ function fixture() {
     ready: false, pathStates: { gameDir: { state: 'ok' } }, updateRevision: 1,
     updateChrome() {}, renderPane() {}, updateMenu: () => '', updateTopbarLiveChip() {}, mirrorHome() {},
     icons: {}, firstRunReady: () => false, firstRunPlayHint: () => '', shadersReady: () => false,
-    playWhenDone: () => false, setPlayWhenDone() {}, focusAfterStart: false,
+    playWhenDone: () => false, setPlayWhenDone() {}, beginPreparation() {}, focusAfterStart: false,
     el: key => controls[key] ??= { classList: { toggle() {} }, hidePopover() {} },
     nativeBlocked, pathFields, pathsReady, preparesShaders, lastFacts: new WeakMap(),
     t: (text, key) => text.replace('{0}', key), tx: text => text, esc: text => text.replaceAll('<', '&lt;'),
