@@ -29,8 +29,7 @@ mod history;
 mod install;
 pub use history::{check_for_channel, previous_releases_for_channel};
 
-/// Read the release stamp without executing the configured runtime.
-pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
+fn read_release_executable(path: &Path) -> Option<Vec<u8>> {
     let file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_RELEASE_MEMBER {
@@ -38,11 +37,29 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     }
     let mut bytes = Vec::new();
     file.take(MAX_RELEASE_MEMBER + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 != meta.len() {
+    (bytes.len() as u64 == meta.len()).then_some(bytes)
+}
+
+fn build_id_of(bytes: &[u8]) -> Option<String> {
+    let stamp = history::build_stamp(bytes).ok()?;
+    Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
+}
+
+/// Read the release stamp without executing the configured runtime.
+pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
+    build_id_of(&read_release_executable(path)?)
+}
+
+/// The build ID of a runner, rejecting launcher executables that carry the same
+/// stamp. This is a compatibility check, not authentication: releases are
+/// verified separately before anything is installed or run.
+#[cfg(windows)]
+fn installed_runner_build_id(path: &Path) -> Option<String> {
+    let bytes = read_release_executable(path)?;
+    if history::has_launcher_config_marker(&bytes) {
         return None;
     }
-    let stamp = history::build_stamp(&bytes).ok()?;
-    Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
+    build_id_of(&bytes)
 }
 
 const RELEASE_HOST: &str = "git.gtahub.st";
@@ -826,9 +843,44 @@ struct UpdateTarget<'a> {
     current: &'a Path,
     selected: &'a Path,
     rollback: bool,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    build: &'a str,
 }
 
 impl UpdateTarget<'_> {
+    #[cfg(windows)]
+    fn verify_vodka_alias(&self) -> Result<()> {
+        let launcher = self.current.canonicalize().context("Locating current launcher executable")?;
+        let runner = self.selected.canonicalize().context("Locating selected VODKA executable")?;
+        ensure!(
+            !same_file::is_same_file(&runner, &launcher)
+                .context("Comparing the selected VODKA executable with the launcher")?,
+            "That is the launcher itself. Check the VODKA core in Settings → Launcher → Folders."
+        );
+        let selected_dir = self
+            .selected
+            .parent()
+            .context("Could not determine VODKA install directory")?
+            .canonicalize()?;
+        ensure!(
+            runner.parent() == launcher.parent() && Some(selected_dir.as_path()) == launcher.parent(),
+            "Select the VODKA executable (vodka-continued.exe)"
+        );
+        ensure!(
+            self.build != "dev" && installed_runner_build_id(&runner).as_deref() == Some(self.build),
+            "Select the VODKA executable (vodka-continued.exe)"
+        );
+        let sibling = launcher
+            .parent()
+            .context("Could not determine VODKA install directory")?
+            .join("vodka-continued.exe");
+        match fs::symlink_metadata(&sibling) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("Checking {}", sibling.display())),
+            Ok(_) => bail!("Select the VODKA executable (vodka-continued.exe)"),
+        }
+    }
+
     fn root(&self) -> Result<PathBuf> {
         let dir = if self.rollback {
             install::rollback_root(self.base, self.current, self.selected)?
@@ -836,13 +888,17 @@ impl UpdateTarget<'_> {
             let exe = if self.selected.as_os_str().is_empty() {
                 self.current
             } else {
-                ensure!(
-                    self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("vodka-continued.exe") || name.eq_ignore_ascii_case("larp.exe")
-                    }),
-                    "Select the VODKA executable (vodka-continued.exe)"
-                );
+                let name = self.selected.file_name();
+                let alias = cfg!(windows) && name.is_some_and(|name| name.eq_ignore_ascii_case("vodka.exe"));
+                let named = name.is_some_and(|name| {
+                    name.eq_ignore_ascii_case("vodka-continued.exe") || name.eq_ignore_ascii_case("larp.exe")
+                }) || alias;
+                ensure!(named, "Select the VODKA executable (vodka-continued.exe)");
                 crate::config::validate_path("larpExe", self.selected)?;
+                #[cfg(windows)]
+                if alias {
+                    self.verify_vodka_alias()?;
+                }
                 self.selected
             };
             exe.parent()
@@ -902,6 +958,7 @@ pub fn install_and_restart(
         current: &current_exe,
         selected: core_exe,
         rollback: version.is_some(),
+        build: env!("VODKA_BUILD_ID"),
     };
     let install_dir = target.root()?;
 
@@ -1306,13 +1363,17 @@ mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
 
-    fn update_package() -> install::Package {
+    fn update_package_with(core: &[u8], launcher: &[u8]) -> install::Package {
         let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-        for name in ["vodka-continued.exe", "vodka-continued-launcher.exe"] {
+        for (name, bytes) in [("vodka-continued.exe", core), ("vodka-continued-launcher.exe", launcher)] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(b"replacement").unwrap();
+            zip.write_all(bytes).unwrap();
         }
         install::unpack(zip.finish().unwrap(), None).unwrap()
+    }
+
+    fn update_package() -> install::Package {
+        update_package_with(b"replacement", b"replacement")
     }
 
     #[test]
@@ -1326,7 +1387,7 @@ mod tests {
         fs::write(&current, b"launcher").unwrap();
         fs::write(&runner, b"original").unwrap();
         fs::write(other.join("game.exe"), b"unrelated").unwrap();
-        let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false };
+        let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false, build: env!("VODKA_BUILD_ID") };
         for path in [
             other.clone(),
             other.join("game.exe"),
@@ -1372,7 +1433,7 @@ mod tests {
         let core = runtime.join("vodka-continued.exe");
         fs::write(&current, b"launcher").unwrap();
         fs::write(&core, b"core").unwrap();
-        let target = UpdateTarget { base, current: &current, selected: &core, rollback: false };
+        let target = UpdateTarget { base, current: &current, selected: &core, rollback: false, build: env!("VODKA_BUILD_ID") };
         let root = target.root().unwrap();
         for busy in [base, runtime.as_path()] {
             let _playing = crate::instance::lock_install(busy).unwrap();
@@ -1399,7 +1460,7 @@ mod tests {
             if rollback {
                 fs::write(base.join("vodka-continued.exe"), b"original").unwrap();
             }
-            let target = UpdateTarget { base, current: &current, selected: Path::new(""), rollback };
+            let target = UpdateTarget { base, current: &current, selected: Path::new(""), rollback, build: env!("VODKA_BUILD_ID") };
             let root = target.root().unwrap();
             target.apply(&root, update_package(), |exe| {
                 assert_eq!(exe, current);
@@ -1441,7 +1502,7 @@ mod tests {
                     assert!(!config.try_exists().unwrap());
                 }
             };
-            let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false };
+            let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false, build: env!("VODKA_BUILD_ID") };
             let root = target.root().unwrap();
             let restart = |exe: &Path| {
                 assert_eq!(exe, current);
@@ -1464,6 +1525,161 @@ mod tests {
             }).unwrap();
             unchanged();
         }
+    }
+
+    #[cfg(windows)]
+    fn alias_stamp(build: &str, extra: &str) -> Vec<u8> {
+        format!("MZ\0VODKA-BUILD-ID:{build};{extra}").into_bytes()
+    }
+
+    #[cfg(windows)]
+    fn alias_test_build() -> &'static str {
+        let build = env!("VODKA_BUILD_ID");
+        // A dev build rejects aliases, but its config migration accepts any
+        // stamped canonical runner, so a release-shaped fixture still applies.
+        if build == "dev" { "b2676aa62d76-20261227191950" } else { build }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn forward_update_accepts_stamped_vodka_alias_and_migrates_config() {
+        let build = alias_test_build();
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("vodka-continued-launcher.exe");
+        let alias = base.join("vodka.exe");
+        let runner = alias_stamp(build, "");
+        let new_runner = alias_stamp(build, "new-runner");
+        let new_launcher = alias_stamp(build, "launcher-config.json");
+        fs::write(&current, b"launcher").unwrap();
+        fs::write(&alias, &runner).unwrap();
+        fs::write(
+            base.join("launcher-config.json"),
+            serde_json::json!({"paths": {"larpExe": alias}}).to_string(),
+        )
+        .unwrap();
+        let target = UpdateTarget { base, current: &current, selected: &alias, rollback: false, build };
+        let root = target.root().unwrap();
+        assert_eq!(root, base.canonicalize().unwrap());
+        target
+            .apply(&root, update_package_with(&new_runner, &new_launcher), |exe| {
+                assert_eq!(exe, current);
+                assert_eq!(fs::read(&current).unwrap(), new_launcher);
+                let canonical = base.join("vodka-continued.exe");
+                assert_eq!(fs::read(&canonical).unwrap(), new_runner);
+                assert_ne!(fs::read(&canonical).unwrap(), runner);
+                // The next launcher start migrates the saved legacy name to the canonical runner.
+                let loaded = Config::load(base).unwrap();
+                assert_eq!(loaded.paths.larp_exe, canonical);
+                let saved: Config =
+                    serde_json::from_slice(&fs::read(base.join("launcher-config.json")).unwrap()).unwrap();
+                assert_eq!(saved.paths.larp_exe, canonical);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), runner);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn forward_update_rejects_unverified_vodka_alias_and_conflicts() {
+        let build = alias_test_build();
+        let other_build = "000000000000-20260101000000";
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("vodka-continued-launcher.exe");
+        let alias = base.join("vodka.exe");
+        let canonical = base.join("vodka-continued.exe");
+        let runner = alias_stamp(build, "");
+        fs::write(&current, b"launcher").unwrap();
+        fs::write(&alias, &runner).unwrap();
+        let target = UpdateTarget { base, current: &current, selected: &alias, rollback: false, build };
+        assert!(target.root().is_ok());
+
+        // A canonical runner appearing after the initial check cancels installation.
+        fs::write(&canonical, b"conflict").unwrap();
+        assert!(target.root().is_err());
+        assert!(target.apply(&base.canonicalize().unwrap(), update_package(), |_| panic!()).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), runner);
+        assert_eq!(fs::read(&canonical).unwrap(), b"conflict");
+        fs::remove_file(&canonical).unwrap();
+
+        // A broken symlink at the canonical path is still a conflict.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+            match symlink_file(base.join("missing-target"), &canonical) {
+                Ok(()) => {
+                    assert!(target.root().is_err());
+                    fs::remove_file(&canonical).unwrap();
+                }
+                Err(error) if error.raw_os_error() == Some(1314) => {} // Windows without symlink privilege.
+                Err(error) => panic!("creating test symlink: {error}"),
+            }
+        }
+
+        // A stamp changed after the initial check cancels installation.
+        fs::write(&alias, alias_stamp(other_build, "")).unwrap();
+        assert!(target.apply(&base.canonicalize().unwrap(), update_package(), |_| panic!()).is_err());
+        fs::write(&alias, &runner).unwrap();
+
+        assert!(UpdateTarget { build: "dev", ..target }.root().is_err());
+        for bytes in [
+            b"MZ plain".to_vec(),
+            b"MZ\0VODKA-BUILD-ID:not-a-stamp;".to_vec(),
+            alias_stamp(other_build, ""),
+            alias_stamp(build, "launcher-config.json"),
+        ] {
+            fs::write(&alias, &bytes).unwrap();
+            assert!(target.root().is_err());
+            assert_eq!(fs::read(&alias).unwrap(), bytes);
+        }
+
+        // A hard link to the launcher is rejected even with a matching stamp.
+        fs::remove_file(&alias).unwrap();
+        fs::write(&current, alias_stamp(build, "")).unwrap();
+        fs::hard_link(&current, &alias).unwrap();
+        assert!(target.root().is_err());
+        fs::write(&current, b"launcher").unwrap();
+        fs::remove_file(&alias).unwrap();
+
+        let other = base.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("vodka.exe"), &runner).unwrap();
+        assert!(UpdateTarget { selected: &other.join("vodka.exe"), ..target }.root().is_err());
+        // A symlink in the launcher folder to another directory is rejected.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+            match symlink_file(other.join("vodka.exe"), &alias) {
+                Ok(()) => {
+                    assert!(target.root().is_err());
+                    fs::remove_file(&alias).unwrap();
+                }
+                Err(error) if error.raw_os_error() == Some(1314) => fs::remove_file(&alias).unwrap_or(()),
+                Err(error) => panic!("creating test symlink: {error}"),
+            }
+            // An external vodka.exe link pointing into the launcher folder cannot choose its own root.
+            let reverse = base.join("reverse");
+            fs::create_dir(&reverse).unwrap();
+            fs::write(&alias, &runner).unwrap();
+            match symlink_file(&alias, reverse.join("vodka.exe")) {
+                Ok(()) => {
+                    let linked = reverse.join("vodka.exe");
+                    assert!(UpdateTarget { selected: &linked, ..target }.root().is_err());
+                }
+                Err(error) if error.raw_os_error() == Some(1314) => {}
+                Err(error) => panic!("creating reverse test symlink: {error}"),
+            }
+        }
+        fs::write(&alias, &runner).unwrap();
+        let custom = base.join("custom.exe");
+        fs::write(&custom, &runner).unwrap();
+        assert!(UpdateTarget { selected: &custom, ..target }.root().is_err());
+        // Rollback stays canonical-only.
+        assert!(UpdateTarget { rollback: true, ..target }.root().is_err());
+        assert_eq!(fs::read(&alias).unwrap(), runner);
+        assert!(!canonical.exists());
     }
 
     #[test]

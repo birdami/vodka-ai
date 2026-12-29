@@ -244,9 +244,13 @@ pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
 
 // A suffix alone does not prove this is a self-update artifact. The runner
 // also carries a build ID, so require the launcher's config filename as well.
-pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
+pub(super) fn has_launcher_config_marker(bytes: &[u8]) -> bool {
     const CONFIG: &[u8] = b"launcher-config.json";
-    build_stamp(bytes).is_ok() && bytes.windows(CONFIG.len()).any(|word| word == CONFIG)
+    bytes.windows(CONFIG.len()).any(|word| word == CONFIG)
+}
+
+pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
+    build_stamp(bytes).is_ok() && has_launcher_config_marker(bytes)
 }
 
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
