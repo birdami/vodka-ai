@@ -24,6 +24,7 @@
 pub mod callhook;
 mod console_insn;
 mod crash;
+mod kind_lookup_guard;
 mod parachute_guard;
 mod detour;
 pub mod ps5_rumble;
@@ -46,6 +47,7 @@ pub use crash::{
     before_a_crash_ends_it, locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
     report_unhandled_crashes, tell_about_memory,
 };
+pub use kind_lookup_guard::enable_kind_lookup_guard;
 pub use parachute_guard::enable_parachute_guard;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};

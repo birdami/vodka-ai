@@ -208,6 +208,11 @@ fn set_up() -> Result<Option<usize>, String> {
     unsafe { image.enter(libraries, || {}) }.map(Some).map_err(said)
 }
 
+/// Whether something that is on by itself was left on.
+fn stays_on(said: Option<&str>) -> bool {
+    !said.is_some_and(|said| ["0", "off", "false", "no"].iter().any(|off| said.trim().eq_ignore_ascii_case(off)))
+}
+
 /// What a crash leaves behind for whoever looks for its cause.
 fn crashes(at: &Folders, base: usize) {
     larp_loader::report_crashes();
@@ -216,6 +221,12 @@ fn crashes(at: &Folders, base: usize) {
         // (A mission in which the engine reads past the end of what a parachute has.)
         let on = larp_loader::enable_parachute_guard(title::BUILD, base);
         tracing::info!("the parachute mission's guard is {}", if on { "on" } else { "not for this program" });
+    }
+    // (A look-up on the title screen whose third table's answer the engine reads without a check. It acts on that one read alone, which would end
+    // the game, so it is on by itself.)
+    if stays_on(variable("LARP_KIND_LOOKUP_GUARD").as_deref()) {
+        let on = larp_loader::enable_kind_lookup_guard(title::BUILD, base);
+        tracing::info!("the title screen's look-up guard is {}", if on { "on (LARP_KIND_LOOKUP_GUARD=0: off)" } else { "not for this program" });
     }
     // An end the C library brings about (a library's own check that failed, an exception nobody took) passes every handler of crashes by.
     extern "C" fn aborted(_: i32) {
@@ -236,6 +247,12 @@ fn crashes(at: &Folders, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_off_word_turns_off_what_is_on_by_itself() {
+        assert!([None, Some("1"), Some("on"), Some("yes")].into_iter().all(stays_on));
+        assert!([Some("0"), Some(" 0 "), Some("OFF"), Some("false"), Some("no")].into_iter().all(|said| !stays_on(said)));
+    }
 
     #[test]
     fn an_error_is_said_with_its_causes() {
