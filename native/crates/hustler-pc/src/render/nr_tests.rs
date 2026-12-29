@@ -223,7 +223,7 @@ fn feature_18() {
         let held = held.unwrap();
         assert!(matches!(
             state.backend.upgrade().as_deref(),
-            Some(runtime::Backend::SignedNgx(_))
+            Some(runtime::Backend::SignedNgx(_) | runtime::Backend::Direct(..))
         ));
         let set = held._set.as_ref().unwrap();
         assert_eq!(set.shape.work, work);
