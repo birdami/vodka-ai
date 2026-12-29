@@ -41,44 +41,8 @@ jobs:
           node-version: '24'
       - name: Install pnpm
         run: npm install --global pnpm@11.21.0
-      # Another DXC version compiles different bytes, and the package check
-      # refuses them. Reuse the files of the last official release in this
-      # history. A copy of the project has no releases. The build compiles the
-      # programs edited since, with the DXC that made their pinned files.
       - name: Take the shader replacements of the last official release
-        run: |
-          $hub = 'https://git.gtahub.st/ClemEsBot1/vodka-continued'
-          git fetch --no-tags $hub '+refs/tags/vodka-continued-*:refs/tags/vodka-continued-*'
-          if ($LASTEXITCODE) { throw 'Could not get the release tags from GTA Hub' }
-          $tag = git describe --tags --abbrev=0 --match 'vodka-continued-*'
-          if ($LASTEXITCODE -or -not $tag) { throw 'No earlier release' }
-          $edited = @(git diff --name-only --no-renames $tag HEAD -- shaders)
-          if ($LASTEXITCODE) { throw "Could not compare shaders/ with $tag" }
-          if ($edited -notmatch '^shaders/replace/[0-9a-f]{16}\.\w+\.hlsl$') { throw "Not only single programs changed in shaders/ since $tag. Build this release locally." }
-          foreach ($file in 'vodka-continued-win64.zip', 'SHA256SUMS.txt') {
-            curl.exe -fsSL --retry 5 -o (Join-Path $env:RUNNER_TEMP $file) "$hub/releases/download/$tag/$file"
-            if ($LASTEXITCODE) { throw "Could not download $file of $tag" }
-          }
-          $zip = Join-Path $env:RUNNER_TEMP 'vodka-continued-win64.zip'
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          if (-not (Select-String -Quiet -SimpleMatch $hash (Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'))) { throw 'Wrong checksum' }
-          Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'last')
-          $from = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'last') -Recurse -Directory -Filter shader-replace | Select-Object -First 1
-          New-Item -ItemType Directory -Force target | Out-Null
-          Copy-Item $from.FullName target\shader-replace -Recurse
-          # The build compiles a file again only when its source is newer.
-          Get-ChildItem target\shader-replace -Recurse -File | ForEach-Object { $_.LastWriteTime = Get-Date }
-          if ($edited) {
-            foreach ($file in $edited) {
-              Get-ChildItem target\shader-replace -Recurse -File -Filter "$([IO.Path]::GetFileNameWithoutExtension($file)).dxil" | Remove-Item
-            }
-            $dxc = Join-Path $env:RUNNER_TEMP 'dxc.zip'
-            curl.exe -fsSL --retry 5 -o $dxc 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.9.2602.17/microsoft.direct3d.dxc.1.9.2602.17.nupkg'
-            if ($LASTEXITCODE) { throw 'Could not download DXC' }
-            if ((Get-FileHash $dxc -Algorithm SHA256).Hash -ne '95703ca504f1c42b8fc3f0d1c4a7fed56bae16299cf253d432bc90c24a86ae9a') { throw 'Wrong checksum of DXC' }
-            Expand-Archive $dxc (Join-Path $env:RUNNER_TEMP 'dxc')
-            "DXC=$(Join-Path $env:RUNNER_TEMP 'dxc\build\native\bin\x64\dxc.exe')" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          }
+        run: .\scripts\official-shaders.ps1
       - name: Build the package
         run: .\scripts\build-release.ps1 -SkipInstaller
       - uses: actions/upload-artifact@v4
