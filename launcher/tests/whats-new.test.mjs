@@ -80,6 +80,16 @@ test('a fix for Linux is only marked there, and damaged data shows the tags agai
   assert.equal(newsTag('frame_generation'), 'Updated')
 })
 
+test('an update to 1.1.4 tags what it added and changed, also where the older tag was cleared', () => {
+  const p = player({ 'vodka.news': JSON.stringify({ from: '', cleared: ['renderer@1.1.2'] }) })
+  p.start('1.1.4')
+  assert.deepEqual(['anti_lag', 'pathTracing', 'renderer', 'preset'].map(newsTag), ['New', 'New', 'Updated', 'Updated'])
+  const later = player()
+  later.start('1.1.3', true)
+  later.start('1.1.4')
+  assert.deepEqual(['anti_lag', 'pathTracing', 'renderer', 'preset'].map(newsTag), [undefined, 'New', 'Updated', 'Updated'])
+})
+
 test('every tag belongs to an option of the launcher', () => {
   const raw = Object.keys(news).filter(key => /_/.test(key)).map(key => ({ key, advanced: true }))
   const keys = new Set([...settingsSections(raw).flatMap(section => section.keys), ...launchFields.map(field => field.key)])
