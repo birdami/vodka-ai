@@ -481,11 +481,9 @@ fn launch_and_setup_resolve_the_same_shader_pack() {
     };
     let bundled = root.join("shader-replace");
     check(&config, &bundled);
+    // Players could not start the game after they deleted an older installation.
     config.paths.shader_replace = root.join("custom");
-    assert!(crate::pcsetup::resolve_shader_replace_dir(&config, root).is_none());
-    for kind in [Kind::Play, Kind::Shaders] {
-        assert!(prepare_command(&config, root, kind).is_err());
-    }
+    check(&config, &bundled);
     fs::create_dir(&config.paths.shader_replace).unwrap();
     check(&config, &config.paths.shader_replace);
     config.paths.shader_replace.clear();
@@ -598,6 +596,8 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                 let mut expected: BTreeMap<_, _> = MANAGED
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
+                    // Only Play online sets these two.
+                    .chain(["VODKA_PLAY_ONLINE", "SIXM_LAUNCH_JOIN"].map(|key| (key.to_owned(), None)))
                     .collect();
                 expected.extend(
                     set.into_iter()

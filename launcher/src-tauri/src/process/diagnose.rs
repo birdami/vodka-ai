@@ -39,12 +39,16 @@ fn child_records(text: &str, pid: u32, started: u64) -> impl Iterator<Item = &st
             if start != 0 && !text[..start].ends_with('\n') {
                 return None;
             }
-            let (header, body) = text[start + marker.len()..end].split_once('\n')?;
+            let entry = &text[start + marker.len()..end];
+            let (header, body) = entry.split_once('\n').unwrap_or((entry, ""));
             let (time, process) = header.trim_end().split_once(", process ")?;
             let process = process.parse::<u32>().ok()?;
             let time = time.parse::<u64>().ok()?;
+            // An interrupted append can leave just the header. It still ends
+            // the preceding record, but has no evidence to replace it with.
             end = start;
-            (process == pid && time >= started).then_some(body.trim())
+            let body = body.trim();
+            (process == pid && time >= started && !body.is_empty()).then_some(body)
         })
 }
 
@@ -166,8 +170,11 @@ pub(super) fn diagnose_exit(
             );
         }
     }
-    let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
+    // Native's starter ends with 1, whatever ended the game, and prints the game's own code.
+    let code = guest_code(&tail)
+        .or_else(|| (report.exit.code() == Some(1)).then_some(diagnostics.native_exit).flatten().map(|code| code as i32))
+        .or_else(|| report.exit.code());
     let startup = diagnostics.startup_error(kind, code, &tail);
     let mut crash = (kind == Kind::Play && !report.exit.success())
         .then(|| crash::classify(code, diagnostics, &tail, &stack, startup, vendor));
@@ -177,7 +184,7 @@ pub(super) fn diagnose_exit(
     // Use the same rule for the Play card and the launcher log, before
     // falling back to generic access violation or paging file advice.
     let message = match &crash {
-        Some(card) if matches!(card.id, "rtss-dlss-fg" | "native-mod" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
+        Some(card) if matches!(card.id, "rtss-dlss-fg" | "native-mod" | "gpu-wait" | "gpu-waited" | "device" | "watchdog" | "nvidia-driver") => {
             card.message()
         }
         // Keep the original diagnosis in launcher.log even when the UI offers recovery.
@@ -677,6 +684,43 @@ mod fidelityfx_tests {
 #[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn crash_record_keeps_the_fault_before_an_empty_record() {
+        let fault = "larp: unhandled exception 0xc0000005 at d3d12core.dll+0x42";
+        let log = format!(
+            "unix time 20, process 7\r\n{fault}\r\n\
+             unix time 21, process 7\r\n \t\r\n\
+             unix time 22, process 7\r\n"
+        );
+        let record = crash_record(&log, 7, 20).unwrap();
+        assert_eq!(record, fault);
+        assert_eq!(
+            primary_exception(0xc000_0409, &record),
+            Some((0xc000_0005, Some(("d3d12core.dll", 0x42))))
+        );
+        assert_eq!(crash_record(&log, 7, 21), None);
+    }
+
+    #[test]
+    fn crash_record_ends_at_a_complete_header_even_without_a_final_newline() {
+        let log = "unix time 20, process 7\nfault\nunix time 21, process 8";
+        assert_eq!(crash_record(log, 7, 20).as_deref(), Some("fault"));
+        assert_eq!(crash_record(log, 8, 20), None);
+        let malformed = "unix time 20, process 7\nfault\nunix time unknown";
+        assert_eq!(crash_record(malformed, 7, 20).as_deref(), Some("fault\nunix time unknown"));
+    }
+
+    #[test]
+    fn crash_record_respects_process_time_and_nonempty_boundaries() {
+        let log = "unix time 19, process 7\nold run\n\
+                   unix time 20, process 8\nother child\n\
+                   unix time 21, process 7\n";
+        assert_eq!(crash_record(log, 7, 22), None);
+        assert_eq!(crash_record(log, 8, 20).as_deref(), Some("other child"));
+        let log = format!("{log}first fault\nunix time 22, process 7\nsecond fault\n");
+        assert_eq!(crash_record(&log, 7, 20).as_deref(), Some("second fault"));
+    }
 
     #[test]
     fn a_gpu_failure_behind_a_linux_runner_keeps_its_code() {

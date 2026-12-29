@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Adapt ClemEsBot1's smooth lamp shadows (83340ca1, e4df26cc) to Native.
 // VODKA Continued, 2026-12-27. Forward desktop Stop to the early preparation wait.
 // VODKA Continued, 2026-12-26. Learned pipeline warmup inspired by Nyutt, Hustler PR 2 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/2 at 5bf114b3874421cdaf37449dabb40c0758f8686b
@@ -46,7 +47,7 @@ use super::pipelines::{Missing, Pipelines};
 use super::start::{Places, folder, kept, known};
 use super::{card, collect, created, driver, trial};
 use crate::panels::waiting::{self, Wish};
-use crate::system::{gone, roomy};
+use crate::system::{gone, log_beside, roomy};
 
 static PREPARED: OnceLock<LUID> = OnceLock::new();
 
@@ -77,7 +78,7 @@ const BETTERED: Duration = Duration::from_secs(30);
 /// When so many could not be written, there is no room on the disk, and the rest would be compiled for nothing.
 const LOST: u64 = 64;
 
-// ---- Whether there is anything to do -----------------------------------------------------------------------------------------------------
+// Whether there is anything to do
 
 /// What says that nothing is missing: for which card, driver and Direct3D, programs and lists that was so.
 struct Ready {
@@ -103,6 +104,13 @@ impl Ready {
         });
         let of = kin::word(compiled::name(of, &fading_in(folder).to_le_bytes()));
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
+    }
+
+    // Recheck only the affected program on a setting change. Driver blobs
+    // for both variants retain their own DXIL and root-signature keys.
+    fn with_shadows(mut self, on: bool) -> Self {
+        self.of = compiled::name(self.of, &[u8::from(on)]);
+        self
     }
 
     /// A learned list grows during play. Only opt-in starts include its contents
@@ -175,7 +183,7 @@ impl Ready {
     }
 }
 
-// ---- What the two processes tell each other ----------------------------------------------------------------------------------------------
+// What the two processes tell each other
 
 /// How far it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -300,7 +308,7 @@ impl Drop for Shared {
     }
 }
 
-// ---- The game's side ---------------------------------------------------------------------------------------------------------------------
+// The game's side
 
 /// Whether anything is compiled before play.
 pub(super) fn looks() -> bool {
@@ -340,7 +348,8 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
         let Some(dir) = program.parent() else { return };
         files.push(dir.join(r"D3D12\D3D12Core.dll"));
     }
-    let mut ready = Ready::new(&folder, &program, head, &files);
+    let shadows = crate::settings::smooth_shadows();
+    let mut ready = Ready::new(&folder, &program, head, &files).with_shadows(shadows);
     if std::env::var("VODKA_NATIVE_WARMUP_LEARNED").as_deref() == Ok("1") {
         // The existing worker already processes this list, including quad variants.
         ready = ready.with_learned(&own_list(places));
@@ -394,6 +403,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
     };
     let mut other = Command::new(&program);
     other.env(COMPILES, "1");
+    other.env("LARP_SHADOW_SMOOTHING", if shadows { "on" } else { "off" });
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match came {
@@ -462,6 +472,10 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
+    match log_beside("pipelines") {
+        Some(log) => other.env("LARP_LOG_FILE", log),
+        None => other.env_remove("LARP_LOG_FILE"),
+    };
     let mut other = other.spawn().map_err(|e| format!("another process: {e}"))?;
     let ((mut heard, mut last), mut stopped) = ((Instant::now(), Far::default()), None::<Instant>);
     let ended = loop {
@@ -521,7 +535,7 @@ impl Speed {
     }
 }
 
-// ---- The other process -------------------------------------------------------------------------------------------------------------------
+// The other process
 
 /// Whether this process only compiles, and on how many threads.
 pub fn only_compiles() -> Option<usize> {

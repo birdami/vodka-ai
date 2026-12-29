@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Show both the effective limit and Windows budget in the overlays.
 // VODKA Continued, 2026-12-27. Apply the desktop startup restriction before device setup.
 // VODKA Continued, 2026-12-27. Native performance advisor (main f71bf6b6).
 // VODKA Continued, 2026-12-27. Log which DRED settings the native renderer requested.
@@ -136,6 +137,19 @@ pub(super) fn is_done_with(since: Instant) -> bool {
     short() || since.elapsed() >= KEPT
 }
 
+#[cfg(test)]
+static HEAP_PRIORITIES: Mutex<BTreeMap<usize, (D3D12_RESIDENCY_PRIORITY, u64)>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(super) fn clear_priorities() {
+    HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+#[cfg(test)]
+pub(super) fn heap_priority(heap: &ID3D12Heap) -> Option<(D3D12_RESIDENCY_PRIORITY, u64)> {
+    HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner).get(&(heap.as_raw() as usize)).copied()
+}
+
 /// When the card's memory is short, ask Windows to put away the textures of the files first. The textures drawn to and the heaps of the space come
 /// above ordinary textures, and the fields above them all. A placed texture counts with its heap.
 pub(super) fn priority(device: &ID3D12Device, memory: &ID3D12Pageable, how: D3D12_RESIDENCY_PRIORITY) {
@@ -145,6 +159,25 @@ pub(super) fn priority(device: &ID3D12Device, memory: &ID3D12Pageable, how: D3D1
     #[cfg(test)]
     if _set.is_ok() {
         PRIORITIES.with_borrow_mut(|all| all.push(how));
+        let mut by_heap = HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = memory.as_raw() as usize;
+        let count = by_heap.get(&key).map_or(0, |&(_, n)| n) + 1;
+        by_heap.insert(key, (how, count));
+    }
+}
+
+/// Active card memory kept above ordinary file textures (`HIGH`), or above render targets too (`MAXIMUM` when `above` holds).
+pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
+    let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        priority(device, &pageable, how);
+    }
+}
+
+/// An empty heap kept only in reserve yields to live textures and active heaps when local memory is short.
+pub(super) fn idle(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        priority(device, &pageable, D3D12_RESIDENCY_PRIORITY_LOW);
     }
 }
 
@@ -162,6 +195,18 @@ pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
 
 /// What this process has of one kind of memory, and what Windows gives it.
 fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
+    let [used, budget] = queried_memory(kind)?;
+    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { pretended(budget) } else { budget };
+    Some([used, room])
+}
+
+/// One DXGI reading, with the live limit reported separately from Windows' own budget.
+pub(crate) fn hud_memory() -> Option<[u64; 3]> {
+    let [used, budget] = queried_memory(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    Some([used, local_budget(pretended(budget)), budget])
+}
+
+fn queried_memory(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let device = &get()?.device;
     // SAFETY: plain creations and questions.
@@ -172,8 +217,7 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: as above.
     unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
-    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { pretended(said.Budget) } else { said.Budget };
-    Some([said.CurrentUsage, room])
+    Some([said.CurrentUsage, said.Budget])
 }
 
 /// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.

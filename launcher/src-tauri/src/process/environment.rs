@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-28. Match skuza-oss's XeSS startup overrides (8c65543e) in Native.
+// VODKA Continued, 2026-12-28. Pass skuzadev's separate SR and RR choices (01a10509) to both Native play commands.
+// VODKA Continued, 2026-12-28. Forward the controller output choices to separate Native play.
 use super::*;
 
 pub(super) const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
@@ -203,6 +206,37 @@ pub(super) fn build(
     )
 }
 
+pub(super) fn dlss_presets(child: &mut Command, launch: &config::LaunchOptions) {
+    // Keep both hints for F10 toggles and frames where RR falls back to SR.
+    // The desktop encodes Auto as "auto" for RR and "default" for SR.
+    if launch.rr_preset != "auto" {
+        child.env("LARP_RR_PRESET", &launch.rr_preset);
+    }
+    if launch.dlss_preset != DEFAULT {
+        child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
+    }
+}
+
+pub(super) fn dualsense_output(child: &mut Command, launch: &config::LaunchOptions) {
+    // DualSense: left unset when on, so they turn on only while a PlayStation
+    // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
+    if !launch.ds_triggers {
+        child.env("LARP_DS_TRIGGERS", "0");
+    }
+    if !launch.ds_haptics {
+        child.env("LARP_DS_HAPTICS", "0");
+    }
+    if matches!(
+        launch.ds_trigger_strength.as_str(),
+        "strong" | "medium" | "weak" | "off"
+    ) {
+        child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
+    }
+    if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
+        child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
+    }
+}
+
 fn set_custom_env(child: &mut Command, launch: &config::LaunchOptions) -> Result<()> {
     child.envs(config::custom_env(&launch.custom_env)?);
     Ok(())
@@ -274,6 +308,7 @@ fn build_for_adapter(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
+    crate::mods::fastermp::prepare(config, &mut child);
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -281,7 +316,6 @@ fn build_for_adapter(
     #[cfg(windows)]
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
 
     // Both run and prepare-shaders open this subdirectory. A valid cache
     // root can still contain a file or an inaccessible folder named shaders.
@@ -421,7 +455,10 @@ fn build_for_adapter(
         Values::new()
     };
     let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
+    // Windows clears inherited managed keys. Native reads this profile
+    // directly, so deriving a second LARP_XESS_FG would pin live F10 edits.
     if kind == Kind::Play
+        && !(cfg!(windows) && launch.renderer == "native")
         && let Some(rate) = choice.xess
     {
         child.env("LARP_XESS_FG", rate.to_string());
@@ -540,14 +577,7 @@ fn build_for_adapter(
         return Ok(child);
     }
 
-    // Keep both hints for F10 toggles and frames where RR falls back to SR.
-    // Auto leaves the runtime's driver-aware choice intact. "default" asks NGX.
-    if launch.rr_preset != "auto" {
-        child.env("LARP_RR_PRESET", &launch.rr_preset);
-    }
-    if launch.dlss_preset != DEFAULT {
-        child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
-    }
+    dlss_presets(&mut child, launch);
     let owned = [
         (launch.ultimate_edition, "9PN4LLBR8RCH"),
         (launch.vice_city_pack, "9PLVSSH8849X"),
@@ -610,23 +640,7 @@ fn build_for_adapter(
     } else {
         child.env_remove("LARP_RAIN_FIX");
     }
-    // DualSense: left unset when on, so they turn on only while a PlayStation
-    // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
-    if !launch.ds_triggers {
-        child.env("LARP_DS_TRIGGERS", "0");
-    }
-    if !launch.ds_haptics {
-        child.env("LARP_DS_HAPTICS", "0");
-    }
-    if matches!(
-        launch.ds_trigger_strength.as_str(),
-        "strong" | "medium" | "weak" | "off"
-    ) {
-        child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
-    }
-    if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
-        child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
-    }
+    dualsense_output(&mut child, launch);
     if let Some(mb) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", mb.to_string());
     }

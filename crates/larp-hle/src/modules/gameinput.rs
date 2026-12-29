@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Reuse skuzadev's controller speaker path (de3a1dfa, d958b287, 6dd7de21, a0bcfc07).
 //! `gameinput.dll`: input devices from the host. The title gets two: one
 //! gamepad and the keyboard, both connected from the start to the end.
 //!
@@ -48,6 +49,7 @@ mod seat;
 pub(crate) mod sticks;
 mod taps;
 mod touchpad;
+mod wheelpointer;
 pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 use remap::PadRemaps;
@@ -111,6 +113,8 @@ pub(crate) fn f10_open() -> bool {
 mod script;
 mod sdl;
 mod speaker;
+#[cfg(test)]
+use larp_game::settings as speaker_settings;
 mod stats;
 
 /// The documented errors.
@@ -3353,6 +3357,15 @@ fn sdl_allowed(value: Option<&str>) -> bool {
     !value.is_some_and(|value| {
         matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
     })
+}
+
+/// Asks early whether every USB and Bluetooth device answers, which SDL's start
+/// depends on. To be called once the mods are loaded: they may bring a
+/// `dinput8.dll` of their own.
+pub fn ask_devices_early() {
+    if sdl_allowed(std::env::var_os("LARP_SDL").as_deref().map(|value| value.to_string_lossy()).as_deref()) {
+        sdl::ask_early();
+    }
 }
 
 // Auto can need the base movie before GameInputCreate. Share the SDL

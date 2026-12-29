@@ -23,6 +23,7 @@ mod runtimes;
 mod save_import;
 mod settings;
 mod shortcut;
+mod transfer;
 mod updater;
 mod window_state;
 
@@ -531,10 +532,12 @@ async fn play_native(
 async fn start_process(
     app: AppHandle,
     state: State<'_, Launcher>,
-    config: Config,
+    mut config: Config,
     kind: process::Kind,
     changes: Values,
+    online: bool,
 ) -> Reply<()> {
+    config.online = online && kind == process::Kind::Play;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || launch_process(app, &state, Some(config), kind, changes))
         .await.map_err(|e| e.to_string())?
@@ -992,6 +995,35 @@ async fn set_quit_game(state: State<'_, Launcher>, config: Config, enabled: bool
         .map_err(|error| error.to_string())?
 }
 
+// Downloads the mod if it is not there yet.
+#[tauri::command]
+async fn install_faster_mp(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || change_mod(&state, || mods::fastermp::install(&config)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn multiplayer_name() -> Option<String> {
+    mods::fastermp::name()
+}
+
+#[tauri::command]
+fn set_multiplayer_name(name: String) -> Reply<()> {
+    reply(mods::fastermp::set_name(&name))
+}
+
+#[tauri::command]
+async fn multiplayer_servers() -> Reply<Vec<mods::fastermp::Server>> {
+    async_runtime::spawn_blocking(|| reply(mods::fastermp::servers())).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn join_at_start(server: Option<mods::fastermp::Choice>) -> Reply<()> {
+    reply(mods::fastermp::join_at_start(server.as_ref()))
+}
+
 #[tauri::command]
 fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) -> Reply<()> {
     let dir = {
@@ -1207,6 +1239,11 @@ fn main() {
             toggle_vise,
             toggle_vise_item,
             set_quit_game,
+            install_faster_mp,
+            multiplayer_name,
+            set_multiplayer_name,
+            multiplayer_servers,
+            join_at_start,
             mods::updates::link_mod,
             mods::updates::check_mod_update,
             open_link,
@@ -1328,7 +1365,7 @@ async fn start_benchmark(
         let cancel = state.benchmark.reset();
         state.benchmark.active.store(true, Ordering::Release);
         let _active = ActiveBenchmark(&state.benchmark);
-        reply(benchmark::run(&state.base, &config, &request, &cancel))
+        reply(benchmark::run(&state.base, &config, &request, &state.benchmark, &cancel))
     })
     .await
     .map_err(|error| error.to_string())?

@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-28. Report Sinkleberg's FSR and XeSS generators (#440) alongside DLSS-G in F10.
+// VODKA Continued, 2026-12-28. Allow higher DLSS-G rates only within Streamline's reported limit.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Check frame generation in a focused test window.
 // VODKA Continued, 2026-12-26. Apply frame generation Off at present.
@@ -90,6 +92,8 @@ fn matches_output(requested: u32, accepted: u32, shown: u32) -> bool {
 
 #[test]
 fn generation_requires_the_accepted_extra_frames() {
+    assert!(matches_output(5, 5, 6));
+    assert!(!matches_output(5, 4, 6));
     assert!(matches_output(2, 2, 3));
     assert!(matches_output(2, 1, 2));
     assert!(!matches_output(2, 0, 1));
@@ -127,9 +131,19 @@ extern "system" fn begins(token: u64) -> u64 {
 #[test]
 #[ignore = "keep the test window focused, requires LARP_PC_STREAMLINE=1 and NVIDIA's files"]
 fn the_window_shows_more_frames_than_there_are() {
+    check_generated_output(2, false);
+}
+
+#[test]
+#[ignore = "run separately on a focused RTX 50 display with the 6x Streamline runtime"]
+fn the_window_sustains_six_on_a_capable_runtime() {
+    check_generated_output(5, true);
+}
+
+fn check_generated_output(extra: u32, require_six: bool) {
     let _card_test = crate::d3d::tests::one_at_a_time();
     crate::render::dlss::tests::simulate_dlss(true);
-    streamline::generate(Some(2.0));
+    streamline::generate(Some(f64::from(extra)));
     card::make().unwrap();
     assert!(framegen::on(), "{:?}", streamline::offered());
     let c = card::get().unwrap();
@@ -149,6 +163,7 @@ fn the_window_shows_more_frames_than_there_are() {
     reflex::POSTS.store(begins as *const () as usize, Release);
     let began = Instant::now();
     let mut n = 0;
+    let mut stable = 0u64;
     while began.elapsed() < Duration::from_secs(6) {
         assert!(popup.focused(), "frame generation test window lost focus");
         n += 1;
@@ -179,8 +194,19 @@ fn the_window_shows_more_frames_than_there_are() {
         };
         framegen::went(*framegen::recorded(copies.unwrap(), said));
         let planes = [plane(&scene, 0), plane(&over, 0)];
+        let before = streamline::sampled_presents();
         // SAFETY: pictures of the test's, there for the call.
         unsafe { screen.show(2, planes.as_ptr()) };
+        if require_six && began.elapsed() >= Duration::from_secs(3) {
+            assert_eq!(streamline::sampled_presents(), before + 1, "missing fresh present sample");
+            assert_eq!(streamline::generating(), 5);
+            assert_eq!(streamline::shown_each(), 6);
+            stable += 1;
+        }
+    }
+    if require_six {
+        assert!(stable >= 30, "too few consecutive 6x presents: {stable}");
+        println!("{stable} base frames and {} reported presents after warm-up", stable * 6);
     }
     println!("{n} frames in {:.1} s\n{}\n{}\n{}", began.elapsed().as_secs_f64(), framegen::line().unwrap(), reflex::line().unwrap(), screen.line());
     // SAFETY: a plain query.
@@ -294,8 +320,12 @@ fn fsr_framegen_gpu_readback() {
     let mut state = lock(&screen.0);
     let planes = [plane(&0x100, 0), plane(&0x200, 0)];
     for n in 0..2 {
-        state.show_with(&planes, Some(Generator::Fsr), Some(scene.next(&gpu, n)), false).unwrap();
+        state.show_with(&planes, Some(Generator::Fsr), Some(scene.next(&gpu, n)), Owner::Plain).unwrap();
         assert_eq!(framegen::shown_for_one(), (n > 0).then_some(2.0));
+        let last = framegen::last_output().unwrap();
+        assert_eq!(last.name, "FSR");
+        let g = last.frames;
+        assert_eq!((g.limit, g.accepted, g.shown), (2, 2, n + 1));
     }
     let window = state.chain.as_ref().unwrap().window;
     state.air.settle(&gpu.queue).unwrap();
@@ -321,10 +351,24 @@ fn fsr_framegen_gpu_readback() {
     assert_eq!(eight(at(&shots[1], 40, 40)), [0, 255, 0]);
     assert_eq!(eight(at(&shots[1], 605, 500)), [0; 3], "capture was not the real frame");
     drop(shots);
+    // Drop a present while the context is primed. Even without a camera
+    // reset, the first picture after the gap cannot interpolate across it.
+    drop(state);
+    // SAFETY: zero planes means the engine supplies no array.
+    unsafe { screen.show(0, std::ptr::null()) };
+    assert_eq!(framegen::last_output(), Some(framegen::Output::NONE));
+    let mut state = lock(&screen.0);
+    for (n, expected) in [(2, 1), (3, 2)] {
+        state.show_with(&planes[..1], Some(Generator::Fsr), Some(scene.next(&gpu, n)), Owner::Plain).unwrap();
+        let sample = framegen::last_output().unwrap();
+        assert_eq!(sample.name, "FSR");
+        assert_eq!((sample.frames.accepted, sample.frames.shown), (2, expected));
+    }
     // A menu cuts history. Both the first frame back and a reset show just one picture.
-    state.show_with(&planes, Some(Generator::Fsr), None, false).unwrap();
-    for (n, shown) in [(2, None), (3, Some(2.0)), (0, None)] {
-        state.show_with(&planes[..1], Some(Generator::Fsr), Some(scene.next(&gpu, n)), false).unwrap();
+    state.show_with(&planes, Some(Generator::Fsr), None, Owner::Plain).unwrap();
+    assert_eq!(framegen::last_output(), Some(framegen::Output::NONE));
+    for (n, shown) in [(4, None), (5, Some(2.0)), (0, None)] {
+        state.show_with(&planes[..1], Some(Generator::Fsr), Some(scene.next(&gpu, n)), Owner::Plain).unwrap();
         assert_eq!(framegen::shown_for_one(), shown);
     }
     drop(state);
@@ -350,18 +394,27 @@ fn xess_framegen_gpu_readback() {
     let planes = [plane(&0x100, 0), plane(&0x200, 0)];
     // First switch a plain, already presenting chain to Intel's proxy.
     let first = scene.next(&gpu, 0);
-    state.show_with(&planes, None, Some(first), false).unwrap();
+    state.show_with(&planes, None, Some(first), Owner::Plain).unwrap();
     let mut generated = [false; 3];
     for n in 0..17 {
         let off = n == 5;
         let menu = n == 11;
         let inputs = (!menu).then(|| scene.next(&gpu, n));
         let generator = (!off).then_some(Generator::Xess(3));
-        state.show_with(&planes[..1 + n as usize % 2], generator, inputs, true).unwrap();
+        state.show_with(&planes[..1 + n as usize % 2], generator, inputs, Owner::Intel).unwrap();
         let x = state.chain.as_ref().unwrap().intel.as_ref().expect("real XeFG proxy");
         if n == 0 { println!("XeSS FG offered {}x", x.offered); }
         if !name.contains("Intel") { assert_eq!(x.offered, 2); }
         assert_eq!(x.enabled, !off && !menu);
+        let last = framegen::last_output().unwrap();
+        if x.enabled {
+            assert_eq!(last.name, "XeSS");
+            assert_eq!(last.frames.limit, x.offered);
+            assert_eq!(last.frames.accepted, x.offered.min(4));
+            assert_eq!(last.frames.shown.max(1), framegen::shown_for_one().unwrap_or(1.0) as u32);
+        } else {
+            assert_eq!(last, framegen::Output::NONE);
+        }
         if off || menu {
             assert_eq!(framegen::shown_for_one(), None);
         } else if let Some(each) = framegen::shown_for_one() {
@@ -373,16 +426,18 @@ fn xess_framegen_gpu_readback() {
     let chain = state.chain.as_mut().unwrap();
     let window = chain.window;
     chain.change(&gpu.device, RENDER, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    assert_eq!(framegen::last_output(), Some(framegen::Output::NONE));
     assert_eq!(chain.targets.len(), BUFFERS as usize);
     for n in 17..21 {
-        state.show_with(&planes, Some(Generator::Xess(1)), Some(scene.next(&gpu, n)), true).unwrap();
+        state.show_with(&planes, Some(Generator::Xess(1)), Some(scene.next(&gpu, n)), Owner::Intel).unwrap();
     }
     assert_eq!(framegen::shown_for_one(), Some(2.0), "resized chain did not resume");
     let mut invalid = scene.next(&gpu, 21);
     invalid = framegen::Inputs::synthetic(invalid.copies, framegen::Said { fov: f32::NAN, ..invalid.said });
-    state.show_with(&planes, Some(Generator::Xess(1)), Some(invalid), true).unwrap();
+    state.show_with(&planes, Some(Generator::Xess(1)), Some(invalid), Owner::Intel).unwrap();
     assert!(!state.chain.as_ref().unwrap().intel.as_ref().unwrap().enabled);
-    state.show_with(&planes, None, None, false).unwrap();
+    assert_eq!(framegen::last_output(), Some(framegen::Output::NONE));
+    state.show_with(&planes, None, None, Owner::Plain).unwrap();
     assert!(!xefg::presents());
     assert_eq!(generated, [true; 3], "generation before and after off and menu");
     drop(state);
@@ -390,4 +445,233 @@ fn xess_framegen_gpu_readback() {
     unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(window as _)).unwrap() };
     let complaints = gpu.complaints();
     assert!(complaints.is_empty(), "{complaints:?}");
+}
+
+#[test]
+fn fsr_framegen_keeps_hdr_colours_gpu_readback() {
+    if !fsrfg::there() {
+        return;
+    }
+    let _serial = crate::d3d::tests::one_at_a_time();
+    let gpu = Gpu::get().expect("D3D12");
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            hdr::enable(false);
+            hdr::set_white(None);
+        }
+    }
+    let _reset = Reset;
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let mut scene = Scene::new(&gpu, &textures);
+    let every = Every::default();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures, Box::new(every.clone()), hidden, |_| Vec::new()).unwrap();
+    // A picture made for a screen in HDR goes in as it is, an ordinary one (a menu) is brought there once, not twice.
+    for (colours, on) in [(BRIGHT, true), (0, true), (BRIGHT, false), (0, false)] {
+        hdr::enable(on);
+        hdr::set_white(Some(200.0));
+        let mut state = lock(&screen.0);
+        for n in 0..3 {
+            state.show_with(&[plane(&0x100, colours)], Some(Generator::Fsr), Some(scene.next(&gpu, n)), Owner::Plain).unwrap();
+            assert_eq!(framegen::shown_for_one(), (n > 0).then_some(2.0));
+        }
+        state.air.settle(&gpu.queue).unwrap();
+        let output = lock(state.fsr.context.as_ref().unwrap()).last_output();
+        let white = state.chain.as_ref().unwrap().white;
+        drop(state);
+        let mut read = None;
+        // SAFETY: the present has finished sampling the interpolated output.
+        gpu.run(|list| unsafe {
+            framegen::turn(list, &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            read = Some(read_back(&gpu.device, list, &output).unwrap());
+            framegen::turn(list, &output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        });
+        let (data, desc) = read.unwrap();
+        let generated = Shot { size: OUTPUT, rows: mapped(&data).unwrap(), pitch: desc.RowPitch as usize, format: desc.Format, white };
+        let shots = lock(&every.0);
+        let real = shots.last().unwrap();
+        let colour = |s: &Shot| {
+            let texel = at(s, 720, 500);
+            if s.format == DXGI_FORMAT_R10G10B10A2_UNORM { ten(texel).map(|c| c as f32 / 1023.0) } else { eight(texel).map(|c| c as f32 / 255.0) }
+        };
+        let (is, want) = (colour(&generated), colour(real));
+        println!("bright picture {}, white {white}: generated {is:?}, real {want:?}", colours == BRIGHT);
+        assert_eq!(generated.format, real.format);
+        assert!((0..3).all(|i| (is[i] - want[i]).abs() < 0.03), "{is:?} for {want:?}");
+    }
+}
+
+/// AMD's swap chain, every step a run takes.
+#[test]
+fn fsr_swap_chain_gpu() {
+    if !fsrfg::there() {
+        println!("FSR FG skipped, runtime absent");
+        return;
+    }
+    let _serial = crate::d3d::tests::one_at_a_time();
+    let gpu = Gpu::get().expect("D3D12");
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let mut scene = Scene::new(&gpu, &textures);
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures, Box::new(Never), hidden, |_| Vec::new()).unwrap();
+    let mut state = lock(&screen.0);
+    let planes = [plane(&0x100, 0), plane(&0x200, 0)];
+    // A window that already shows pictures changes over.
+    state.show_with(&planes, None, None, Owner::Plain).unwrap();
+    let mut n = 0;
+    for (on, menu, resize) in [(true, false, true), (true, true, false), (true, false, false), (false, false, false), (true, false, false)] {
+        let mut most = 0.0f32;
+        let mut before = 0;
+        // SAFETY: a plain query of a live chain.
+        let presents = |state: &State| unsafe { state.chain.as_ref().unwrap().swap.GetLastPresentCount() }.unwrap_or(0);
+        for i in 0..40 {
+            let inputs = (!menu).then(|| scene.next(&gpu, n));
+            let generator = on.then_some(Generator::Fsr);
+            state.show_with(&planes[..1 + n as usize % 2], generator, inputs, Owner::Amd).unwrap();
+            assert!(state.chain.as_ref().unwrap().amd.is_some(), "AMD's swap chain");
+            if i == 0 { before = presents(&state); }
+            most = most.max(framegen::shown_for_one().unwrap_or(1.0));
+            std::thread::sleep(Duration::from_millis(15));
+            n += 1;
+        }
+        println!("on {on}, menu {menu}: {most} shown for one; {} presents for 39", presents(&state) - before);
+        assert_eq!(most, if on && !menu { 2.0 } else { 1.0 });
+        if resize {
+            state.air.settle(&gpu.queue).unwrap();
+            state.chain.as_mut().unwrap().change(&gpu.device, RENDER, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+        }
+    }
+    // A screen in HDR: another format of the same chain, whose numbers are read as PQ.
+    hdr::enable(true);
+    for _ in 0..20 {
+        let inputs = Some(scene.next(&gpu, n));
+        state.show_with(&[plane(&0x100, BRIGHT)], Some(Generator::Fsr), inputs, Owner::Amd).unwrap();
+        n += 1;
+    }
+    let chain = state.chain.as_ref().unwrap();
+    println!("in HDR: white {}, {:?} shown for one", chain.white, framegen::shown_for_one());
+    assert_eq!((chain.format, framegen::shown_for_one()), (DXGI_FORMAT_R10G10B10A2_UNORM, Some(2.0)));
+    hdr::enable(false);
+    let window = state.chain.as_ref().unwrap().window;
+    state.show_with(&planes, None, None, Owner::Plain).unwrap();
+    assert!(!fsrfg::swap::presents());
+    drop(state);
+    drop(screen);
+    // SAFETY: plain queries, and this test's own window.
+    unsafe {
+        gpu.device.GetDeviceRemovedReason().unwrap();
+        windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(window as _)).unwrap();
+    }
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{complaints:?}");
+}
+
+/// A pause the runtime refuses is asked for again, and nothing its presents may still read goes before it says that they are over.
+#[test]
+fn fsr_swap_chain_keeps_what_it_could_not_wait_for_gpu() {
+    use fsrfg::swap::faults::{PAUSE, WAIT};
+    if !fsrfg::there() {
+        println!("FSR FG skipped, runtime absent");
+        return;
+    }
+    let _serial = crate::d3d::tests::one_at_a_time();
+    let gpu = Gpu::get().expect("D3D12");
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let mut scene = Scene::new(&gpu, &textures);
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures, Box::new(Never), hidden, |_| Vec::new()).unwrap();
+    let mut state = lock(&screen.0);
+    let planes = [plane(&0x100, 0)];
+    let mut n = 0;
+    let mut show = |state: &mut State, on: bool, owner: Owner| {
+        n += 1;
+        let inputs = Some(scene.next(&gpu, n));
+        state.show_with(&planes, on.then_some(Generator::Fsr), inputs, owner)
+    };
+    fn amd(state: &mut State) -> &mut fsrfg::swap::Running {
+        state.chain.as_mut().unwrap().amd.as_mut().unwrap()
+    }
+    for _ in 0..5 { show(&mut state, true, Owner::Amd).unwrap(); }
+    let held = amd(&mut state).holds();
+    assert!(held.0 && held.1 > 0 && amd(&mut state).enabled);
+    amd(&mut state).can_fail();
+
+    PAUSE.store(true, Relaxed);
+    for _ in 0..3 {
+        show(&mut state, false, Owner::Amd).unwrap();
+        assert!(amd(&mut state).enabled, "a refused pause is no pause");
+    }
+    // Neither another size nor another owner of the window may take anything from it now.
+    state.air.settle(&gpu.queue).unwrap();
+    let size = state.chain.as_ref().unwrap().size;
+    for fault in [&PAUSE, &WAIT] {
+        PAUSE.store(false, Relaxed);
+        fault.store(true, Relaxed);
+        let chain = state.chain.as_mut().unwrap();
+        assert!(chain.change(&gpu.device, RENDER, DXGI_FORMAT_R8G8B8A8_UNORM).is_err());
+        assert_eq!((chain.size, chain.targets.len()), (size, BUFFERS as usize));
+        assert_eq!(amd(&mut state).holds(), held);
+        assert!(show(&mut state, false, Owner::Plain).is_err());
+        assert_eq!(amd(&mut state).holds(), held);
+        assert!(fsrfg::swap::presents());
+    }
+    // The window goes on showing pictures, and generates again.
+    for _ in 0..5 { show(&mut state, true, Owner::Amd).unwrap(); }
+    assert_eq!(framegen::shown_for_one(), Some(2.0));
+
+    WAIT.store(false, Relaxed);
+    show(&mut state, false, Owner::Amd).unwrap();
+    assert!(!amd(&mut state).enabled);
+    state.air.settle(&gpu.queue).unwrap();
+    state.chain.as_mut().unwrap().change(&gpu.device, RENDER, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
+    assert_eq!(amd(&mut state).holds(), (false, 0));
+    show(&mut state, true, Owner::Amd).unwrap();
+    let window = state.chain.as_ref().unwrap().window;
+    show(&mut state, false, Owner::Plain).unwrap();
+    assert!(!fsrfg::swap::presents());
+    drop(state);
+    drop(screen);
+    // SAFETY: plain queries, and this test's own window.
+    unsafe {
+        gpu.device.GetDeviceRemovedReason().unwrap();
+        windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(window as _)).unwrap();
+    }
+    let complaints = gpu.complaints();
+    assert!(complaints.is_empty(), "{complaints:?}");
+}
+
+/// Between two frames the engine waits for the present. By hand that holds it for half a frame, AMD's swap chain shows both on a thread of its own.
+#[test]
+fn fsr_swap_chain_does_not_hold_the_present_gpu() {
+    if !fsrfg::there() {
+        println!("FSR FG skipped, runtime absent");
+        return;
+    }
+    let _serial = crate::d3d::tests::one_at_a_time();
+    let gpu = Gpu::get().expect("D3D12");
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let mut scene = Scene::new(&gpu, &textures);
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures, Box::new(Never), hidden, |_| Vec::new()).unwrap();
+    let mut state = lock(&screen.0);
+    let took = [Owner::Plain, Owner::Amd].map(|owner| {
+        let mut all: Vec<Duration> = (0..60)
+            .map(|n| {
+                let inputs = scene.next(&gpu, n);
+                std::thread::sleep(Duration::from_millis(17));
+                let began = Instant::now();
+                state.show_with(&[plane(&0x100, 0)], Some(Generator::Fsr), Some(inputs), owner).unwrap();
+                began.elapsed()
+            })
+            .collect();
+        assert_eq!(framegen::shown_for_one(), Some(2.0), "{owner:?}");
+        all.sort();
+        all[30].as_secs_f64() * 1e3
+    });
+    println!("a present holds for {:.2} ms by hand and {:.2} ms with AMD's swap chain", took[0], took[1]);
+    let window = state.chain.as_ref().unwrap().window;
+    state.show_with(&[plane(&0x100, 0)], None, None, Owner::Plain).unwrap();
+    drop(state);
+    drop(screen);
+    // SAFETY: this test's own window.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(window as _)).unwrap() };
+    // (By hand it is half of the 16.67 ms every frame here says it took.)
+    assert!(took[1] < took[0] / 2.0, "{took:?}");
 }

@@ -166,6 +166,7 @@ function detecting(tab, saved) {
   })
   if (tab === 'Play') app.updateQuickGraphics()
   else app.drawSettingsTabContent()
+  app.applyNativeDefault = async () => {}
   app.done = app.detectHardware()
   return app
 }

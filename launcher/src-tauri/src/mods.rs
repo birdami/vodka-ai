@@ -1,6 +1,8 @@
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's Native mod support from #446 (2b9d225b).
 //! Manage the core's two native search locations and VISE's independent loader.
 //! Only rename files discovered in a fresh scan. Never load a mod into the launcher.
 
+pub(crate) mod fastermp;
 pub(crate) mod profiles;
 pub(crate) mod quit_game;
 
@@ -27,6 +29,8 @@ pub struct ModList {
     pub vise: Option<Vise>,
     /// Not offered on Linux.
     pub quit_game: Option<quit_game::QuitGame>,
+    /// Not offered on Linux.
+    pub faster_mp: Option<fastermp::FasterMp>,
     pub no_mods: bool,
     pub warnings: Vec<String>,
     pub updates: HashMap<PathBuf, Option<updates::Source>>,
@@ -178,7 +182,7 @@ fn check_dir(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn runner(config: &Config) -> Result<&Path> {
+pub(crate) fn runner(config: &Config) -> Result<&Path> {
     let exe = &config.paths.larp_exe;
     let dir = exe.parent().context("Choose the VODKA core in Settings → Launcher → Folders first.")?;
     ensure!(
@@ -502,7 +506,7 @@ fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn verify_proxy(dir: &Path, path: &Path) -> Result<()> {
+fn verify_proxy(dir: &Path, path: &Path) -> Result<String> {
     // The Windows installer only tracks names, which outlive a replacement DLL.
     // Identify the actual adapter via its bootstrap export lookup and environment
     // flag (VISE adapters/xinput1_4/proxy.cpp), without executing it.
@@ -562,10 +566,15 @@ fn verify_proxy(dir: &Path, path: &Path) -> Result<()> {
             "VISE proxy differs from {file}"
         );
     }
-    Ok(())
+    // Hash the exact bytes that passed identification and manifest checks.
+    Ok(format!("{:X}", Sha256::digest(&bytes)))
 }
 
 fn proxy(dir: &Path) -> Result<PathBuf> {
+    verified_proxy(dir).map(|(path, _)| path)
+}
+
+fn verified_proxy(dir: &Path) -> Result<(PathBuf, String)> {
     let mut found = None;
     for name in [PROXY, PROXY_OFF, PROXY_DISABLED] {
         let path = dir.join(name);
@@ -578,17 +587,26 @@ fn proxy(dir: &Path) -> Result<PathBuf> {
         }
     }
     let path = found.context("VISE proxy is missing")?;
-    verify_proxy(dir, &path)?;
-    Ok(path)
+    let identity = verify_proxy(dir, &path)?;
+    Ok((path, identity))
 }
 
 /// Native play runs outside the installation, so its process cannot
 /// discover this adapter beside the executable. Permit only the active,
 /// verified VISE proxy, never another local XInput replacement.
 #[cfg(any(windows, test))]
-pub(crate) fn native_vise_enabled(dir: &Path) -> bool {
-    metadata(&dir.join("vise_core.dll")).is_ok_and(|m| m.is_some_and(|m| m.is_file()))
-        && proxy(dir).is_ok_and(|path| path == dir.join(PROXY))
+pub(crate) fn native_vise_identity(dir: &Path) -> Option<String> {
+    let core = dir.join("vise_core.dll");
+    if !metadata(&core).ok()??.is_file() {
+        return None;
+    }
+    let (path, proxy_hash) = verified_proxy(dir).ok()?;
+    if path != dir.join(PROXY) {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    io::copy(&mut fs::File::open(core).ok()?, &mut hasher).ok()?;
+    Some(format!("{proxy_hash}:{:X}", hasher.finalize()))
 }
 
 fn vise_root(config: &Config) -> Result<Option<&Path>> {
@@ -813,6 +831,10 @@ fn vise(config: &Config, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
     }))
 }
 
+pub(crate) fn inherited_mod_opt_out() -> bool {
+    env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1")
+}
+
 pub fn list(config: &Config) -> ModList {
     let mut warnings = Vec::new();
     let folders = native_folders(config, extra_dir(config), &mut warnings);
@@ -827,12 +849,13 @@ pub fn list(config: &Config) -> ModList {
     };
     ModList {
         folders,
-        mods,
+        faster_mp: fastermp::status(&mods),
+        mods: mods.into_iter().filter(|m| !fastermp::owns(&m.name)).collect(),
         quit_game: quit_game::status(vise.as_ref()),
         vise,
         warnings,
         updates: HashMap::new(),
-        no_mods: env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1"),
+        no_mods: inherited_mod_opt_out(),
     }
 }
 
@@ -1060,15 +1083,18 @@ mod tests {
     #[test]
     fn native_play_only_uses_the_verified_active_adapter() {
         let f = Fixture::new();
-        assert!(!native_vise_enabled(&f.root));
+        assert!(native_vise_identity(&f.root).is_none());
         f.install_vise();
-        assert!(native_vise_enabled(&f.root));
+        let identity = native_vise_identity(&f.root).unwrap();
+        assert_eq!(identity.len(), 129);
+        fs::write(f.root.join("vise_core.dll"), b"replacement").unwrap();
+        assert_ne!(native_vise_identity(&f.root).unwrap(), identity);
         fs::rename(f.root.join(PROXY), f.root.join(PROXY_OFF)).unwrap();
-        assert!(!native_vise_enabled(&f.root));
+        assert!(native_vise_identity(&f.root).is_none());
         fs::write(f.root.join(PROXY), b"MZ other adapter").unwrap();
-        assert!(!native_vise_enabled(&f.root));
+        assert!(native_vise_identity(&f.root).is_none());
         fs::remove_file(f.root.join(PROXY_OFF)).unwrap();
-        assert!(!native_vise_enabled(&f.root));
+        assert!(native_vise_identity(&f.root).is_none());
     }
 
     #[test]
