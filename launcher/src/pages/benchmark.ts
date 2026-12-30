@@ -137,10 +137,11 @@ function blockers(): Blocker[] {
   // What a running preparation is about to make is not asked for.
   if (state.process?.active && state.process.kind === 'shaders') return [...found, { why: t('Wait for shader preparation to finish.') }]
   if (isBusyProcess()) found.push({ why: t('Close the game before starting VIrage.') })
+  // Native also waits for the driver's pipelines. Either way, what Health calls ready is asked too: the two never disagree.
   const current = page.historyCacheDir === state.config.paths.cacheDir
-  if (state.config.launch.renderer === 'native') {
-    if (!nativeShadersReady(current ? page.history.nativeReady : null)) found.push({ why: t(PLAY_FIRST), fix: 'play' })
-  } else if (!shadersReady() && !(current && page.history.cacheReady)) {
+  if (state.config.launch.renderer === 'native' && !nativeShadersReady(current ? page.history.nativeReady : null)) {
+    found.push({ why: t(PLAY_FIRST), fix: 'play' })
+  } else if (!shadersReady()) {
     found.push({ why: t(SHADERS_FIRST), fix: 'shaders' })
   }
   return found

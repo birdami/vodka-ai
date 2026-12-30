@@ -11,7 +11,7 @@ const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'sel
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation', 'noteNativeStart',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'preparedFor', 'keptPreparations', 'keepPreparation', 'keptReady', 'preparationKey',
+  'preparedFor', 'keptPreparations', 'keepPreparation', 'keptReady', 'preparationKey', 'ownRecords',
   'playHeading', 'homeText', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
 const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart', 'PREPARED_KEY']
@@ -149,6 +149,23 @@ test('Native and normal readiness are kept apart', () => {
     assert.equal(launcher.shadersReady(undefined, 'normal'), true)
     assert.equal(launcher.shadersReady('series-s', 'normal'), true)
   }
+})
+
+test('a Native record kept under the profile alone is still found', () => {
+  const storage = new Map(), s = fixture(true, storage)
+  s.config.launch.renderer = 'native'
+  s.process = { kind: 'play', active: true }
+  s.beginPreparation()
+  s.noteNativeStart('everything is in place; the game begins')
+  // As a launcher from before each renderer had its own record kept it.
+  const kept = JSON.parse(storage.get('vodka.prepared-shaders'))
+  storage.set('vodka.prepared-shaders', JSON.stringify({ 'series-s': kept['native series-s'] }))
+  const next = fixture(true, storage)
+  next.config.launch.renderer = 'native'
+  assert.equal(next.shadersReady(), true)
+  // It is Native's alone.
+  next.config.launch.renderer = 'normal'
+  assert.equal(next.shadersReady(), false)
 })
 
 test('prepared shaders are still ready after the launcher is started again', () => {

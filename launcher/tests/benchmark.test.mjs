@@ -151,12 +151,18 @@ test('Native asks for a start of the game until its shaders are compiled', async
   assert.doesNotMatch(renderBenchmark(), /data-process="play"/)
 })
 
-test('A populated cache unlocks a restarted launcher and profile changes only add a hint', async () => {
-  const { page, renderBenchmark, refresh } = fixture({
+test('A populated cache does not stand in for prepared shaders, and profile changes only add a hint', async () => {
+  const { renderBenchmark: blocked, refresh: reread } = fixture({
     shadersReady: () => false,
     benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', runs: [] }),
   })
-  assert.match(renderBenchmark(), /data-bench-start disabled/)
+  await reread()
+  // Health would still say "Not checked" here, so Start stays off and offers the same preparation.
+  assert.match(blocked(), /data-bench-start disabled/)
+  assert.match(blocked(), /data-process="shaders"/)
+
+  // The current settings are prepared; no other profile is.
+  const { page, renderBenchmark, refresh } = fixture({ shadersReady: profile => profile === undefined })
   await refresh()
   assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
   assert.match(renderBenchmark(), /Frame generation is always off/)
@@ -327,4 +333,13 @@ test('Start stays off while any condition is not met, and says each one under th
   // Two at once are both said.
   const both = draw({ updateInstalling: true, shadersReady: () => false })
   assert.equal(both.match(/⚠️/g).length, 2)
+})
+
+test('Native with compiled pipelines still waits while Health says the shaders are not checked', async () => {
+  const config = { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x', renderer: 'native' } }
+  const made = fixture({ config, shadersReady: () => false, benchmarkHistory: async () => ({ active: false, cacheReady: true, nativeReady: 1000, runs: [] }) })
+  await made.refresh()
+  assert.match(made.renderBenchmark(), /data-bench-start disabled/)
+  assert.match(made.renderBenchmark(), /Prepare shaders before benchmarking/)
+  assert.doesNotMatch(made.renderBenchmark(), /Run the game first/)
 })

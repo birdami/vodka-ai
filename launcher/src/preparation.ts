@@ -38,8 +38,21 @@ function preparedFor(inputs: string): string {
 function keptPreparations(): Record<string, string> {
   try {
     const kept: unknown = JSON.parse(localStorage.getItem(PREPARED_KEY) ?? '{}')
-    return kept && typeof kept === 'object' && !Array.isArray(kept) ? kept as Record<string, string> : {}
+    return kept && typeof kept === 'object' && !Array.isArray(kept) ? ownRecords(kept as Record<string, string>) : {}
   } catch { return {} }
+}
+
+// Before each renderer had its own record, Native's stood under the profile alone. What it was made for names Native.
+function ownRecords(kept: Record<string, string>): Record<string, string> {
+  for (const [key, record] of Object.entries(kept)) {
+    if (key.startsWith('native ')) continue
+    try {
+      if (!(JSON.parse(JSON.parse(record)[3]) as unknown[]).includes('native')) continue
+    } catch { continue }
+    kept[`native ${key}`] ??= record
+    delete kept[key]
+  }
+  return kept
 }
 
 function keepPreparation(key: string, inputs?: string): void {
