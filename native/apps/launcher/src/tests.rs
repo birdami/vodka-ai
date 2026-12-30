@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Check what a new preparation removes and what it leaves.
 // VODKA Continued, 2026-12-29. Verify texture cache overrides only reach gameplay.
 // VODKA Continued, 2026-12-29. Verify the controller camera choice is confined to desktop play.
 // VODKA Continued, 2026-12-28. Check Native tool availability with inert fixtures.
@@ -389,6 +390,140 @@ fn interrupted_update_and_stale_or_partial_generations() {
     assert!(selected("a").is_err());
     publish(&dir.0, "../../outside", "a", &digest, false).unwrap();
     assert!(selected("a").is_err());
+}
+
+fn generation(root: &Path, name: &str) -> PathBuf {
+    let dir = root.join(name);
+    fs::create_dir_all(dir.join("D3D12")).unwrap();
+    for file in ["larp.exe", "render.pack", "D3D12/D3D12Core.dll"] {
+        fs::write(dir.join(file), b"test").unwrap();
+    }
+    dir
+}
+
+#[test]
+fn only_the_published_generation_stays() {
+    let dir = Folder::new("older");
+    let id = |n: u32| format!("{n:032x}");
+    let whole = |name: &str| dir.0.join(name).join("D3D12/D3D12Core.dll").is_file();
+    let (old, new) = (id(1), id(3));
+    let others = [
+        &new,
+        "cache",
+        "data",
+        "mods",
+        "sdk",
+        &old[1..],
+        &format!("{old}0"),
+        &format!("{old}.log"),
+        &"x".repeat(32),
+    ];
+    for name in others.iter().copied().chain([&*old]) {
+        generation(&dir.0, name);
+    }
+    // One was broken off before it had a program.
+    fs::create_dir_all(dir.0.join(id(2)).join("render.making/parts")).unwrap();
+    fs::write(dir.0.join(id(4)), b"a file").unwrap();
+    publish(&dir.0, &new, "key", "output", false).unwrap();
+
+    assert_eq!(remove_older(&dir.0, &new), 2);
+    assert!(!dir.0.join(&old).exists() && !dir.0.join(id(2)).exists());
+    assert!(others.iter().all(|name| whole(name)));
+    assert!(dir.0.join(id(4)).is_file());
+    assert_eq!(
+        Generation::read(&dir.0).unwrap().unwrap().dir,
+        dir.0.join(&new)
+    );
+    assert_eq!(remove_older(&dir.0, &new), 0);
+    assert_eq!(remove_older(&dir.0.join("missing"), &new), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_named_like_a_generation_is_left_alone() {
+    let dir = Folder::new("link");
+    let elsewhere = generation(&dir.0, "elsewhere");
+    let link = dir.0.join(format!("{:032x}", 1));
+    std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+    assert_eq!(remove_older(&dir.0, &format!("{:032x}", 2)), 0);
+    assert!(link.is_symlink() && elsewhere.join("larp.exe").is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_generation_whose_program_runs_stays_whole() {
+    let dir = Folder::new("running");
+    let old = generation(&dir.0, &format!("{:032x}", 1));
+    let program = old.join("larp.exe");
+    fs::copy(env::current_exe().unwrap(), &program).unwrap();
+    let mut game = Command::new(&program)
+        .args(["--ignored", "--exact", "tests::a_game_that_runs"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let new = format!("{:032x}", 2);
+    let removed = remove_older(&dir.0, &new);
+    let stays =
+        ["larp.exe", "render.pack", "D3D12/D3D12Core.dll"].map(|file| old.join(file).is_file());
+    drop(game.stdin.take());
+    game.wait().unwrap();
+    assert_eq!((removed, stays), (0, [true; 3]));
+    assert_eq!(remove_older(&dir.0, &new), 1);
+    assert!(!old.exists());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "started by a_generation_whose_program_runs_stays_whole"]
+fn a_game_that_runs() {
+    let _ = io::stdin().read_to_end(&mut Vec::new());
+}
+
+#[test]
+fn finished_shaders_of_older_programs_go_by_the_number_the_game_noted() {
+    let dir = Folder::new("finished");
+    let (root, local) = (dir.0.join("root"), dir.0.join("local"));
+    let notes = root.join("cache/pipelines/pc");
+    fs::create_dir_all(&notes).unwrap();
+    let shaders = |number: &str| local.join("D3DSCache").join(number);
+    for number in [
+        "5b2c7ac7e4c6900b",
+        "61e0fc577efe3f6",
+        "ffff",
+        "5b2c7ac7e4c6900b0",
+    ] {
+        fs::create_dir_all(shaders(number)).unwrap();
+        fs::write(
+            shaders(number).join("6F75_VEN_10DE&DEV_2C05.dxcache"),
+            b"test",
+        )
+        .unwrap();
+    }
+    // Windows emptied its folder for the third of them.
+    let older = ["5b2c7ac7e4c6900b", "61e0fc577efe3f6", "c20a976f3ebf293a"]
+        .map(|n| format!("finished-{n}.bin"));
+    let others = [
+        "finished-.bin",
+        "finished-...bin",
+        "finished-5b2c7ac7e4c6900b0.bin",
+        "finished-amd-c9675185.bin",
+        "finished-ffff.txt",
+        "ready-ffff.bin",
+        "pipelines.bin",
+        "drawn.bin",
+    ];
+    for name in older.iter().map(String::as_str).chain(others) {
+        fs::write(notes.join(name), b"test").unwrap();
+    }
+
+    remove_finished_shaders(&root, &local);
+    assert!(!shaders("5b2c7ac7e4c6900b").exists() && !shaders("61e0fc577efe3f6").exists());
+    assert!(shaders("ffff").is_dir() && shaders("5b2c7ac7e4c6900b0").is_dir());
+    assert!(older.iter().all(|name| !notes.join(name).exists()));
+    assert!(others.iter().all(|name| notes.join(name).is_file()));
+    remove_finished_shaders(&dir.0.join("missing"), &local);
+    assert!(shaders("ffff").is_dir());
 }
 
 #[test]

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Remove older preparations and their finished shaders after a new one.
 // VODKA Continued, 2026-12-29. Keep the desktop texture cache limit across Native restarts.
 // VODKA Continued, 2026-12-29. Keep the prepared Native generation locked during VIrage runs.
 // VODKA Continued, 2026-12-29. Keep the desktop controller camera override for Play and restart.
@@ -728,6 +729,61 @@ fn publish(root: &Path, id: &str, key: &str, output: &str, nvidia: bool) -> Resu
     Ok(())
 }
 
+fn is_id(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map_while(io::Result::ok)
+}
+
+// Only the published generation can be played. An older one, or one that was
+// broken off, is never opened again and takes more than 1 GB. Its program goes
+// first: Windows refuses that while it runs, and then its other files stay too.
+fn remove_older(root: &Path, published: &str) -> usize {
+    let mut removed = 0;
+    for entry in entries(root) {
+        let name = entry.file_name();
+        let older = name.to_str().is_some_and(|n| is_id(n) && n != published);
+        // A link is not a directory here. What it leads to stays.
+        if !older || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        match fs::remove_file(dir.join("larp.exe")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+            _ => removed += usize::from(fs::remove_dir_all(dir).is_ok()),
+        }
+    }
+    removed
+}
+
+// Windows keeps the finished shaders of a program under a number that belongs to
+// its path, about 1 GB for each generation (docs/PC_RENDER.md). The game notes
+// that number beside its pipelines. A generation just published has a new path
+// and was not played yet, so every number noted is of an older program. AMD's
+// driver keeps archives of its own, and their notes have other names.
+fn remove_finished_shaders(root: &Path, local: &Path) {
+    for note in entries(&root.join("cache").join("pipelines").join("pc")) {
+        let name = note.file_name();
+        let Some(number) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("finished-")?.strip_suffix(".bin"))
+            .filter(|n| (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let shaders = local.join("D3DSCache").join(number);
+        let _ = fs::remove_dir_all(&shaders);
+        if matches!(shaders.try_exists(), Ok(false)) {
+            let _ = fs::remove_file(note.path());
+        }
+    }
+}
+
 struct Generation {
     dir: PathBuf,
     key: String,
@@ -747,7 +803,7 @@ impl Generation {
         let invalid = "Invalid native generation. Run prepare again.";
         let mut lines = note.lines();
         let id = lines.next().ok_or(invalid)?;
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_id(id) {
             return Err(invalid.into());
         }
         let key = lines.next().ok_or(invalid)?.to_owned();
@@ -1518,7 +1574,16 @@ impl Session {
         if key != new_key || adapter != new_adapter {
             return Err("Inputs changed during preparation. Retry prepare.".into());
         }
-        publish(&self.root, &id, key, &output_hash(&dir)?, self.nvidia)
+        publish(&self.root, &id, key, &output_hash(&dir)?, self.nvidia)?;
+        // This only frees disk space, so nothing of it can fail the preparation.
+        let removed = remove_older(&self.root, &id);
+        if removed > 0 {
+            println!("Removed older preparations: {removed}.");
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            remove_finished_shaders(&self.root, Path::new(&local));
+        }
+        Ok(())
     }
 
     fn verify_play(&self) -> io::Result<()> {
