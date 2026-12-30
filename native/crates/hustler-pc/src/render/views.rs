@@ -377,10 +377,41 @@ fn changed_structures(all: &mut Map<u32, Structure>, there: impl Fn(u32, &Struct
 }
 
 struct Shown {
-    /// Its object, or its address where the view has no object.
-    what: u64,
+    slot: u32,
     says: Says,
     turn: u32,
+}
+
+struct ShowsList {
+    entries: Vec<Shown>,
+    prune_at: usize,
+}
+
+impl Default for ShowsList {
+    fn default() -> Self {
+        Self { entries: Vec::new(), prune_at: 8 }
+    }
+}
+
+#[repr(align(64))]
+struct ShowsShard(Mutex<ShowsBucket>);
+
+struct ShowsBucket {
+    by_what: Map<u64, ShowsList>,
+    prune_at: usize,
+}
+
+impl Default for ShowsShard {
+    fn default() -> Self {
+        Self(Mutex::new(ShowsBucket { by_what: Map::default(), prune_at: 64 }))
+    }
+}
+
+const _: () = assert!(SHARDS.is_power_of_two());
+
+#[inline]
+fn what_shard(what: u64) -> usize {
+    (what.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHARDS.trailing_zeros())) as usize
 }
 
 /// Different recorders usually take different blocks of the ring. Keep their
@@ -484,8 +515,8 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
-    /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: Box<[Mutex<HashMap<u32, Shown>>]>,
+    /// The slots that show textures of the files' kind, indexed by object/address so `became_ours` is O(1).
+    shows: Box<[ShowsShard]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Persistent views of structures for rays, by their slots, and who knows what is built.
@@ -547,7 +578,7 @@ impl Views {
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
-            shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shows: (0..SHARDS).map(|_| ShowsShard::default()).collect(),
             unborn: Mutex::default(),
             structures: Mutex::default(),
             rays: OnceLock::new(),
@@ -1311,30 +1342,58 @@ impl Views {
 
     /// The slot's next turn shows `what`, a texture of the files' kind.
     fn note(&self, slot: u32, what: u64, says: &Says) {
-        if !Self::of_ring(slot) {
-            let turn = self.turns[slot as usize].load(Relaxed) + 1;
-            let shown = Shown { what, says: says.clone(), turn };
-            self.shows[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).insert(slot, shown);
+        if !Self::of_ring(slot) && what != 0 {
+            let turn = self.turns[slot as usize].load(Relaxed).wrapping_add(1);
+            let shown = Shown { slot, says: says.clone(), turn };
+            let mut shard = self.shows[what_shard(what)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let list = shard.by_what.entry(what).or_default();
+            if let Some(existing) = list.entries.iter_mut().find(|s| s.slot == slot) {
+                *existing = shown;
+            } else {
+                list.entries.push(shown);
+                if list.entries.len() >= list.prune_at {
+                    list.entries.retain(|s| s.turn.wrapping_sub(self.turns[s.slot as usize].load(Relaxed)) < 1 << 31);
+                    list.prune_at = (list.entries.len() * 2).max(8);
+                }
+            }
+            if shard.by_what.len() >= shard.prune_at {
+                shard.by_what.retain(|_, list| {
+                    list.entries.retain(|s| s.turn.wrapping_sub(self.turns[s.slot as usize].load(Relaxed)) < 1 << 31);
+                    list.prune_at = (list.entries.len() * 2).max(8);
+                    !list.entries.is_empty()
+                });
+                shard.prune_at = (shard.by_what.len() * 2).max(64);
+            }
         }
     }
 
     /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many there were.
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
+        let keys = [object as u64, address];
         let mut n = 0;
-        for shard in &self.shows {
-            let slots: Vec<(u32, Says)> = {
-                let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
-                // (Slots that show something else by now are forgotten on the way.)
-                shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
-                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.says.clone())).collect()
+        for (idx, &key) in keys.iter().enumerate() {
+            if key == 0 || (idx == 1 && key == keys[0]) {
+                continue;
+            }
+            let Some(list) = self.shows[what_shard(key)].0.lock().unwrap_or_else(|e| e.into_inner()).by_what.remove(&key) else {
+                continue;
             };
-            n += slots.len();
-            for (slot, r) in &slots {
-                {
-                    let _making = self.places.making(*slot);
-                    self.describe(*slot, r);
+            for s in list.entries {
+                if s.turn.wrapping_sub(self.turns[s.slot as usize].load(Relaxed)) >= 1 << 31 {
+                    continue;
                 }
-                self.tell_borrowers(*slot);
+                let mut updated = false;
+                {
+                    let _making = self.places.making(s.slot);
+                    if s.turn.wrapping_sub(self.turns[s.slot as usize].load(Relaxed)) < 1 << 31 {
+                        self.describe(s.slot, &s.says);
+                        updated = true;
+                    }
+                }
+                if updated {
+                    n += 1;
+                    self.tell_borrowers(s.slot);
+                }
             }
         }
         n
@@ -1982,10 +2041,26 @@ impl Writer {
         unsafe {
             std::ptr::copy(from as *const Words, to as *mut Words, count as usize);
             let first = get::<u64>(self.first);
-            for record in (0..u64::from(count)).map(|i| to + 32 * i) {
-                let place = record.wrapping_sub(first) / 32;
-                if first != 0 && place < u64::from(TITLE) {
-                    self.views.entry(place as u32, record);
+            if first == 0 || count == 0 {
+                return;
+            }
+            let heap_bytes = 32 * u64::from(TITLE);
+            if to >= first {
+                let off = to - first;
+                if off < heap_bytes {
+                    let start = (off / 32) as u32;
+                    let n = count.min(TITLE - start);
+                    for i in 0..n {
+                        self.views.entry(start + i, to + 32 * u64::from(i));
+                    }
+                }
+            } else if first - to < 32 * u64::from(count) {
+                for i in 0..u64::from(count) {
+                    let record = to + 32 * i;
+                    let place = record.wrapping_sub(first) / 32;
+                    if place < u64::from(TITLE) {
+                        self.views.entry(place as u32, record);
+                    }
                 }
             }
         }
@@ -2728,5 +2803,69 @@ mod tests {
         assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (11, 4, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn became_ours_indexes_by_what_and_prunes_stale_turns() {
+        assert!(size_of::<ShowsShard>() >= 64);
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+
+        let obj = 0x1234_5000usize;
+        let addr = 0x2_0000_1000u64;
+        // Two slots note the same `obj`, one notes `addr`, and one becomes stale before `became_ours`.
+        v.note(10, obj as u64, &NOTHING);
+        v.turns[10].fetch_add(1, Relaxed);
+        v.note(11, obj as u64, &NOTHING);
+        v.turns[11].fetch_add(1, Relaxed);
+        v.note(12, addr, &NOTHING);
+        v.turns[12].fetch_add(1, Relaxed);
+        // Overwrite slot 11 so its previous note is stale (turn advances past noted turn).
+        v.turns[11].fetch_add(1, Relaxed);
+        // `what == 0` and ring slots are ignored.
+        v.note(13, 0, &NOTHING);
+        v.note(RING, obj as u64, &NOTHING);
+
+        // Matching `obj` and `addr` rewrites only live slots 10 and 12 (2 total), skipping stale slot 11.
+        assert_eq!(v.became_ours(obj, addr), 2);
+        // Second call with no new notes finds 0 live entries.
+        assert_eq!(v.became_ours(obj, addr), 0);
+        // Identical object and address keys are deduplicated and processed once.
+        v.note(14, 0x5555, &NOTHING);
+        v.turns[14].fetch_add(1, Relaxed);
+        assert_eq!(v.became_ours(0x5555, 0x5555), 1);
+
+        // Per-key and per-shard pruning stay bounded when many stale notes accumulate.
+        for s in 20..36u32 {
+            v.note(s, 0x7777, &NOTHING);
+            v.turns[s as usize].fetch_add(2, Relaxed); // immediately stale
+        }
+        v.note(36, 0x7777, &NOTHING);
+        v.turns[36].fetch_add(1, Relaxed);
+        assert_eq!(v.became_ours(0x7777, 0), 1);
+
+        // Writer::copied skips non-persistent ranges and handles partial tail overlaps cleanly.
+        let address = 7u64 << 30;
+        let _ = v.space.hold(address, 65536).expect("buffer memory");
+        let memory = vec![0u64; 4 * (TITLE as usize + 4)];
+        let heap = memory.as_ptr() as u64;
+        let writer = Writer::new(v.clone(), (&raw const heap) as usize);
+        let src = [0u64; 16];
+        writer.constants(src.as_ptr() as u64, address + 64, 64);
+        writer.constants(src.as_ptr() as u64 + 32, address + 128, 64);
+        let entries_before = v.counts.entries.load(Relaxed);
+        // Copy completely outside the persistent heap: 0 entries recorded.
+        writer.copied(heap + 32 * u64::from(TITLE), src.as_ptr() as u64, 2);
+        assert_eq!(v.counts.entries.load(Relaxed), entries_before);
+        // Copy starting at `TITLE - 1` with `count = 2` (tail overlap): processes slot `TITLE - 1` only.
+        writer.copied(heap + 32 * u64::from(TITLE - 1), src.as_ptr() as u64, 2);
+        assert_eq!(v.counts.entries.load(Relaxed), entries_before + 1);
+        assert_eq!(v.va(TITLE - 1), v.space.va(address + 64));
+
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

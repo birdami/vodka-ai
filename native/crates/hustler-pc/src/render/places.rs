@@ -11,12 +11,95 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Mutex, MutexGuard};
 
-use super::fast::Map;
+use super::fast::{Map, Set};
 
 /// Frames for which nobody borrows from a place that has got other words.
 const RESTLESS: u32 = 120;
 
 const SHARDS: usize = 64;
+const SMALL_BORROWERS: usize = 8;
+
+#[derive(Default)]
+#[repr(align(64))]
+struct Shard<T>(Mutex<T>);
+
+enum Borrowers {
+    One(u32),
+    Small(Vec<u32>),
+    Many(Set<u32>),
+}
+
+impl Borrowers {
+    fn insert(&mut self, place: u32) {
+        match self {
+            Borrowers::One(existing) => {
+                if *existing != place {
+                    let mut v = Vec::with_capacity(4);
+                    v.push(*existing);
+                    v.push(place);
+                    *self = Borrowers::Small(v);
+                }
+            }
+            Borrowers::Small(v) => {
+                if v.contains(&place) {
+                    return;
+                }
+                if v.len() >= SMALL_BORROWERS {
+                    let mut set = Set::with_capacity_and_hasher(v.len() + 4, Default::default());
+                    set.extend(v.iter().copied());
+                    set.insert(place);
+                    *self = Borrowers::Many(set);
+                } else {
+                    v.push(place);
+                }
+            }
+            Borrowers::Many(set) => {
+                set.insert(place);
+            }
+        }
+    }
+
+    fn remove(&mut self, place: u32) -> bool {
+        match self {
+            Borrowers::One(existing) => *existing == place,
+            Borrowers::Small(v) => {
+                if let Some(i) = v.iter().position(|&p| p == place) {
+                    v.swap_remove(i);
+                }
+                v.is_empty()
+            }
+            Borrowers::Many(set) => {
+                set.remove(&place);
+                set.is_empty()
+            }
+        }
+    }
+
+    fn to_vec(&self) -> Vec<u32> {
+        match self {
+            Borrowers::One(p) => vec![*p],
+            Borrowers::Small(v) => v.clone(),
+            Borrowers::Many(set) => set.iter().copied().collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Borrowers::One(_) => 1,
+            Borrowers::Small(v) => v.len(),
+            Borrowers::Many(set) => set.len(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<u32> {
+        match self {
+            Borrowers::One(p) => vec![p],
+            Borrowers::Small(v) => v,
+            Borrowers::Many(set) => set.into_iter().collect(),
+        }
+    }
+}
 
 pub(crate) struct Places {
     /// The sum of the words each place's own view is made from (0: it has none).
@@ -26,9 +109,9 @@ pub(crate) struct Places {
     /// The frame in which a place got other words than it had (0: never).
     changed: Box<[AtomicU32]>,
     /// Who borrows the slot of which place. `from` and `of` change under the lock of the lender's shard.
-    lent: Box<[Mutex<Map<u32, Vec<u32>>>]>,
+    lent: Box<[Shard<Map<u32, Borrowers>>]>,
     /// Whoever writes a view of its own for a place that may borrow, or its words, holds its lock. (Taken before the one above.)
-    making: Box<[Mutex<()>]>,
+    making: Box<[Shard<()>]>,
     frame: AtomicU32,
 }
 
@@ -42,8 +125,8 @@ impl Places {
             from: (0..count).map(|_| AtomicU64::new(0)).collect(),
             of: (0..count).map(|_| AtomicU32::new(0)).collect(),
             changed: (0..count).map(|_| AtomicU32::new(0)).collect(),
-            lent: (0..SHARDS).map(|_| Mutex::default()).collect(),
-            making: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            lent: (0..SHARDS).map(|_| Shard::default()).collect(),
+            making: (0..SHARDS).map(|_| Shard::default()).collect(),
             frame: AtomicU32::new(1),
         }
     }
@@ -59,11 +142,11 @@ impl Places {
 
     /// Nobody else writes a view or words for `place` until this is dropped.
     pub(crate) fn making(&self, place: u32) -> MutexGuard<'_, ()> {
-        lock(&self.making[place as usize % SHARDS])
+        lock(&self.making[place as usize % SHARDS].0)
     }
 
-    fn lent(&self, lender: u32) -> MutexGuard<'_, Map<u32, Vec<u32>>> {
-        lock(&self.lent[lender as usize % SHARDS])
+    fn lent(&self, lender: u32) -> MutexGuard<'_, Map<u32, Borrowers>> {
+        lock(&self.lent[lender as usize % SHARDS].0)
     }
 
     /// `place` holds words with this sum, a copy of what was once written to `lender`: it borrows that one's slot, if the view there is made
@@ -83,7 +166,7 @@ impl Places {
             if from.load(Relaxed) != sum {
                 return None;
             }
-            lent.entry(lender).or_default().push(place);
+            lent.entry(lender).and_modify(|b| b.insert(place)).or_insert(Borrowers::One(place));
             let before = of.swap(lender + 1, Release);
             drop(lent);
             self.give_back(place, before);
@@ -95,26 +178,28 @@ impl Places {
     fn give_back(&self, place: u32, before: u32) {
         if let Some(lender) = before.checked_sub(1) {
             let mut lent = self.lent(lender);
-            if let Some(all) = lent.get_mut(&lender) {
-                if let Some(i) = all.iter().position(|&p| p == place) {
-                    all.swap_remove(i);
-                }
-                if all.is_empty() {
-                    lent.remove(&lender);
-                }
+            if let Some(all) = lent.get_mut(&lender)
+                && all.remove(place)
+            {
+                lent.remove(&lender);
             }
         }
     }
 
     /// `place` names its own slot from now on.
+    #[inline]
     pub(crate) fn own(&self, place: u32) {
-        let before = self.of[place as usize].swap(0, Release);
+        let of = &self.of[place as usize];
+        if of.load(Relaxed) == 0 {
+            return;
+        }
+        let before = of.swap(0, Release);
         self.give_back(place, before);
     }
 
     /// Who borrows the slot of `lender`.
     pub(crate) fn borrowers(&self, lender: u32) -> Vec<u32> {
-        self.lent(lender).get(&lender).cloned().unwrap_or_default()
+        self.lent(lender).get(&lender).map_or_else(Vec::new, Borrowers::to_vec)
     }
 
     /// The view of `place` is made from words with this sum from now on (0: it has none any more). Gives the places that borrow its slot and hold
@@ -130,7 +215,7 @@ impl Places {
         if from.swap(sum, Release) != 0 {
             self.changed[place as usize].store(self.frame.load(Relaxed), Relaxed);
         }
-        lent.remove(&place).unwrap_or_default()
+        lent.remove(&place).map_or_else(Vec::new, Borrowers::into_vec)
     }
 
     pub(crate) fn frame(&self) {
@@ -216,7 +301,55 @@ mod tests {
         for place in 0..4096u32 {
             assert_eq!(shows[p.of(place) as usize].load(Relaxed), holds[place as usize].load(Relaxed), "place {place}");
         }
-        let lent: usize = p.lent.iter().map(|l| lock(l).values().map(Vec::len).sum::<usize>()).sum();
+        let lent: usize = p.lent.iter().map(|l| lock(&l.0).values().map(Borrowers::len).sum::<usize>()).sum();
         assert_eq!(lent, (0..4096).filter(|&place| p.of(place) != place).count());
+    }
+
+    #[test]
+    fn many_borrowers_promote_and_give_back_cleanly() {
+        assert!(size_of::<Shard<Map<u32, Borrowers>>>() >= 64);
+        assert!(size_of::<Shard<()>>() >= 64 && align_of::<Shard<()>>() >= 64);
+        // Exercise Borrowers set invariants directly across One -> Small -> Many.
+        let mut b = Borrowers::One(10);
+        assert!(!b.remove(99));
+        b.insert(10);
+        assert_eq!(b.to_vec(), [10]);
+        b.insert(20);
+        b.insert(20); // Small deduplicates
+        assert_eq!(b.len(), 2);
+        assert!(!b.remove(20));
+        assert!(b.remove(10));
+
+        let p = Places::new(256);
+        assert!(p.written(0, 77).is_empty());
+        // Promote lender 0 from One -> Small -> Many (>8 borrowers) and verify give_back + written.
+        for place in 1..=64u32 {
+            assert_eq!(p.borrow(place, 0, 77), Some(true));
+            assert_eq!(p.of(place), 0);
+        }
+        let mut borrowed = p.borrowers(0);
+        borrowed.sort_unstable();
+        assert_eq!(borrowed, (1..=64u32).collect::<Vec<_>>());
+        // Re-borrowing same lender is a no-op; giving back half leaves the other half intact.
+        assert_eq!(p.borrow(10, 0, 77), Some(false));
+        for place in (1..=64u32).step_by(2) {
+            p.own(place);
+            assert_eq!(p.of(place), place);
+        }
+        let mut remaining = p.written(0, 78);
+        remaining.sort_unstable();
+        assert_eq!(remaining, (2..=64u32).step_by(2).collect::<Vec<_>>());
+        assert!(p.borrowers(0).is_empty());
+
+        // Drain a Many set completely via `own` to verify empty-bucket removal.
+        assert!(p.written(1, 88).is_empty());
+        for place in 100..116u32 {
+            assert_eq!(p.borrow(place, 1, 88), Some(true));
+        }
+        for place in 100..116u32 {
+            p.own(place);
+        }
+        assert!(p.borrowers(1).is_empty());
+        assert!(p.written(1, 89).is_empty());
     }
 }
