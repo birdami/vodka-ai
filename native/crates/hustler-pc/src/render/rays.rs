@@ -910,6 +910,11 @@ impl Rays {
         c.allowed.store(bytes[1], Relaxed);
     }
 
+    pub(super) fn retire_unmapped(&self, idle: impl Fn() -> bool) {
+        self.structures.retire_unmapped(&idle);
+        self.pool.retire_unmapped(idle);
+    }
+
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.structures.frame(now);

@@ -595,6 +595,11 @@ impl Submission {
         }
     }
 
+    /// Skip background cleanup if a list is still open or the pairs are busy.
+    pub(super) fn idle(&self) -> bool {
+        self.pairs.try_lock().is_ok_and(|pairs| pairs.iter().all(|p| !p.begun))
+    }
+
     /// Whether the card is through with every list that was begun before `when`, and none of those is still being written.
     pub(crate) fn through(&self, when: Instant) -> bool {
         lock(&self.pairs).iter().all(|p| !p.begun || p.since > when)

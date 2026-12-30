@@ -41,6 +41,8 @@ pub(super) struct Field {
     // VODKA Continued, 2026-12-28. Count only real heaps, including those
     // waiting on the mapper. The reserved address span consumes no VRAM.
     allocated: AtomicU64,
+    // Front unmap ticket, or zero. Only a hint until checked again under the books lock.
+    retiring: AtomicU64,
 }
 
 #[derive(Default)]
@@ -165,7 +167,7 @@ impl Field {
             };
             Ok(Field {
                 device: device.clone(), mapper: mapper.clone(), va: resource.GetGPUVirtualAddress(), resource,
-                books: Mutex::new(books), allocated: AtomicU64::new(0),
+                books: Mutex::new(books), allocated: AtomicU64::new(0), retiring: AtomicU64::new(0),
             })
         }
     }
@@ -331,12 +333,23 @@ impl Field {
                 b.gone.pop_front();
             }
         }
+        if before != 0 {
+            self.retiring.store(b.gone.front().map_or(0, |p| p.0), Relaxed);
+        }
         let released = before - b.gone.len() + usize::from(unused.is_some());
         if released != 0 {
             self.allocated.fetch_sub(released as u64 * BLOCK, Relaxed);
         }
         drop(b);
         drop(unused);
+    }
+
+    /// An unmap can finish after the last frame before a pause.
+    pub(super) fn retire_unmapped(&self, idle: impl FnOnce() -> bool) {
+        retire(&self.books, |b| &mut b.gone, &self.allocated, &self.retiring, || self.mapper.completed_unmaps(), idle, || {
+            // SAFETY: the field owns its device throughout this query.
+            unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+        });
     }
 
     pub(super) fn allocated(&self) -> u64 {
@@ -360,10 +373,84 @@ impl Field {
     }
 }
 
+/// Check one ticket without holding the field lock across queries or heap destruction.
+fn retire<B, T>(
+    books: &Mutex<B>,
+    gone: fn(&mut B) -> &mut VecDeque<(u64, T)>,
+    allocated: &AtomicU64,
+    retiring: &AtomicU64,
+    completed: impl FnOnce() -> Option<u64>,
+    idle: impl FnOnce() -> bool,
+    healthy: impl FnOnce() -> bool,
+) {
+    let ticket = retiring.load(Relaxed);
+    if ticket == 0 {
+        return;
+    }
+    // Check lists after completion. Any list begun later can only see the new mapping.
+    if completed().is_none_or(|done| done < ticket) || !idle() || !healthy() {
+        return;
+    }
+
+    // Bound the work per turn. A frame may already have retired this group.
+    let mut released = [const { None }; 32];
+    let Ok(mut b) = books.try_lock() else { return };
+    let queue = gone(&mut b);
+    let before = queue.len();
+    for slot in &mut released {
+        if queue.front().is_none_or(|&(next, _)| next != ticket) {
+            break;
+        }
+        *slot = queue.pop_front();
+    }
+    if before != queue.len() {
+        retiring.store(queue.front().map_or(0, |p| p.0), Relaxed);
+        allocated.fetch_sub((before - queue.len()) as u64 * BLOCK, Relaxed);
+    }
+    drop(b);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn only_completed_unmaps_leave_between_frames() {
+        let books = Mutex::new(VecDeque::from([(4, 1), (4, 2), (5, 3)]));
+        let allocated = AtomicU64::new(3 * BLOCK);
+        let retiring = AtomicU64::new(4);
+        let turn = |done, idle, healthy| retire(&books, |q| q, &allocated, &retiring, || done, || idle, || healthy);
+        for (done, idle, healthy) in [(Some(3), true, true), (None, true, true), (Some(4), false, true), (Some(4), true, false)] {
+            turn(done, idle, healthy);
+            assert_eq!(allocated.load(Relaxed), 3 * BLOCK);
+        }
+        turn(Some(4), true, true);
+        assert_eq!(allocated.load(Relaxed), BLOCK);
+        assert_eq!(retiring.load(Relaxed), 5);
+        assert_eq!(books.lock().unwrap().front(), Some(&(5, 3)));
+        turn(Some(5), true, true);
+        assert_eq!(retiring.load(Relaxed), 0);
+        retire(&books, |q| q, &allocated, &retiring, || panic!(), || panic!(), || panic!());
+        assert_eq!(allocated.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_frame_can_retire_the_group_while_the_mapper_is_checked() {
+        let books = Mutex::new(VecDeque::from([(7, 1)]));
+        let allocated = AtomicU64::new(BLOCK);
+        let retiring = AtomicU64::new(7);
+        let completed = || {
+            let mut queue = books.try_lock().unwrap();
+            queue.pop_front();
+            queue.push_back((8, 2));
+            retiring.store(8, Relaxed);
+            Some(8)
+        };
+        retire(&books, |q| q, &allocated, &retiring, completed, || true, || true);
+        assert_eq!(allocated.load(Relaxed), BLOCK);
+        assert_eq!(books.lock().unwrap().front(), Some(&(8, 2)));
+    }
 
     #[test]
     fn only_a_later_empty_frame_keeps_a_block() {

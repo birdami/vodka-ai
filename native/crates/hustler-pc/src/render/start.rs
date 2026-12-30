@@ -233,6 +233,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 }
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
+                r.rays.retire_unmapped(|| lists.idle());
             }
         };
         thread("pc-pipelines".into(), Box::new(turns))?;
