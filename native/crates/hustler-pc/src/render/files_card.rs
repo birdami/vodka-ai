@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -340,6 +340,16 @@ enum Stand {
     Never,
 }
 
+/// CreatePlacedResource2 borrows the same ordered list for every file texture of a given PC format.
+fn cast_formats(format: u32) -> &'static [DXGI_FORMAT] {
+    // decode::members only lists formats through 99. Callers already applied pc_format.
+    static CASTS: [OnceLock<Vec<DXGI_FORMAT>>; 100] = [const { OnceLock::new() }; 100];
+    let Some(list) = CASTS.get(format as usize) else { return &[] };
+    list.get_or_init(|| {
+        if typeless(format) { Vec::new() } else { members(format).filter(|&m| m != format).map(|m| DXGI_FORMAT(m as i32)).collect() }
+    })
+}
+
 /// A texture of the files' on the card, with the levels from one on.
 pub(super) struct Tex {
     /// The original file name, even if its handle has gone by the time the copy finishes.
@@ -347,7 +357,7 @@ pub(super) struct Tex {
     me: Weak<Tex>,
     card: Arc<Card>,
     desc: D3D12_RESOURCE_DESC1,
-    casts: Vec<DXGI_FORMAT>,
+    casts: &'static [DXGI_FORMAT],
     /// Bytes of its finest level.
     finest: u64,
     /// The file's level that is its first one, the first of the file's that is filled, and how many it has.
@@ -379,7 +389,6 @@ impl Tex {
         let broken = l.block > 1 && (!top(l.width).is_multiple_of(l.block) || !top(l.height).is_multiple_of(l.block));
         let base = if broken && !card.broken_blocks { 0 } else { held };
         let format = pc_format(key[8]);
-        let casts = if typeless(format) { Vec::new() } else { members(format).filter(|&m| m != format).map(|m| DXGI_FORMAT(m as i32)).collect() };
         let depth = if tiles::volume(layout) { (l.depth >> base).max(1) } else { l.depth.max(1) };
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(key[0] as i32),
@@ -398,7 +407,7 @@ impl Tex {
             me: me.clone(),
             card: card.clone(),
             desc,
-            casts,
+            casts: cast_formats(format),
             finest,
             base,
             held,
@@ -485,7 +494,7 @@ impl Tex {
             return Ok(None);
         };
         let mut made: Option<ID3D12Resource> = None;
-        let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
+        let casts = (!self.casts.is_empty()).then_some(self.casts);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
         let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
         match (created, made) {
@@ -1663,6 +1672,24 @@ mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
     use super::*;
+
+    #[test]
+    fn file_texture_casts_match_the_ordered_family_and_share_their_storage() {
+        for key in (0..=255).chain([1024, u32::MAX]) {
+            let format = pc_format(key);
+            let expected: Vec<_> = if typeless(format) {
+                Vec::new()
+            } else {
+                members(format).filter(|&m| m != format).map(|m| DXGI_FORMAT(m as i32)).collect()
+            };
+            assert_eq!(cast_formats(format), expected);
+        }
+        assert_eq!(cast_formats(98), &[DXGI_FORMAT(99)]);
+        assert_eq!(cast_formats(55).len(), 5);
+        assert!(cast_formats(97).is_empty());
+        assert!(std::ptr::eq(cast_formats(98), cast_formats(98)));
+        assert!(std::ptr::eq(cast_formats(pc_format(118)), cast_formats(20)));
+    }
 
     #[test]
     fn upload_payload_excludes_gaps_failed_rows_and_missing_destinations() {
