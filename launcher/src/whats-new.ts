@@ -92,6 +92,6 @@ export function hasNews(key: string, tag: News['tag']): boolean {
 export function noteNews(): void {
   if (state.tab !== 'Settings') return
   const before = seen.size
-  for (const row of document.querySelectorAll<HTMLElement>('#settings-content [data-news]')) seen.add(idOf(row.dataset.news!))
+  for (const row of document.querySelectorAll<HTMLElement>('#graphics-top [data-news], #settings-content [data-news]')) seen.add(idOf(row.dataset.news!))
   if (seen.size !== before) save()
 }
