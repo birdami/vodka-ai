@@ -5,6 +5,26 @@ use super::layout::{self, legacy_name, linked};
 
 type Blob = (String, PathBuf, Vec<u8>);
 
+/// Compare through EOF. A changed or unreadable original must stay in place.
+fn unchanged(mut source: impl std::io::Read, mut original: &[u8], scratch: &mut [u8]) -> bool {
+    if scratch.is_empty() {
+        return false;
+    }
+    loop {
+        match source.read(scratch) {
+            Ok(0) => return original.is_empty(),
+            Ok(n) => {
+                let Some(rest) = original.strip_prefix(&scratch[..n]) else {
+                    return false;
+                };
+                original = rest;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Retire the original files only after the runtime has committed a whole version.
 pub(super) fn migrate_files(
     old: &Path,
@@ -31,13 +51,16 @@ pub(super) fn migrate_files(
 
     // Never recursively remove a legacy folder. Leave unrelated files and any
     // input that changed while writing the new version in the original place.
+    let largest = blobs.iter().map(|(_, _, data)| data.len()).chain(display.iter().map(String::len)).max().unwrap_or(0);
+    let mut scratch = vec![0; largest.clamp(1, 256 << 10)];
+    let mut matches = |path: &Path, data: &[u8]| fs::File::open(path).is_ok_and(|file| unchanged(file, data, &mut scratch));
     for (_, path, data) in blobs {
-        if fs::read(&path).is_ok_and(|bytes| bytes == data) {
+        if matches(&path, &data) {
             let _ = fs::remove_file(path);
         }
     }
     if let Some(display) = display
-        && fs::read_to_string(&display_path).is_ok_and(|s| s == display)
+        && matches(&display_path, display.as_bytes())
     {
         let _ = fs::remove_file(display_path);
     }
@@ -107,4 +130,52 @@ pub(super) fn quarantine_legacy(root: &Path, name: &str, dir: &Path) -> std::io:
     }
     fs::rename(&old, &backup)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unchanged;
+    use std::io::{ErrorKind, Read};
+
+    #[test]
+    fn retirement_requires_a_complete_match() {
+        let mut buffer = [0; 3];
+        assert!(!unchanged(b"extra".as_slice(), b"", &mut []));
+        for original in [b"".as_slice(), b"one", b"two parts", b"last byte!"] {
+            assert!(unchanged(original, original, &mut buffer));
+            let mut longer = original.to_vec();
+            longer.push(0);
+            assert!(!unchanged(&longer[..], original, &mut buffer));
+            assert!(!unchanged(original, &longer, &mut buffer));
+            for i in 0..original.len() {
+                let mut changed = original.to_vec();
+                changed[i] ^= 1;
+                assert!(!unchanged(&changed[..], original, &mut buffer));
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_retries_interrupted_reads_but_keeps_uncertain_originals() {
+        struct Input(bool);
+        impl Read for Input {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    Err(ErrorKind::Interrupted.into())
+                } else {
+                    out[0] = b'x';
+                    Ok(1)
+                }
+            }
+        }
+        let mut buffer = [0; 8];
+        assert!(unchanged(Input(true).take(3), b"xxx", &mut buffer));
+        struct Failed;
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(ErrorKind::PermissionDenied.into())
+            }
+        }
+        assert!(!unchanged(b"xxx".as_slice().chain(Failed), b"xxx", &mut buffer));
+    }
 }
