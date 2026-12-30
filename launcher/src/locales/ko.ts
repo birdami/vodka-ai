@@ -2624,4 +2624,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "게임이 응답을 멈췄습니다. 게임이 컨트롤러를 찾을 때 USB 또는 Bluetooth 장치가 응답하지 않았습니다.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "필요 없는 USB 및 Bluetooth 장치를 분리한 다음 하나씩 다시 연결하세요.",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "다시 발생하면 설정에서 일시정지 메뉴의 ‘게임 종료’를 끄세요.",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "먼저 게임을 실행하세요. 그래픽 드라이버가 아직 셰이더 파이프라인을 컴파일하지 않았습니다. «셰이더 준비»만으로는 컴파일되지 않습니다.",
+  "Finish the required setup first.": "먼저 필수 설정을 완료하세요.",
+  "Wait for the installation to finish.": "설치가 끝날 때까지 기다리세요.",
 } satisfies Record<string, string>

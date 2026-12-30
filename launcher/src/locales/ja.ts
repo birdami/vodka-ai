@@ -2572,4 +2572,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "ゲームが応答しなくなりました。コントローラーを探したときに、USB または Bluetooth 機器が応答しませんでした。",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "不要な USB 機器と Bluetooth 機器を外し、1 台ずつ接続し直してください。",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "また起きる場合は、設定でポーズメニューの「ゲームを終了」をオフにしてください。",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "先にゲームを起動してください。グラフィックドライバーはまだシェーダーパイプラインをコンパイルしていません。「シェーダーを準備」だけではコンパイルされません。",
+  "Finish the required setup first.": "先に必要なセットアップを完了してください。",
+  "Wait for the installation to finish.": "インストールが完了するまでお待ちください。",
 } satisfies Record<string, string>

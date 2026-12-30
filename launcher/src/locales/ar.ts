@@ -2424,4 +2424,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "توقفت اللعبة عن الاستجابة. لم يستجب جهاز USB أو Bluetooth عندما بحثت اللعبة عن أذرع التحكم.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "افصل أجهزة USB و Bluetooth التي لا تحتاج إليها، ثم أعد توصيلها واحدًا تلو الآخر.",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "إذا تكرر ذلك، فأوقف «الخروج من اللعبة» في قائمة الإيقاف المؤقت من الإعدادات.",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "شغّل اللعبة أولاً: لم يقم برنامج تشغيل بطاقة الرسوميات بعد بتصريف خطوط أنابيب المظللات. «تجهيز المظللات» وحده لا يصرّفها.",
+  "Finish the required setup first.": "أكمل الإعداد المطلوب أولاً.",
+  "Wait for the installation to finish.": "انتظر حتى ينتهي التثبيت.",
 } satisfies Record<string, string>

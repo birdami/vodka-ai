@@ -2657,4 +2657,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "Игра перестала отвечать. USB- или Bluetooth-устройство не ответило, когда игра искала геймпады.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "Отключите ненужные USB- и Bluetooth-устройства, затем подключайте их обратно по одному.",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "Если это повторится, отключите в настройках «Выйти из игры» в меню паузы.",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Сначала запустите игру: графический драйвер ещё не скомпилировал шейдерные конвейеры. Одна кнопка «Подготовить шейдеры» их не компилирует.",
+  "Finish the required setup first.": "Сначала завершите обязательную настройку.",
+  "Wait for the installation to finish.": "Дождитесь завершения установки.",
 } satisfies Record<string, string>

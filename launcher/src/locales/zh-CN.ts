@@ -2632,4 +2632,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "游戏停止响应。游戏查找手柄时，有一个 USB 或蓝牙设备没有回应。",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "拔下不需要的 USB 设备并断开蓝牙设备，然后逐个重新连接。",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "如果再次发生，请在设置中关闭暂停菜单中的“退出游戏”。",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "请先运行游戏：显卡驱动尚未编译着色器管线。仅“准备着色器”不会编译它们。",
+  "Finish the required setup first.": "请先完成必需的设置。",
+  "Wait for the installation to finish.": "请等待安装完成。",
 } satisfies Record<string, string>

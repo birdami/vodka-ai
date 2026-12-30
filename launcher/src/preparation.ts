@@ -60,6 +60,21 @@ function shadersReady(profile?: string, renderer = state.config.launch.renderer)
   return preparedInputs === inputs || keptReady(key, inputs)
 }
 
+const NATIVE_KEY = 'vodka.native-shaders'
+
+/** Whether a start of the game has compiled Native's shaders for this card and driver; `compiled` is when it did. */
+function nativeShadersReady(compiled: number | null | undefined): boolean {
+  if (compiled == null) return false
+  if (!state.hardware) return true
+  const card = JSON.stringify([state.hardware.gpu, state.hardware.driverVersion])
+  let seen: { card?: string; compiled?: number } | null = null
+  try { seen = JSON.parse(localStorage.getItem(NATIVE_KEY) ?? 'null') } catch { /* Seen for the first time. */ }
+  // The record outlives a driver update, after which the game compiles everything again.
+  if (seen?.compiled === compiled && seen.card !== card) return false
+  try { localStorage.setItem(NATIVE_KEY, JSON.stringify({ card, compiled })) } catch { /* This session still knows. */ }
+  return true
+}
+
 function playWhenDone(): boolean {
   return launchAfter
 }
@@ -117,4 +132,4 @@ function finishPreparation(): boolean {
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }
 
-export { beginPreparation, finishPreparation, noteNativeStart, playWhenDone, setPlayWhenDone, shadersReady }
+export { beginPreparation, finishPreparation, nativeShadersReady, noteNativeStart, playWhenDone, setPlayWhenDone, shadersReady }

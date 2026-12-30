@@ -23,7 +23,7 @@ function fixture(overrides = {}) {
   const api = load('pages/benchmark.ts', {
     resolutionOptions,
     esc: String, t: String, tx: String, formatChoiceLabel: String, getLanguage: () => 'en',
-    isBusyProcess: () => false, shadersReady: () => true, icons: {}, virageIcon: '',
+    isBusyProcess: () => false, pathsReady: () => true, requiredSetupFailure: () => undefined, shadersReady: () => true, nativeShadersReady: () => true, icons: {}, virageIcon: '',
     config: { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x' } },
     values: {}, confirmAction: async () => true,
     openBenchmarkRun: async id => calls.push(['open', id]),
@@ -31,7 +31,7 @@ function fixture(overrides = {}) {
     benchmarkHistory: async () => idle, updateChrome() {}, definitions: new Map(),
     flushPendingWrites: async () => calls.push('flush'), startBenchmark: async () => calls.push('start'),
     ...overrides,
-  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start, selectable, unavailableReason, reportRuns })')
+  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start, watchWaiting, selectable, unavailableReason, reportRuns })')
   api.page.history = { ...idle }
   return { ...api, calls }
 }
@@ -70,11 +70,12 @@ test('Native needs its own preparation and labels runs independently of the curr
     hardware: { gpu: 'fixture' }, boot: { appVersion: '1' }, pathStates: { cacheDir: { state: 'ready' } },
     localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
   }
-  const prepare = () => load('preparation.ts', { ...bindings }, '({ beginPreparation, finishPreparation, shadersReady })')
+  const prepare = () => load('preparation.ts', { ...bindings }, '({ beginPreparation, finishPreparation, shadersReady, nativeShadersReady })')
   const preparation = prepare()
+  let compiled = null
   const { page, refresh, renderBenchmark, renderDetail } = fixture({
-    config, shadersReady: preparation.shadersReady,
-    benchmarkHistory: async () => ({ active: false, cacheReady: true, runs: [] }),
+    config, shadersReady: preparation.shadersReady, nativeShadersReady: preparation.nativeShadersReady,
+    benchmarkHistory: async () => ({ active: false, cacheReady: true, nativeReady: compiled, runs: [] }),
   })
   await refresh()
   assert.match(renderBenchmark(), /Benchmark · Native/)
@@ -88,14 +89,66 @@ test('Native needs its own preparation and labels runs independently of the curr
   }
   preparation.beginPreparation()
   preparation.finishPreparation()
-  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
   assert.equal(prepare().shadersReady(), true)
+  assert.match(renderBenchmark(), /data-bench-start disabled/, 'Prepare Shaders alone compiles nothing for the driver')
+  compiled = 1000
+  await refresh()
+  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
   const run = { id: 'run-2', started: 2, variant: 0, repeat: 1, track: 'atlantic', passes: [], settings: { renderer: 'native' } }
   page.history.runs = [run]
   config.launch.renderer = 'normal'
   assert.match(renderBenchmark(), /Native · Current settings/)
   assert.match(renderDetail(run), /Native · /)
   assert.match(renderDetail({ ...run, settings: {} }), /Legacy · /)
+})
+
+test('Native asks for a start of the game until its shaders are compiled', async () => {
+  const storage = new Map()
+  const hardware = { gpu: 'RTX 4090', driverVersion: '621.47' }
+  const config = {
+    paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' },
+    launch: { console: 'series-x', renderer: 'native' },
+  }
+  const { nativeShadersReady } = load('preparation.ts', {
+    state: undefined, config, hardware, localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
+  }, '({ nativeShadersReady })')
+  let compiled = null
+  let asked = 0
+  const { page, refresh, start, watchWaiting, renderBenchmark, calls } = fixture({
+    config, hardware, nativeShadersReady,
+    benchmarkHistory: async () => { asked++; return { active: false, cacheReady: false, nativeReady: compiled, runs: [] } },
+  })
+  const disabled = () => /data-bench-start disabled/.test(renderBenchmark())
+  await refresh()
+  assert.equal(disabled(), true)
+  assert.match(renderBenchmark(), /⚠️<\/span> Run the game first: your graphics driver has not compiled the shader pipelines yet/)
+  assert.match(renderBenchmark(), /data-process="play"/)
+  assert.doesNotMatch(renderBenchmark(), /data-process="shaders"/)
+  await start()
+  assert.deepEqual(calls, [], 'a blocked benchmark does not start')
+
+  // The game has been started and closed while the page stayed open.
+  compiled = 1000
+  await watchWaiting()
+  assert.equal(disabled(), false)
+  assert.doesNotMatch(renderBenchmark(), /data-process="play"/)
+  const before = asked
+  await watchWaiting()
+  assert.equal(asked, before, 'nothing is asked for once it is ready')
+
+  // Another driver has not compiled anything until a start of the game says so again.
+  hardware.driverVersion = '617.42'
+  assert.equal(disabled(), true)
+  compiled = 2000
+  await watchWaiting()
+  assert.equal(disabled(), false)
+
+  // Legacy keeps its own condition.
+  compiled = null
+  await refresh()
+  config.launch.renderer = 'normal'
+  assert.equal(disabled(), false)
+  assert.doesNotMatch(renderBenchmark(), /data-process="play"/)
 })
 
 test('A populated cache unlocks a restarted launcher and profile changes only add a hint', async () => {
@@ -245,4 +298,33 @@ test('A closed game window is told apart from a crash during the flight', () => 
   const detail = code => renderDetail({ id: 'a', passes: [], settings: {}, duration: 60, message: `Victory exited during flyover (${code}) (VIrage failed (exit code: 13))` })
   assert.match(detail(0), /The game window was closed/)
   assert.doesNotMatch(detail(3221225477), /The game window was closed/)
+})
+
+test('Start stays off while any condition is not met, and says each one under the button', () => {
+  const ready = () => ({ active: false, cacheReady: false, downloading: false, virageInstalled: true, virageVersion: '1.0.0', runs: [] })
+  const draw = overrides => {
+    const made = fixture(overrides)
+    made.page.history = ready()
+    return made.renderBenchmark()
+  }
+  assert.doesNotMatch(draw({}), /data-bench-start disabled|bench-blocked/)
+  for (const [overrides, said] of [
+    [{ pathsReady: () => false }, /Choose the game, VODKA and data folders/],
+    [{ requiredSetupFailure: () => ({ status: 'bad' }) }, /Finish the required setup first/],
+    [{ updateInstalling: true }, /Wait for the installation to finish/],
+    [{ runtimeBusy: true }, /Wait for the installation to finish/],
+    [{ setupBusy: 'setup' }, /Wait for the installation to finish/],
+    [{ runtimeAuto: { active: true } }, /Wait for the installation to finish/],
+    [{ process: { active: true, kind: 'shaders' } }, /Wait for shader preparation to finish/],
+    [{ isBusyProcess: () => true }, /Close the game before starting VIrage/],
+    [{ shadersReady: () => false }, /Prepare shaders before benchmarking/],
+  ]) {
+    const drawn = draw(overrides)
+    assert.match(drawn, /data-bench-start disabled/, String(said))
+    assert.match(drawn, /data-bench-start[^]*<\/button><\/div><div class="bench-blocked"[^>]*><p><span aria-hidden="true">⚠️<\/span>/)
+    assert.match(drawn, said)
+  }
+  // Two at once are both said.
+  const both = draw({ updateInstalling: true, shadersReady: () => false })
+  assert.equal(both.match(/⚠️/g).length, 2)
 })

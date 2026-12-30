@@ -2424,4 +2424,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "El juego dejó de responder. Un dispositivo USB o Bluetooth no respondió cuando el juego buscó mandos.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "Desconecta los dispositivos USB y Bluetooth que no necesites y vuelve a conectarlos uno a uno.",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "Si vuelve a ocurrir, desactiva «Salir del juego» en el menú de pausa en los ajustes.",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Ejecuta primero el juego: el controlador gráfico aún no ha compilado las pipelines de shaders. «Preparar shaders» por sí solo no las compila.",
+  "Finish the required setup first.": "Completa primero la configuración necesaria.",
+  "Wait for the installation to finish.": "Espera a que termine la instalación.",
 } satisfies Record<string, string>

@@ -2424,4 +2424,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "Oyun yanıt vermeyi bıraktı. Oyun kumanda ararken bir USB veya Bluetooth aygıtı yanıt vermedi.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "İhtiyacın olmayan USB ve Bluetooth aygıtlarını çıkar, sonra tek tek yeniden bağla.",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "Yine olursa ayarlardan duraklatma menüsündeki “Oyundan Çık” seçeneğini kapat.",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Önce oyunu çalıştırın: ekran kartı sürücünüz shader işlem hatlarını henüz derlemedi. Yalnızca “Shader’ları hazırla” bunları derlemez.",
+  "Finish the required setup first.": "Önce gerekli kurulumu tamamlayın.",
+  "Wait for the installation to finish.": "Kurulumun bitmesini bekleyin.",
 } satisfies Record<string, string>

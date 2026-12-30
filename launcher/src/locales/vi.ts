@@ -2595,4 +2595,7 @@ export default {
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "Trò chơi đã ngừng phản hồi. Một thiết bị USB hoặc Bluetooth không trả lời khi trò chơi tìm tay cầm.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "Rút các thiết bị USB và Bluetooth không cần thiết, rồi kết nối lại từng thiết bị một.",
   "If it happens again, turn off “Quit Game in the pause menu” in the settings.": "Nếu lại xảy ra, hãy tắt “Thoát trò chơi” trong menu tạm dừng ở phần cài đặt.",
+  "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Hãy chạy trò chơi trước: trình điều khiển đồ họa chưa biên dịch các pipeline shader. Chỉ “Chuẩn bị shader” thì chưa biên dịch chúng.",
+  "Finish the required setup first.": "Hãy hoàn tất phần thiết lập bắt buộc trước.",
+  "Wait for the installation to finish.": "Hãy chờ cài đặt xong.",
 } satisfies Record<string, string>
