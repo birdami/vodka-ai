@@ -521,6 +521,13 @@ pub(crate) fn note_scene(hash: &str, view: u32, title: Option<u64>) {
     }
 }
 
+/// A pass as the build compiled it (`build/shaders.rs`, `full_pt/passes.txt`).
+macro_rules! pass {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/full_pt/", $name, ".dxil"))
+    };
+}
+
 /// `VODKA_PT_DEV`: the passes are taken from `shaders` in the run's folder where
 /// it has them, and again each time the setting `reload` changes.
 fn dev() -> bool {
@@ -628,24 +635,24 @@ impl Steps {
         // SAFETY: a description of one argument, no root arguments.
         unsafe { host.device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut indirect)? };
         Ok(Steps {
-            tally: compute(root, &code("tally", include_bytes!("full_pt/tally.dxil")))?,
-            tally_more: compute(root, &code("tallyMore", include_bytes!("full_pt/tallyMore.dxil")))?,
-            tally_none: compute(root, &code("tallyNone", include_bytes!("full_pt/tallyNone.dxil")))?,
-            hints: compute(root, &code("hints", include_bytes!("full_pt/hints.dxil")))?,
-            cells_aim: compute(root, &code("cellsAim", include_bytes!("full_pt/cellsAim.dxil")))?,
-            cells_settle: compute(root, &code("cellsSettle", include_bytes!("full_pt/cellsSettle.dxil")))?,
-            aim: compute(root, &code("aim", include_bytes!("full_pt/aim.dxil")))?,
-            shoot: compute(root, &code("shoot", include_bytes!("full_pt/shoot.dxil")))?,
-            shade: compute(root, &code("shade", include_bytes!("full_pt/shade.dxil")))?,
-            shade_heavy: compute(root, &code("shadeHeavy", include_bytes!("full_pt/shadeHeavy.dxil")))?,
-            leaf_sun: compute(root, &code("leafSun", include_bytes!("full_pt/leafSun.dxil")))?,
-            go_on: compute(root, &code("goOn", include_bytes!("full_pt/goOn.dxil")))?,
-            settle: compute(root, &code("settle", include_bytes!("full_pt/settle.dxil")))?,
-            choose: compute(root, &code("choose", include_bytes!("full_pt/choose.dxil")))?,
-            look: compute(root, &code("look", include_bytes!("full_pt/look.dxil")))?,
-            mix: compute(root, &code("mix", include_bytes!("full_pt/mix.dxil")))?,
-            even_find: compute(root, &code("evenFind", include_bytes!("full_pt/evenFind.dxil")))?,
-            even: compute(root, &code("even", include_bytes!("full_pt/even.dxil")))?,
+            tally: compute(root, &code("tally", pass!("tally")))?,
+            tally_more: compute(root, &code("tallyMore", pass!("tallyMore")))?,
+            tally_none: compute(root, &code("tallyNone", pass!("tallyNone")))?,
+            hints: compute(root, &code("hints", pass!("hints")))?,
+            cells_aim: compute(root, &code("cellsAim", pass!("cellsAim")))?,
+            cells_settle: compute(root, &code("cellsSettle", pass!("cellsSettle")))?,
+            aim: compute(root, &code("aim", pass!("aim")))?,
+            shoot: compute(root, &code("shoot", pass!("shoot")))?,
+            shade: compute(root, &code("shade", pass!("shade")))?,
+            shade_heavy: compute(root, &code("shadeHeavy", pass!("shadeHeavy")))?,
+            leaf_sun: compute(root, &code("leafSun", pass!("leafSun")))?,
+            go_on: compute(root, &code("goOn", pass!("goOn")))?,
+            settle: compute(root, &code("settle", pass!("settle")))?,
+            choose: compute(root, &code("choose", pass!("choose")))?,
+            look: compute(root, &code("look", pass!("look")))?,
+            mix: compute(root, &code("mix", pass!("mix")))?,
+            even_find: compute(root, &code("evenFind", pass!("evenFind")))?,
+            even: compute(root, &code("even", pass!("even")))?,
             orders: host.uav_buffer(Pool::RayTracing, 256).ok_or_else(windows::core::Error::empty)?,
             indirect: indirect.ok_or_else(windows::core::Error::empty)?,
         })
@@ -775,33 +782,33 @@ fn make_own() -> Option<Own> {
     let make = || -> windows::core::Result<Own> {
         let host = crate::host::host().ok_or_else(windows::core::Error::empty)?;
         let device = &host.device;
-        let paths = &code("paths", include_bytes!("full_pt/paths.dxil"));
+        let paths = &code("paths", pass!("paths"));
         // SAFETY: the container holds the root signature it was compiled with.
         let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, paths)? };
         Ok(Own {
-            settings: compute(&root, &code("settings", include_bytes!("full_pt/settings.dxil")))?,
-            ready: compute(&root, &code("ready", include_bytes!("full_pt/ready.dxil")))?,
-            grid: compute(&root, &code("grid", include_bytes!("full_pt/grid.dxil")))?,
-            cells_find: compute(&root, &code("cellsFind", include_bytes!("full_pt/cellsFind.dxil")))?,
+            settings: compute(&root, &code("settings", pass!("settings")))?,
+            ready: compute(&root, &code("ready", pass!("ready")))?,
+            grid: compute(&root, &code("grid", pass!("grid")))?,
+            cells_find: compute(&root, &code("cellsFind", pass!("cellsFind")))?,
             paths: compute(&root, paths)?,
             steps: Steps::new(host, &root)?,
-            skin: compute(&root, &code("skin", include_bytes!("full_pt/skin.dxil")))?,
-            fog: compute(&root, &code("fog", include_bytes!("full_pt/fog.dxil")))?,
-            notes: compute(&root, &code("notes", include_bytes!("full_pt/notes.dxil")))?,
-            sun_trace: compute(&root, &code("sunTrace", include_bytes!("full_pt/sunTrace.dxil")))?,
-            sun_compose: compute(&root, &code("sunCompose", include_bytes!("full_pt/sunCompose.dxil")))?,
+            skin: compute(&root, &code("skin", pass!("skin")))?,
+            fog: compute(&root, &code("fog", pass!("fog")))?,
+            notes: compute(&root, &code("notes", pass!("notes")))?,
+            sun_trace: compute(&root, &code("sunTrace", pass!("sunTrace")))?,
+            sun_compose: compute(&root, &code("sunCompose", pass!("sunCompose")))?,
             glass: Panes {
-                find: compute(&root, &code("glassFind", include_bytes!("full_pt/glassFind.dxil")))?,
-                tally: compute(&root, &code("glassTally", include_bytes!("full_pt/glassTally.dxil")))?,
-                trace: compute(&root, &code("glassTrace", include_bytes!("full_pt/glassTrace.dxil")))?,
-                mix: compute(&root, &code("glassMix", include_bytes!("full_pt/glassMix.dxil")))?,
+                find: compute(&root, &code("glassFind", pass!("glassFind")))?,
+                tally: compute(&root, &code("glassTally", pass!("glassTally")))?,
+                trace: compute(&root, &code("glassTrace", pass!("glassTrace")))?,
+                mix: compute(&root, &code("glassMix", pass!("glassMix")))?,
                 orders: host.uav_buffer(Pool::RayTracing, 256).ok_or_else(windows::core::Error::empty)?,
             },
             water: Panes {
-                find: compute(&root, &code("waterFind", include_bytes!("full_pt/waterFind.dxil")))?,
-                tally: compute(&root, &code("waterTally", include_bytes!("full_pt/waterTally.dxil")))?,
-                trace: compute(&root, &code("waterTrace", include_bytes!("full_pt/waterTrace.dxil")))?,
-                mix: compute(&root, &code("waterMix", include_bytes!("full_pt/waterMix.dxil")))?,
+                find: compute(&root, &code("waterFind", pass!("waterFind")))?,
+                tally: compute(&root, &code("waterTally", pass!("waterTally")))?,
+                trace: compute(&root, &code("waterTrace", pass!("waterTrace")))?,
+                mix: compute(&root, &code("waterMix", pass!("waterMix")))?,
                 orders: host.uav_buffer(Pool::RayTracing, 256).ok_or_else(windows::core::Error::empty)?,
             },
             root,
@@ -895,7 +902,7 @@ pub(crate) fn before(list: &HostList, p: &HostPipeline, shifts: impl FnOnce() ->
     };
     match hash {
         PROBE_TRACE => {
-            run(&[("records", include_bytes!("full_pt/records.dxil"), [1, 1, 1])]);
+            run(&[("records", pass!("records"), [1, 1, 1])]);
             false
         }
         LIGHTS => {
@@ -903,31 +910,31 @@ pub(crate) fn before(list: &HostList, p: &HostPipeline, shifts: impl FnOnce() ->
             if LAST.swap(list.id(), Relaxed) != list.id() {
                 describe(p);
                 run(&[
-                    ("lampsBegin", include_bytes!("full_pt/lampsBegin.dxil"), [1, 1, 1]),
-                    ("lampsMask", include_bytes!("full_pt/lampsMask.dxil"), [64, 1, 1]),
-                    ("lampsCopy", include_bytes!("full_pt/lampsCopy.dxil"), [4, 1, 1]),
-                    ("sky", include_bytes!("full_pt/sky.dxil"), [4, 4, 1]),
-                    ("clouds", include_bytes!("full_pt/clouds.dxil"), [32, 32, 1]),
-                    ("skyFine", include_bytes!("full_pt/skyFine.dxil"), [32, 32, 1]),
+                    ("lampsBegin", pass!("lampsBegin"), [1, 1, 1]),
+                    ("lampsMask", pass!("lampsMask"), [64, 1, 1]),
+                    ("lampsCopy", pass!("lampsCopy"), [4, 1, 1]),
+                    ("sky", pass!("sky"), [4, 4, 1]),
+                    ("clouds", pass!("clouds"), [32, 32, 1]),
+                    ("skyFine", pass!("skyFine"), [32, 32, 1]),
                 ]);
             }
             false
         }
         SUN_RECORDS => {
-            run(&[("sunRecords", include_bytes!("full_pt/sunRecords.dxil"), [1, 1, 1])]);
+            run(&[("sunRecords", pass!("sunRecords"), [1, 1, 1])]);
             false
         }
         // Each time: the tables may move from frame to frame.
         MATERIALS => {
-            run(&[("materials", include_bytes!("full_pt/materials.dxil"), [1, 1, 1])]);
+            run(&[("materials", pass!("materials"), [1, 1, 1])]);
             false
         }
         SERIES => {
-            run(&[("series", include_bytes!("full_pt/series.dxil"), [1, 1, 1])]);
+            run(&[("series", pass!("series"), [1, 1, 1])]);
             false
         }
         LAMP_SHADOWS => {
-            run(&[("nightInputs", include_bytes!("full_pt/nightInputs.dxil"), [1, 1, 1])]);
+            run(&[("nightInputs", pass!("nightInputs"), [1, 1, 1])]);
             false
         }
         LAMP_TILES | GLEAM_FILTER | GLEAM_BLUR | CONES | PROBES | TILES | HAZE | MATTER | MOTION => false,
@@ -938,7 +945,7 @@ pub(crate) fn before(list: &HostList, p: &HostPipeline, shifts: impl FnOnce() ->
                 return false;
             }
             let Some(shifts) = shifts() else { return false };
-            run(&[("glassInputs", include_bytes!("full_pt/glassInputs.dxil"), [FULL.0, FULL.1, 1])]) && panes(list, shifts, 0)
+            run(&[("glassInputs", pass!("glassInputs"), [FULL.0, FULL.1, 1])]) && panes(list, shifts, 0)
         }
         WATERS => {
             WATERS_DONE.store(0, Relaxed);
@@ -948,8 +955,8 @@ pub(crate) fn before(list: &HostList, p: &HostPipeline, shifts: impl FnOnce() ->
             }
             let Some(shifts) = shifts() else { return false };
             run(&[
-                ("waterBegin", include_bytes!("full_pt/waterBegin.dxil"), [1, 1, 1]),
-                ("waterInputs", include_bytes!("full_pt/waterInputs.dxil"), [FULL.0, FULL.1, 1]),
+                ("waterBegin", pass!("waterBegin"), [1, 1, 1]),
+                ("waterInputs", pass!("waterInputs"), [FULL.0, FULL.1, 1]),
             ]) && panes(list, shifts, how)
         }
         SUN_FIRST => sun(list, shifts, run),
@@ -1013,7 +1020,7 @@ fn sun(
         return false;
     }
     let Some(shifts) = shifts() else { return false };
-    if run(&[("sunInputs", include_bytes!("full_pt/sunInputs.dxil"), [1, 1, 1])]) {
+    if run(&[("sunInputs", pass!("sunInputs"), [1, 1, 1])]) {
         SHIFTS.store(shifts, Relaxed);
         SUN_LIST.store(list.id(), Relaxed);
     }
@@ -1161,25 +1168,25 @@ fn gather(
         return false;
     }
     let (name, every): (&str, &'static [u8]) = if second {
-        ("gbufferFullB", include_bytes!("full_pt/gbufferFullB.dxil"))
+        ("gbufferFullB", pass!("gbufferFullB"))
     } else {
-        ("gbufferFullA", include_bytes!("full_pt/gbufferFullA.dxil"))
+        ("gbufferFullA", pass!("gbufferFullA"))
     };
     if !run(&[(name, every, [FULL.0, FULL.1, 1])]) {
         return false;
     }
-    if whole & 2 != 0 && !run(&[("lampsSame", include_bytes!("full_pt/lampsSame.dxil"), [4, 1, 1])]) {
+    if whole & 2 != 0 && !run(&[("lampsSame", pass!("lampsSame"), [4, 1, 1])]) {
         return false;
     }
-    if !run(&[("begin", include_bytes!("full_pt/begin.dxil"), [1, 1, 1])]) {
+    if !run(&[("begin", pass!("begin"), [1, 1, 1])]) {
         return false;
     }
     if whole & 4 != 0 {
         // Without it car paint has no varnish: no reason to stop.
         if second {
-            run(&[("paintB", include_bytes!("full_pt/paintB.dxil"), [FULL.0, FULL.1, 1])]);
+            run(&[("paintB", pass!("paintB"), [FULL.0, FULL.1, 1])]);
         } else {
-            run(&[("paintA", include_bytes!("full_pt/paintA.dxil"), [FULL.0, FULL.1, 1])]);
+            run(&[("paintA", pass!("paintA"), [FULL.0, FULL.1, 1])]);
         }
     }
     let haze = c.fog > 0.0 && c.split == 0.0;
@@ -1338,25 +1345,25 @@ pub(crate) fn after(list: &HostList, p: &HostPipeline) -> bool {
     let hash = s.shader.hash.as_str();
     let glass = if hash == PANE_TILES { GLASS.load(Relaxed) } else { 0 };
     let jobs: &[Job] = match hash {
-        HAZE if whole != 0 && FOG.load(Relaxed) => &[("fogLight", include_bytes!("full_pt/fogLight.dxil"), EVERY)],
+        HAZE if whole != 0 && FOG.load(Relaxed) => &[("fogLight", pass!("fogLight"), EVERY)],
         MOTION if whole != 0 => &[
-            ("putLight", include_bytes!("full_pt/putLight.dxil"), EVERY),
-            ("putWaves", include_bytes!("full_pt/putWaves.dxil"), [FULL.0 / 2, FULL.1 / 2, 1]),
+            ("putLight", pass!("putLight"), EVERY),
+            ("putWaves", pass!("putWaves"), [FULL.0 / 2, FULL.1 / 2, 1]),
         ],
-        MATTER if whole != 0 && !s.promoted_table_srvs.is_empty() => &[("matter", include_bytes!("full_pt/matter.dxil"), EVERY)],
-        MATTER if whole != 0 => &[("matterLists", include_bytes!("full_pt/matterLists.dxil"), EVERY)],
-        GLEAM_FILTER if whole & 4 != 0 => &[("putGleam", include_bytes!("full_pt/putGleam.dxil"), EVERY)],
-        GLEAM_BLUR if whole & 4 != 0 => &[("putGleamB", include_bytes!("full_pt/putGleamB.dxil"), EVERY)],
-        CONES if whole & 4 != 0 => &[("wideCone", include_bytes!("full_pt/wideCone.dxil"), EVERY)],
-        PROBES if CUT.load(Relaxed) & 1 != 0 => &[("noProbes", include_bytes!("full_pt/noProbes.dxil"), [64, 32, 1])],
-        TILES if CUT.load(Relaxed) & 2 != 0 => &[("noTiles", include_bytes!("full_pt/noTiles.dxil"), [1, 1, 1])],
-        PANE_TILES if whole & 4 != 0 && glass == 2 => &[("noPanes", include_bytes!("full_pt/noPanes.dxil"), [1, 1, 1])],
-        PANES if PANES_DONE.swap(0, Relaxed) == list.id() => &[("glassPut", include_bytes!("full_pt/glassPut.dxil"), EVERY)],
-        WATERS if WATERS_DONE.swap(0, Relaxed) == list.id() => &[("waterPut", include_bytes!("full_pt/waterPut.dxil"), EVERY)],
+        MATTER if whole != 0 && !s.promoted_table_srvs.is_empty() => &[("matter", pass!("matter"), EVERY)],
+        MATTER if whole != 0 => &[("matterLists", pass!("matterLists"), EVERY)],
+        GLEAM_FILTER if whole & 4 != 0 => &[("putGleam", pass!("putGleam"), EVERY)],
+        GLEAM_BLUR if whole & 4 != 0 => &[("putGleamB", pass!("putGleamB"), EVERY)],
+        CONES if whole & 4 != 0 => &[("wideCone", pass!("wideCone"), EVERY)],
+        PROBES if CUT.load(Relaxed) & 1 != 0 => &[("noProbes", pass!("noProbes"), [64, 32, 1])],
+        TILES if CUT.load(Relaxed) & 2 != 0 => &[("noTiles", pass!("noTiles"), [1, 1, 1])],
+        PANE_TILES if whole & 4 != 0 && glass == 2 => &[("noPanes", pass!("noPanes"), [1, 1, 1])],
+        PANES if PANES_DONE.swap(0, Relaxed) == list.id() => &[("glassPut", pass!("glassPut"), EVERY)],
+        WATERS if WATERS_DONE.swap(0, Relaxed) == list.id() => &[("waterPut", pass!("waterPut"), EVERY)],
         LAMP_TILES if whole & 2 != 0 => &[
-            ("lampsNone", include_bytes!("full_pt/lampsNone.dxil"), [1, 1, 1]),
-            ("lampsKnown", include_bytes!("full_pt/lampsKnown.dxil"), [16, 1, 1]),
-            ("lampsTaken", include_bytes!("full_pt/lampsTaken.dxil"), [60, 34, 1]),
+            ("lampsNone", pass!("lampsNone"), [1, 1, 1]),
+            ("lampsKnown", pass!("lampsKnown"), [16, 1, 1]),
+            ("lampsTaken", pass!("lampsTaken"), [60, 34, 1]),
         ],
         _ => return false,
     };

@@ -39,9 +39,10 @@ say(not left, 'no merge conflict left', ' '.join(left))
 
 # 3. The shaders are there and newer than nothing: every one the program asks for.
 rs = (GPU / 'full_pt.rs').read_text(encoding='utf-8')
-asked = set(re.findall(r'include_bytes!\("full_pt/(\w+)\.dxil"\)', rs))
-gone = sorted(a for a in asked if not (GPU / f'full_pt/{a}.dxil').exists())
-say(not gone, f'{len(asked)} shaders compiled', ' '.join(gone))
+asked = set(re.findall(r'\bpass!\("(\w+)"\)', rs))
+listed = {l.split()[2] for l in (GPU / 'full_pt/passes.txt').read_text(encoding='utf-8').splitlines() if l and not l.startswith('#')}
+say(asked == listed, f'{len(asked)} shaders in passes.txt', ' '.join(sorted(asked ^ listed)))
+BUILT = ROOT / 'target/pt-shaders'  # from pt/shaders.ps1
 
 # 3b. The buffer the program makes is as long as the shaders think, in both builds.
 def last(big):
@@ -105,14 +106,14 @@ def binds(p):
     text = subprocess.run([str(DXC[-1]), '-dumpbin', str(p)], capture_output=True, text=True, errors='replace').stdout
     found = re.findall(r'^;.*\s(?:CB|T|U|S)\d+\s+(cb|t|u|s)(\d+)(?:,space(\d+))?\s+(\d+|unbounded)\s*$', text, re.M)
     return {(k, int(n), int(s or 0)) for k, n, s, _ in found if k != 's'}
-if DXC and OWN.is_dir():
+if DXC and OWN.is_dir() and BUILT.is_dir():
     tried = 0
     for pass_, jobs in re.findall(r'^\s+([A-Z_]+)(?: if [^\n]*?)? => (&\[.*?\]\)?,|Some\(.*?\),)$', rs, re.M | re.S):
-        for name in re.findall(r'include_bytes!\("full_pt/(\w+)\.dxil"\)', jobs):
+        for name in re.findall(r'\bpass!\("(\w+)"\)', jobs):
             theirs = OWN / f'{hashes.get(pass_, "")}.compute.dxil'
-            if not theirs.exists() or name.endswith('Lists'): continue
+            if not theirs.exists() or not (BUILT / f'{name}.dxil').exists() or name.endswith('Lists'): continue
             tried += 1
-            lost = binds(GPU / f'full_pt/{name}.dxil') - binds(theirs) - {('u', 247, 1)}
+            lost = binds(BUILT / f'{name}.dxil') - binds(theirs) - {('u', 247, 1)}
             say(not lost, f'{name} on the pass {pass_}', ' '.join(f'{k}{n},space{s} missing' for k, n, s in sorted(lost)))
     say(tried > 0, f'{tried} shaders compared with VODKA\'s own versions')
 
