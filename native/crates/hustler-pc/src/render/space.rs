@@ -111,8 +111,9 @@ const SECOND: [u64; 8] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20, 9
 const MIN_SECOND: u64 = 72 << 20;
 const SECOND_FLOOR: u64 = 64 << 20;
 
-/// Whether the processor writes the card's memory in place: where the card can (with Resizable BAR on in the computer's firmware), unless the
-/// player turned it off (`LARP_RESIZABLE_BAR=off`). Else the card reads what the processor writes over the bus.
+/// Whether the processor writes the card's memory in place: where the card can (with Resizable BAR on in the computer's firmware) and a probe
+/// `GPU_UPLOAD` heap stays in local VRAM rather than spilling to shared system memory, unless overridden via `LARP_RESIZABLE_BAR=off|force`.
+/// Else the card reads what the processor writes over the bus (`Twins` in dedicated VRAM).
 pub(crate) fn in_place(device: &ID3D12Device) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -120,14 +121,128 @@ pub(crate) fn in_place(device: &ID3D12Device) -> bool {
         // SAFETY: a plain query into our own structure.
         let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32) };
         let can = asked.is_ok() && o16.GPUUploadHeapSupported.as_bool();
-        let wanted = !std::env::var("LARP_RESIZABLE_BAR").is_ok_and(|v| turned_off(&v));
-        tracing::info!(can, wanted, "PC renderer: Resizable BAR is {}", if can && wanted { "used" } else { "not used" });
-        can && wanted
+        let mode = rebar_mode(std::env::var("LARP_RESIZABLE_BAR").ok().as_deref());
+        let (use_rebar, reason) = match mode {
+            RebarMode::Off => (false, "disabled by LARP_RESIZABLE_BAR"),
+            RebarMode::Force => (can, if can { "forced on" } else { "driver reports no GPU_UPLOAD support" }),
+            RebarMode::Auto if !can => (false, "driver reports no GPU_UPLOAD support"),
+            RebarMode::Auto => match probe_gpu_upload_local(device) {
+                Ok(true) => (true, "probe stayed in local VRAM"),
+                Ok(false) => {
+                    tracing::warn!(
+                        "PC renderer: Resizable BAR GPU_UPLOAD probe failed or spilled to shared system memory; \
+                         using Twins in dedicated VRAM (set LARP_RESIZABLE_BAR=force to override)"
+                    );
+                    (false, "probe spilled or failed")
+                }
+                Err(why) => {
+                    tracing::debug!(why, "PC renderer: GPU_UPLOAD residency probe skipped");
+                    (true, "probe skipped")
+                }
+            },
+        };
+        tracing::info!(can, mode = ?mode, reason, "PC renderer: Resizable BAR is {}", if use_rebar { "used" } else { "not used" });
+        use_rebar
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebarMode {
+    Auto,
+    Off,
+    Force,
+}
+
+fn rebar_mode(value: Option<&str>) -> RebarMode {
+    let Some(v) = value else { return RebarMode::Auto };
+    let lower = v.trim().to_ascii_lowercase();
+    if turned_off(&lower) {
+        RebarMode::Off
+    } else if matches!(lower.as_str(), "force" | "forced") {
+        RebarMode::Force
+    } else {
+        RebarMode::Auto
+    }
 }
 
 fn turned_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")
+}
+
+/// Decides whether a temporary `GPU_UPLOAD` heap actually resides in local card VRAM.
+/// A capped BAR1 or driver fallback to system memory either fails `CreateHeap` or shows
+/// significant `NON_LOCAL` usage growth instead of `LOCAL` growth.
+fn gpu_upload_probe_is_local(probe_bytes: u64, create_ok: bool, local_delta: u64, nonlocal_delta: u64) -> bool {
+    if !create_ok || probe_bytes == 0 {
+        return false;
+    }
+    if nonlocal_delta > probe_bytes / 4 {
+        return false;
+    }
+    local_delta >= probe_bytes / 2
+}
+
+/// Choose probe size large enough to exceed a 256 MiB non-ReBAR aperture while leaving
+/// ample headroom on small cards. Returns `None` if current local headroom is too tight.
+fn gpu_upload_probe_size(local_budget: u64, local_used: u64) -> Option<u64> {
+    let free = local_budget.saturating_sub(local_used);
+    let probe: u64 = if local_budget >= 4 << 30 { 512 << 20 } else { 256 << 20 };
+    (free >= probe.saturating_mul(2)).then_some(probe)
+}
+
+fn probe_gpu_upload_local(device: &ID3D12Device) -> Result<bool, String> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
+    };
+    let query = |adapter: &IDXGIAdapter3, seg| -> Result<DXGI_QUERY_VIDEO_MEMORY_INFO, String> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain DXGI memory info query on the device's own adapter.
+        unsafe { adapter.QueryVideoMemoryInfo(0, seg, &mut info) }.map_err(|e| e.to_string())?;
+        Ok(info)
+    };
+    // SAFETY: plain DXGI lookup matching `device`'s LUID.
+    let adapter: IDXGIAdapter3 = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| e.to_string())?;
+        factory.EnumAdapterByLuid(device.GetAdapterLuid()).map_err(|e| e.to_string())?
+    };
+    let before_local = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    let before_nonlocal = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+    let Some(probe_bytes) = gpu_upload_probe_size(before_local.Budget, before_local.CurrentUsage) else {
+        return Err("insufficient free local budget for probe".into());
+    };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: probe_bytes,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: temporary probe heap, dropped before returning.
+    let created = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let (create_ok, local_delta, nonlocal_delta) = if created.is_ok() && heap.is_some() {
+        let after_local = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+        let after_nonlocal = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)?;
+        drop(heap);
+        (
+            true,
+            after_local.CurrentUsage.saturating_sub(before_local.CurrentUsage),
+            after_nonlocal.CurrentUsage.saturating_sub(before_nonlocal.CurrentUsage),
+        )
+    } else {
+        drop(heap);
+        (false, 0, 0)
+    };
+    let is_local = gpu_upload_probe_is_local(probe_bytes, create_ok, local_delta, nonlocal_delta);
+    tracing::info!(
+        probe_mb = probe_bytes >> 20,
+        create_ok,
+        local_delta_mb = local_delta >> 20,
+        nonlocal_delta_mb = nonlocal_delta >> 20,
+        is_local,
+        "PC renderer: GPU_UPLOAD residency probe"
+    );
+    Ok(is_local)
 }
 
 /// Memory of the card that the processor writes in place, or ordinary memory it writes combined where it cannot.
@@ -2285,6 +2400,36 @@ mod tests {
     fn the_player_can_turn_writing_in_place_off() {
         assert!(["off", "0", " OFF ", "false", "no"].into_iter().all(turned_off));
         assert!(["on", "1", "auto", ""].into_iter().all(|v| !turned_off(v)));
+    }
+
+    #[test]
+    fn rebar_mode_and_probe_decision_handle_capped_or_spilled_upload_heaps() {
+        assert_eq!(rebar_mode(None), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("auto")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("on")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("off")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some(" 0 ")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("false")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("no")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("force")), RebarMode::Force);
+        assert_eq!(rebar_mode(Some(" FORCED ")), RebarMode::Force);
+
+        let mb = 1u64 << 20;
+        // Sizing: 512 MiB on >=4 GiB budgets with >=1 GiB free, 256 MiB on smaller budgets.
+        assert_eq!(gpu_upload_probe_size(15_280 * mb, 500 * mb), Some(512 * mb));
+        assert_eq!(gpu_upload_probe_size(15_280 * mb, 14_500 * mb), None);
+        assert_eq!(gpu_upload_probe_size(3_500 * mb, 500 * mb), Some(256 * mb));
+        assert_eq!(gpu_upload_probe_size(3_500 * mb, 3_100 * mb), None);
+
+        // Decision: real ReBAR stays in LOCAL; capped/610.47-style spill hits NON_LOCAL or fails CreateHeap.
+        assert!(gpu_upload_probe_is_local(512 * mb, true, 512 * mb, 0));
+        assert!(gpu_upload_probe_is_local(512 * mb, true, 480 * mb, 32 * mb));
+        assert!(!gpu_upload_probe_is_local(512 * mb, false, 512 * mb, 0));
+        assert!(!gpu_upload_probe_is_local(512 * mb, true, 0, 512 * mb));
+        assert!(!gpu_upload_probe_is_local(512 * mb, true, 300 * mb, 212 * mb));
+        assert!(!gpu_upload_probe_is_local(512 * mb, true, 128 * mb, 0));
+        assert!(!gpu_upload_probe_is_local(0, true, 0, 0));
     }
 
     /// Run the tests with `LARP_RESIZABLE_BAR=off` as well: then this says that they had the other memory.
