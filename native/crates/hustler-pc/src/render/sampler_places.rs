@@ -8,12 +8,16 @@
 //!
 //! Somebody else may have been first all the same (an overlay, a mod). So one program is kept with the others that reads through every sampler of the
 //! list, and has to read what it should before any kept pipeline is used ([`hold`]).
+use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::Interface;
 
 use super::bindings::StaticSampler;
@@ -62,6 +66,77 @@ const READS: [f32; 27] = [
 const PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sampler_places.dxil"));
 /// The program that is kept: a number, and what the driver made of it.
 const FILE: &str = "places.bin";
+/// Known overlay/hook DLL basenames that can register static samplers before the renderer.
+const OVERLAY_DLLS: &[&str] = &[
+    "rtsshooks64.dll",
+    "discordhook64.dll",
+    "gameoverlayrenderer64.dll",
+    "graphics-hook64.dll",
+    "eosovh-win64-shipping.dll",
+    "reshade64.dll",
+    "specialk64.dll",
+    "nvspcap64.dll",
+    "owclient.dll",
+    "bdcam64.dll",
+    "fraps64.dll",
+];
+
+/// Whether `hold` should reuse an existing `places.bin` blob rather than regenerating it.
+/// An empty compiled cache starts a fresh epoch, so any existing probe blob is stale.
+pub(super) fn use_cached_probe(has_blob: bool, cache_empty: bool) -> bool {
+    has_blob && !cache_empty
+}
+
+/// Filters mapped image paths down to deduplicated overlay/hook DLL basenames.
+pub(super) fn overlay_modules(mapped_paths: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for path in mapped_paths {
+        let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        if base.is_empty() {
+            continue;
+        }
+        let lower = base.to_ascii_lowercase();
+        let matched = OVERLAY_DLLS.contains(&lower.as_str()) || lower.starts_with("medalencoder");
+        if matched && seen.insert(lower) {
+            found.push(base.to_owned());
+        }
+    }
+    found.sort_by_key(|name| name.to_ascii_lowercase());
+    found
+}
+
+/// Lists mapped PE images currently loaded in this process. Called only after a probe failure.
+fn mapped_images() -> Vec<String> {
+    let mut all = Vec::new();
+    let mut at = 0usize;
+    loop {
+        let mut of = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: plain query over this process's virtual address space.
+        if unsafe { VirtualQuery(Some(at as *const c_void), &mut of, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        if of.State == MEM_COMMIT && of.Type == MEM_IMAGE && of.BaseAddress == of.AllocationBase {
+            let mut name = [0u16; 520];
+            // SAFETY: same process query; output is truncated to the buffer length.
+            let len = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), of.BaseAddress, &mut name) } as usize;
+            if len > 0 {
+                all.push(String::from_utf16_lossy(&name[..len.min(name.len())]));
+            }
+        }
+        let end = (of.BaseAddress as usize).saturating_add(of.RegionSize);
+        if end <= at {
+            break;
+        }
+        at = end;
+    }
+    all
+}
+
+/// Returns known overlay/hook DLL basenames currently mapped into this process.
+pub(super) fn detect_overlays() -> Vec<String> {
+    overlay_modules(&mapped_images())
+}
 
 fn words(s: &StaticSampler) -> Words {
     let [u, v, w] = s.address;
@@ -259,31 +334,41 @@ fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue, signature: &ID3D12Roo
     }
 }
 
-/// Whether what was compiled in the runs before reads through the right samplers in this one: the program in `folder` says so. The first run there
-/// compiles it. An error: nothing that is kept there may be used now.
-pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &Path) -> Result<(), String> {
+/// Whether what was compiled in the runs before reads through the right samplers in this one: the program in `folder` says so. When
+/// `cache_empty` is true, any stale `places.bin` is skipped and a fresh probe is compiled and written for the current epoch.
+/// An error: nothing that is kept there may be used now.
+pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &Path, cache_empty: bool) -> Result<(), String> {
     let path = folder.join(FILE);
     let kept = std::fs::read(&path).unwrap_or_default();
-    let kept = kept.split_first_chunk().map(|(number, blob)| (u32::from_le_bytes(*number), blob)).filter(|(_, blob)| !blob.is_empty());
-    // (Refused: by another driver, and then the others begin anew, too.)
-    let kept = kept.and_then(|(number, blob)| probe(device, number, blob).ok());
-    let new = kept.is_none();
-    let (signature, state) = match kept {
-        Some(made) => made,
+    let parsed = kept.split_first_chunk().map(|(number, blob)| (u32::from_le_bytes(*number), blob)).filter(|(_, blob)| !blob.is_empty());
+    // When the compiled cache is empty, start a fresh probe epoch instead of checking a stale blob.
+    // Otherwise, if a cached blob is refused by the driver (driver change or corrupt bytes), regenerate it.
+    // If a cached blob loads and check_reads fails, never overwrite places.bin.
+    let cached = if use_cached_probe(parsed.is_some(), cache_empty) {
+        parsed.and_then(|(number, blob)| probe(device, number, blob).ok())
+    } else {
+        None
+    };
+    let new = cached.is_none();
+    let (signature, state, to_write) = match cached {
+        Some((signature, state)) => (signature, state, None),
         None => {
             // (A number of its own: the driver finds this in none of its own files, unless it was compiled with these very places.)
             let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
-            let made = probe(device, number, &[])?;
+            let (signature, state) = probe(device, number, &[])?;
             // SAFETY: a plain query, read within its size.
             let blob = unsafe {
-                let blob = made.1.GetCachedBlob().map_err(err("what was compiled"))?;
+                let blob = state.GetCachedBlob().map_err(err("what was compiled"))?;
                 std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
             };
-            std::fs::write(&path, [&number.to_le_bytes()[..], &blob].concat()).map_err(|e| format!("{}: {e}", path.display()))?;
-            made
+            (signature, state, Some([&number.to_le_bytes()[..], &blob].concat()))
         }
     };
-    check_reads(read(device, queue, &signature, &state)?, new)
+    check_reads(read(device, queue, &signature, &state)?, new)?;
+    if let Some(bytes) = to_write {
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 fn check_reads(read: [f32; 27], new: bool) -> Result<(), String> {
@@ -329,6 +414,53 @@ mod tests {
             name = compiled::name(name, &read.to_le_bytes());
         }
         assert_eq!(name, 0x8983_0bf0_e906_8180_d94d_a034_f05b_5e6e);
+    }
+
+    #[test]
+    fn use_cached_probe_only_when_blob_exists_and_cache_is_non_empty() {
+        assert!(!use_cached_probe(false, false));
+        assert!(!use_cached_probe(false, true));
+        assert!(!use_cached_probe(true, true));
+        assert!(use_cached_probe(true, false));
+    }
+
+    #[test]
+    fn overlay_modules_matches_case_insensitively_dedups_and_ignores_system_dlls() {
+        let paths = [
+            r"\Device\HarddiskVolume3\Windows\System32\ntdll.dll",
+            r"\Device\HarddiskVolume3\Windows\System32\KERNEL32.DLL",
+            r"\Device\HarddiskVolume3\Windows\System32\dxgi.dll",
+            r"\Device\HarddiskVolume3\Windows\System32\d3d12.dll",
+            r"C:\Program Files (x86)\RivaTuner Statistics Server\RTSSHooks64.dll",
+            r"C:\Program Files (x86)\RivaTuner Statistics Server\rtsshooks64.DLL",
+            r"C:\Users\Player\AppData\Local\Discord\app-1.0\DiscordHook64.dll",
+            r"C:/Games/Steam/GameOverlayRenderer64.dll",
+            r"C:\ProgramData\obs-studio-hook\graphics-hook64.dll",
+            r"C:\Program Files (x86)\Epic Games\EOSOVH-Win64-Shipping.dll",
+            r"C:\Games\ReShade64.dll",
+            r"C:\Program Files\SpecialK\SpecialK64.dll",
+            r"C:\WINDOWS\System32\DriverStore\nvspcap64.dll",
+            r"C:\Program Files (x86)\Overwolf\OwClient.dll",
+            r"C:\Users\Player\AppData\Local\Medal\MedalEncoder64.dll",
+            r"C:\Users\Player\AppData\Local\Medal\medalencoder64.dll",
+            "",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            overlay_modules(&paths),
+            vec![
+                "DiscordHook64.dll",
+                "EOSOVH-Win64-Shipping.dll",
+                "GameOverlayRenderer64.dll",
+                "graphics-hook64.dll",
+                "MedalEncoder64.dll",
+                "nvspcap64.dll",
+                "OwClient.dll",
+                "ReShade64.dll",
+                "RTSSHooks64.dll",
+                "SpecialK64.dll",
+            ]
+        );
     }
 
     #[test]
@@ -431,7 +563,7 @@ mod tests {
         let _theirs = (others == "first").then(|| OTHERS.map(|w| signature(&gpu.device, &[w], 0).expect("another's root signature")));
         let _places = take(&gpu.device).expect("the places");
         let began = std::time::Instant::now();
-        let held = hold(&gpu.device, &gpu.queue, Path::new(folder));
+        let held = hold(&gpu.device, &gpu.queue, Path::new(folder), false);
         println!("HELD {held:?} after {:.1} ms", began.elapsed().as_secs_f64() * 1000.0);
         // (Direct3D says itself that it cannot do anything with nonsense.)
         let complaints: Vec<_> = gpu.complaints().into_iter().filter(|c| others != "nonsense" || !c.contains("could not be understood")).collect();

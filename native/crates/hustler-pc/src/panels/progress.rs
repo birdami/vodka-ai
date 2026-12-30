@@ -21,6 +21,7 @@ struct Batch {
     detail: bool,
     pressure: Option<Pressure>,
     reclaiming: bool,
+    cache_disabled: bool,
 }
 
 #[derive(Default)]
@@ -67,10 +68,10 @@ impl Progress {
     // Keep the current and previous interval, including under the batch
     // threshold. Failures advance the meter without reporting a cache hit.
     pub(super) fn tick(&mut self, now: Instant, read: impl FnOnce() -> (u64, u64, ShaderWork)) -> bool {
-        self.sample(now, CacheProbe::current(), read)
+        self.sample(now, CacheProbe::current(), crate::render::cache_disabled().is_some(), read)
     }
 
-    fn sample(&mut self, now: Instant, probe: CacheProbe, read: impl FnOnce() -> (u64, u64, ShaderWork)) -> bool {
+    fn sample(&mut self, now: Instant, probe: CacheProbe, cache_disabled: bool, read: impl FnOnce() -> (u64, u64, ShaderWork)) -> bool {
         if self.hidden.probe || self.next.is_some_and(|at| now < at) {
             return false;
         }
@@ -110,6 +111,7 @@ impl Progress {
             detail: loading && building,
             pressure: work.pressure,
             reclaiming: work.pressure.is_some_and(|p| !p.commit) && crate::render::pipelines::reclaiming(),
+            cache_disabled: cache_disabled && waiting >= 10,
         });
         let changed = std::mem::replace(&mut self.visible, batch) != batch;
         previous != self.elapsed || (self.elapsed.is_none() && changed)
@@ -136,7 +138,7 @@ impl Progress {
                 } else {
                     p.warning()
                 }
-            }),
+            }).or_else(|| batch.cache_disabled.then(|| "Disk shader cache disabled (sampler mismatch)".into())),
         })
     }
 }
@@ -155,10 +157,28 @@ mod tests {
         ] {
             p.visible = Some(Batch {
                 count: (5, 10), loading: false, detail: false,
-                pressure: Some(Pressure { commit, slots: 1, workers: 6 }), reclaiming,
+                pressure: Some(Pressure { commit, slots: 1, workers: 6 }), reclaiming, cache_disabled: true,
             });
             assert!(matches!(p.notice(), Some(Notice::Progress { warning: Some(text), .. }) if text == expected));
         }
+    }
+
+    #[test]
+    fn disabled_cache_warns_when_waiting_reaches_ten_and_no_pressure_warning_is_active() {
+        let mut p = Progress::default();
+        let t = Instant::now();
+        p.start(Hidden::default(), || (10, 0, IDLE));
+        assert!(p.sample(t, CacheProbe::Idle, true, || (10, 10, BUILD)));
+        assert!(matches!(p.notice(), Some(Notice::Progress { warning: Some(text), .. })
+            if text == "Disk shader cache disabled (sampler mismatch)"));
+        assert!(p.sample(t + TICK, CacheProbe::Idle, true, || (11, 9, BUILD)));
+        assert!(matches!(p.notice(), Some(Notice::Progress { warning: None, .. })));
+        let pressure = ShaderWork { pressure: Some(Pressure { commit: true, slots: 2, workers: 6 }), ..BUILD };
+        assert!(p.sample(t + TICK * 2, CacheProbe::Idle, true, || (11, 12, pressure)));
+        assert!(matches!(p.notice(), Some(Notice::Progress { warning: Some(text), .. })
+            if text == "Low on virtual memory, 2 of 6 workers"));
+        assert!(p.sample(t + TICK * 3, CacheProbe::Idle, false, || (11, 12, BUILD)));
+        assert!(matches!(p.notice(), Some(Notice::Progress { warning: None, .. })));
     }
 
     #[test]
@@ -184,7 +204,7 @@ mod tests {
         p.start(hidden(false, "", " STARTUP "), || panic!());
         let now = Instant::now();
         let mut tick = |seconds, probe| {
-            let changed = p.sample(now + Duration::from_secs(seconds), probe, || panic!("queue hidden"));
+            let changed = p.sample(now + Duration::from_secs(seconds), probe, false, || panic!("queue hidden"));
             (changed, p.notice(), p.next.is_some())
         };
         assert_eq!(tick(0, CacheProbe::Pending), (false, None, true));
@@ -204,7 +224,7 @@ mod tests {
         let read = || (0, 0, ShaderWork::default());
         let probe = CacheProbe::Checking(start);
         for seconds in [12, 13] {
-            assert!(p.sample(start + Duration::from_secs(seconds), probe, read));
+            assert!(p.sample(start + Duration::from_secs(seconds), probe, false, read));
             assert!(matches!(p.notice(), Some(Notice::Progress { detail: Some(text), .. })
                 if text == format!("0:{seconds}, this can take over a minute")));
         }
@@ -215,14 +235,14 @@ mod tests {
         let mut p = Progress::default();
         let t = Instant::now();
         let read = || (0, 12, ShaderWork::default());
-        assert!(p.sample(t, CacheProbe::Checking(t), read));
-        assert!(!p.sample(t + TICK * 3, CacheProbe::Idle, read));
-        assert!(!p.sample(t + TICK * 4, CacheProbe::Checking(t + TICK * 4), read));
-        assert!(!p.sample(t + TICK * 7, CacheProbe::Checking(t + TICK * 4), read));
-        assert!(p.sample(t + TICK * 8, CacheProbe::Checking(t + TICK * 4), read));
+        assert!(p.sample(t, CacheProbe::Checking(t), false, read));
+        assert!(!p.sample(t + TICK * 3, CacheProbe::Idle, false, read));
+        assert!(!p.sample(t + TICK * 4, CacheProbe::Checking(t + TICK * 4), false, read));
+        assert!(!p.sample(t + TICK * 7, CacheProbe::Checking(t + TICK * 4), false, read));
+        assert!(p.sample(t + TICK * 8, CacheProbe::Checking(t + TICK * 4), false, read));
         assert!(matches!(p.notice(), Some(Notice::Progress { done: None, .. })));
-        assert!(!p.sample(t + TICK * 9, CacheProbe::Checking(t + TICK * 4), || (2, 10, ShaderWork::default())));
-        assert!(p.sample(t + TICK * 10, CacheProbe::Idle, || (5, 7, ShaderWork::default())));
+        assert!(!p.sample(t + TICK * 9, CacheProbe::Checking(t + TICK * 4), false, || (2, 10, ShaderWork::default())));
+        assert!(p.sample(t + TICK * 10, CacheProbe::Idle, false, || (5, 7, ShaderWork::default())));
         assert!(matches!(p.notice(), Some(Notice::Progress { done: Some((5, 12)), .. })));
     }
 
@@ -306,7 +326,7 @@ mod tests {
         assert!(!p.visible.unwrap().loading);
         assert!(p.tick(t + TICK * 6, || (58, 6, LOAD)));
         assert!(p.tick(t + TICK * 7, || (55, 10, IDLE)));
-        assert_eq!(p.visible.unwrap(), Batch { count: (0, 10), loading: false, detail: false, pressure: None, reclaiming: false });
+        assert_eq!(p.visible.unwrap(), Batch { count: (0, 10), loading: false, detail: false, pressure: None, reclaiming: false, cache_disabled: false });
     }
 
     #[test]

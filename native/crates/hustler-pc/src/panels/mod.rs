@@ -658,6 +658,7 @@ struct Panels {
     advisor: advisor::Advisor,
     progress: progress::Progress,
     view: advisor::View,
+    cache_seen: bool,
     load: Option<Load>,
     next: Option<Instant>,
     /// F10, F9, performance alert and shader progress.
@@ -824,15 +825,20 @@ impl Panels {
         let figures = FIGURES.load(Relaxed);
         let mode = advisor::Mode::from_setting(ALERTS.load(Relaxed));
         let old = self.view;
+        let cache_disabled = render::cache_disabled().is_some();
+        let overridden = mnk::panel_key() == 0x7a;
+        let mut cache_changed = false;
         if matches!(event, Some(Event::Alert)) {
-            self.advisor.press(old);
+            cache_changed = self.advisor.press_alert(old, cache_disabled);
         }
+        let cache_now = cache_disabled && !self.advisor.cache_dismissed();
+        cache_changed |= cache_now != self.cache_seen;
         let menu = self.menu.is_some();
         self.advisor.update(now, mode, menu || figures != 0, render::frames::so_far(), |fps, need_busy| {
             let compact_only = !menu && figures == 1 && mode != advisor::Mode::Always;
             load::sample(fps, need_busy && !compact_only)
         });
-        self.view = self.advisor.view(mode, mnk::menu_key(), mnk::panel_key() == 0x7a);
+        self.view = self.advisor.view(mode, mnk::menu_key(), overridden);
         menu_changed |= menu && old != self.view;
         let before = self.style;
         if menu_changed || another || matches!(event, Some(Event::Restyle)) || figures != self.figures {
@@ -848,7 +854,7 @@ impl Panels {
             self.progress.tick(now, render::shader_progress)
         };
         let notice_changed = another || opacity_changed || menu != had_menu || before.position != self.style.position
-            || old.banner_changed(self.view) || (!menu && progress_changed);
+            || old.banner_changed(self.view) || (!menu && progress_changed) || cache_changed;
         let move_panel = notice_changed || menu_changed || before.position != self.style.position
             || before.scale != self.style.scale || before.panel_opacity != self.style.panel_opacity;
         let figures_due = figures > 0 && (another || move_panel || figures != self.figures || self.next.is_none_or(|next| now >= next));
@@ -860,6 +866,7 @@ impl Panels {
             mnk::ALERT_KEY.arm(false);
             return;
         }
+        self.cache_seen = cache_now;
         if menu_changed {
             let opacity = (self.style.menu_opacity.unwrap_or(self.style.opacity) * 100.0).round() as u32;
             let theme = theme().for_opacity(opacity);
@@ -973,12 +980,17 @@ impl Panels {
         if let Some(p) = &progress {
             room.top_bottom = p.at[1] + p.size[1];
         }
-        self.painted[2] = self.view.notice(progress.is_some()).and_then(|view| draw(room, view));
+        let cache_notice = render::cache_disabled()
+            .and_then(|info| self.advisor.cache_notice(Some(&info.suspects), mnk::panel_key() == 0x7a));
+        self.painted[2] = cache_notice
+            .or_else(|| self.view.notice(progress.is_some()))
+            .and_then(|view| draw(room, view));
         self.painted[3] = progress;
     }
 
     fn takes_alert_key(&self) -> bool {
-        self.menu.is_none() && self.view.takes_key() && (self.painted[2].is_some() || self.view.always())
+        let cache_key = self.advisor.cache_takes_key(render::cache_disabled().is_some(), mnk::panel_key() == 0x7a);
+        self.menu.is_none() && (cache_key || self.view.takes_key()) && (self.painted[2].is_some() || self.view.always())
     }
 }
 

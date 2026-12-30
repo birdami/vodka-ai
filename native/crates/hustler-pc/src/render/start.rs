@@ -9,7 +9,7 @@
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -41,6 +41,21 @@ use super::submit::Submission;
 use super::textures::Textures;
 use super::views::{Views, Writer};
 use crate::system::window;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CacheDisabled {
+    #[allow(dead_code)]
+    pub(crate) reason: String,
+    pub(crate) suspects: Vec<String>,
+    #[allow(dead_code)]
+    pub(crate) folder: PathBuf,
+}
+
+static CACHE_DISABLED: OnceLock<CacheDisabled> = OnceLock::new();
+
+pub(crate) fn cache_disabled() -> Option<&'static CacheDisabled> {
+    CACHE_DISABLED.get()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CacheProbe {
@@ -115,9 +130,46 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 /// does without: all is compiled at its first use.
 pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
+    if std::env::var("LARP_PC_RENDER_RESET_CACHE").is_ok_and(|v| v.trim() == "1") {
+        match compiled::reset_cache(folder) {
+            Ok(removed) => tracing::info!(removed, folder = %folder.display(), "PC renderer: reset compiled pipeline cache (LARP_PC_RENDER_RESET_CACHE=1)"),
+            Err(why) => tracing::warn!(why, folder = %folder.display(), "PC renderer: failed to reset compiled pipeline cache"),
+        }
+    }
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
-    let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
-    let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
+    let compiled = compiled::card(device)
+        .and_then(|head| Compiled::open(folder, head))
+        .map_err(say)
+        .ok()
+        .and_then(|all| {
+            let cache_empty = all.is_empty();
+            match sampler_places::hold(device, queue, folder, cache_empty) {
+                Ok(()) => Some(all),
+                Err(why) => {
+                    let suspects = sampler_places::detect_overlays();
+                    let _ = CACHE_DISABLED.set(CacheDisabled {
+                        reason: why.clone(),
+                        suspects: suspects.clone(),
+                        folder: folder.to_owned(),
+                    });
+                    say(why);
+                    if suspects.is_empty() {
+                        tracing::warn!(
+                            folder = %folder.display(),
+                            "PC renderer: sampler order mismatch disabled disk shader cache; disable overlays or launch once with LARP_PC_RENDER_RESET_CACHE=1"
+                        );
+                    } else {
+                        let list = suspects.join(", ");
+                        tracing::warn!(
+                            suspects = %list,
+                            folder = %folder.display(),
+                            "PC renderer: sampler order mismatch disabled disk shader cache; suspected overlays: {list}; disable overlays or launch once with LARP_PC_RENDER_RESET_CACHE=1"
+                        );
+                    }
+                    None
+                }
+            }
+        });
     if compiled.is_some() {
         let off = if card::is_amd() { "stays on for AMD" } else { driver::without_its_own(device) };
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());

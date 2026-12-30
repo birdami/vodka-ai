@@ -266,6 +266,10 @@ impl Compiled {
         lock(&self.known).len()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub(super) fn not_written(&self) -> u64 {
         self.counts.not_written.load(Relaxed)
     }
@@ -301,6 +305,35 @@ impl Drop for Compiled {
     }
 }
 
+/// Removes compiled-epoch cache artifacts while strictly preserving discovery files
+/// (`drawn.bin`, `created.bin`, `collected.txt`, `programs.bin`).
+pub(super) fn reset_cache(folder: &Path) -> Result<usize, String> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(format!("{}: {e}", folder.display())),
+    };
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let compiled_file = matches!(name, "places.bin" | CODE | LIST)
+            || (name.starts_with("ready-") && name.ends_with(".bin"))
+            || (name.starts_with("finished-") && name.ends_with(".bin"));
+        if !compiled_file {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -314,6 +347,38 @@ pub(super) mod tests {
 
     fn blob(n: u8, len: usize) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(13) ^ n).collect()
+    }
+
+    #[test]
+    fn reset_cache_removes_compiled_epoch_files_and_preserves_discovery_files() {
+        let at = folder("reset-cache");
+        std::fs::create_dir_all(&at).unwrap();
+        let to_remove = [
+            "places.bin",
+            CODE,
+            LIST,
+            "ready-0123456789abcdef.bin",
+            "finished-5b2c7ac7e4c6900b.bin",
+        ];
+        let to_keep = [
+            "drawn.bin",
+            "created.bin",
+            "collected.txt",
+            "programs.bin",
+        ];
+        for name in to_remove.into_iter().chain(to_keep) {
+            std::fs::write(at.join(name), b"data").unwrap();
+        }
+        assert_eq!(reset_cache(&at).unwrap(), to_remove.len());
+        for name in to_remove {
+            assert!(!at.join(name).exists(), "{name} should be removed");
+        }
+        for name in to_keep {
+            assert!(at.join(name).exists(), "{name} should be preserved");
+        }
+        assert_eq!(reset_cache(&at).unwrap(), 0);
+        assert_eq!(reset_cache(&at.join("missing")).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&at);
     }
 
     #[test]
