@@ -397,6 +397,14 @@ fn texture_stepdown_requires_pressure_and_waits_for_headroom() {
 }
 
 #[test]
+fn texture_stepdown_ignores_zero_budget() {
+    assert!(!should_shrink_textures(false, [1, 0]));
+    assert!(!should_shrink_textures(true, [1, 0]));
+    assert!(!should_shrink_textures(false, [0, 0]));
+    assert!(!should_shrink_textures(true, [0, 0]));
+}
+
+#[test]
 fn texture_stepdown_scales_recovery_for_small_budgets() {
     for (cap, margin) in [(512_u64, 64_u64), (1024, 128), (1536, 192), (2048, 256)] {
         let budget = cap << 20;

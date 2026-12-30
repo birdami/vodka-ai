@@ -730,8 +730,9 @@ impl<'a> TextureShrink<'a> {
 
 fn should_shrink_textures(active: bool, [used, budget]: [u64; 2]) -> bool {
     const RECOVERY: u64 = 512 << 20;
+    // A zero budget is missing or invalid and must not trigger a false shrink.
     // Small card budgets need a reachable recovery margin too.
-    used > budget || (active && budget - used < RECOVERY.min(budget / 8))
+    budget > 0 && (used > budget || (active && budget - used < RECOVERY.min(budget / 8)))
 }
 
 /// Let the engine choose texture dimensions for subsequent lists. The pool allocates every
