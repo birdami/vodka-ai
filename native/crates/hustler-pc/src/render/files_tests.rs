@@ -1040,3 +1040,17 @@ fn blocks_of_memory_are_used_again() {
     drop(other);
     assert_eq!(lock(&all.0).1, 8192 + 4096);
 }
+
+#[test]
+fn a_large_texture_copy_is_discarded_after_its_callback() {
+    let data = vec![43u8; 9 << 20];
+    let at = data.as_ptr() as u64;
+    for n in [8 << 20, 1 << 20, 9 << 20] {
+        with_copy(at, n, |value| {
+            let (digest, bytes) = value.unwrap();
+            assert!(bytes == &data[..n]);
+            assert_eq!(digest, sum(&data[..n]));
+        });
+        assert_eq!(COPY.with_borrow(Vec::capacity), if n > 8 << 20 { 0 } else { 8 << 20 });
+    }
+}

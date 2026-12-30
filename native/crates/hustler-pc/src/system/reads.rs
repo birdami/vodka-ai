@@ -154,12 +154,11 @@ impl Lanes {
 
     /// Take only consecutive pieces at the front of this lane. Charge each one its usual share.
     fn behind(&mut self, lane: usize, first: &Read) -> Vec<Underway> {
-        const TOGETHER: u64 = 256 << 10;
         const GAP: u64 = 4 << 10;
         let mut all = Vec::new();
         let Some((file, from, mut end)) = first.piece() else { return all };
         while let Some((other, at, next_end)) = self.waiting[lane].front().and_then(|next| next.read.piece()) {
-            if !std::ptr::eq(file, other) || at < end || at - end > GAP || next_end - from > TOGETHER {
+            if !std::ptr::eq(file, other) || at < end || at - end > GAP || next_end - from > TOGETHER as u64 {
                 break;
             }
             let Some(next) = self.pop(lane) else { break };
@@ -351,6 +350,11 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Largest span of a joined file read.
+const TOGETHER: usize = 256 << 10;
+/// Shared idle allowance for compressed input and texture cache probes.
+const KEPT: usize = 16 << 20;
+
 /// What a thread keeps for its reads.
 #[derive(Default)]
 struct Room {
@@ -365,7 +369,6 @@ struct Room {
 impl Room {
     /// Share one idle allowance between file input and the texture cache probe. Keep the smaller warm buffer.
     fn tidy(&mut self) {
-        const KEPT: usize = 16 << 20;
         for buffer in [&mut self.packed, &mut self.other] {
             if buffer.capacity() > KEPT {
                 *buffer = Vec::new();
@@ -395,9 +398,21 @@ impl<T: Into<String>> From<T> for Wrong {
     }
 }
 
+/// Keep normal growth until doubling would exceed the largest possible read.
+fn joined(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
+    if bytes > buffer.capacity() && bytes <= TOGETHER && buffer.capacity() > TOGETHER / 2 {
+        buffer.reserve_exact(TOGETHER - buffer.len());
+    }
+    part(buffer, bytes)
+}
+
 /// The first so many bytes of a buffer, which grows for them.
 fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
     if buffer.len() < bytes {
+        // Above the idle limit the buffer goes away after this read and its retries.
+        if bytes > KEPT {
+            buffer.reserve_exact(bytes - buffer.len());
+        }
         buffer.resize(bytes, 0);
     }
     &mut buffer[..bytes]
@@ -514,7 +529,7 @@ impl Reads {
             return;
         };
         let mut together = std::mem::take(&mut room.together);
-        let bytes = part(&mut together, (end - from) as usize);
+        let bytes = joined(&mut together, (end - from) as usize);
         let began = Instant::now();
         let read = file.read(from, bytes).is_ok();
         self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);

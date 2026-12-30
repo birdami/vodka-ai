@@ -63,6 +63,30 @@ fn what_is_late_is_not_unpacked_behind_the_game() {
 }
 
 #[test]
+fn joined_reads_stop_growing_at_the_largest_span() {
+    let mut buffer = Vec::new();
+    joined(&mut buffer, TOGETHER - 4096).fill(7);
+    let larger = joined(&mut buffer, TOGETHER - 1);
+    assert_eq!((larger[0], larger[TOGETHER - 4097], larger[TOGETHER - 2]), (7, 7, 0));
+    assert_eq!(buffer.capacity(), TOGETHER);
+    let before = buffer.as_ptr();
+    assert_eq!(joined(&mut buffer, TOGETHER).last(), Some(&0));
+    assert_eq!(buffer.as_ptr(), before);
+}
+
+#[test]
+fn oversize_input_grows_only_for_the_current_read() {
+    let mut room = Room::default();
+    part(&mut room.packed, KEPT);
+    room.tidy();
+    assert_eq!(room.packed.capacity(), KEPT);
+    part(&mut room.packed, KEPT + 1);
+    assert_eq!(room.packed.capacity(), KEPT + 1);
+    room.tidy();
+    assert_eq!(room.packed.capacity(), 0);
+}
+
+#[test]
 fn file_and_cache_scratch_share_one_idle_allowance() {
     const MIB: usize = 1 << 20;
     for (file, probe, kept) in [
@@ -477,4 +501,22 @@ fn many_threads_ask_at_once() {
             });
         }
     });
+}
+
+#[test]
+fn a_large_stream_can_follow_one_just_below_the_idle_limit() {
+    threads();
+    let folder = Folder::new("oversize");
+    let ours = Reads::new(1, None);
+    let mut room = Room::default();
+    for (i, n) in [KEPT - 4096, KEPT].into_iter().enumerate() {
+        let original = vec![37; n];
+        let packed = stream(&original);
+        let file = folder.file(if i == 0 { "small.bin" } else { "large.bin" }, &packed).file();
+        let mut out = vec![0; n];
+        let read = read_from(Source::File(file, 0), packed.len(), Packing::Stream, &mut out);
+        assert!(ours.do_it(&read, None, &mut room, Instant::now()));
+        assert!(out == original);
+        assert_eq!(room.packed.capacity(), if i == 0 { packed.len() } else { 0 });
+    }
 }

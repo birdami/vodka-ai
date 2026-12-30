@@ -803,6 +803,10 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
+        // A copy too large to keep does not need spare capacity.
+        if bytes > KEEP && bytes > copy.capacity() {
+            copy.reserve_exact(bytes - copy.len());
+        }
         copy.resize(bytes, 0);
         let done = copied(address, copy);
         let r = look(done.then(|| (sum(copy), &copy[..])));
