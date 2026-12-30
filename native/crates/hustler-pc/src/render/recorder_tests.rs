@@ -935,9 +935,9 @@ fn reads(name: &str, flags: u32, code: Vec<u8>) -> bool {
     listing::begin(&d.gpu.device, &looks).unwrap();
     unsafe {
         d.set(constants + 8, 79u32);
-        d.rec.dispatch([0; 3], Some(HIGH + 0x2000));
+        d.rec.dispatch([0; 3], Some(Record { address: HIGH + 0x2000, offset: None }));
         assert_eq!(d.results(want.len()), want);
-        without_list_clone(|| d.rec.dispatch([0; 3], Some(HIGH + 0x200c)));
+        without_list_clone(|| d.rec.dispatch([0; 3], Some(Record { address: HIGH + 0x200c, offset: None })));
         want[0] = 79;
         assert_eq!(d.results(want.len()), want);
     }

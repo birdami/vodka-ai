@@ -1127,6 +1127,16 @@ impl Space {
         self.backed_in_window(address, len)
     }
 
+    /// Whether memory stands behind `len` bytes at both addresses, and they lie in one buffer of the card's as far apart as the addresses say.
+    /// (The frames' data is a buffer of its own, whatever lies beside it.)
+    pub(crate) fn in_one_buffer(&self, a: u64, b: u64, len: u64) -> bool {
+        if !self.backed(a, len) || !self.backed(b, len) || self.in_arena(a) != self.in_arena(b) {
+            return false;
+        }
+        let (Some((of_a, at_a)), Some((of_b, at_b))) = (self.place(a), self.place(b)) else { return false };
+        of_a.as_raw() == of_b.as_raw() && a.wrapping_sub(b) == at_a.wrapping_sub(at_b)
+    }
+
     #[inline]
     fn backed_in_window(&self, address: u64, len: u64) -> bool {
         let first = address / GRANULE;
@@ -2266,6 +2276,27 @@ mod tests {
         space.back(seam - 1, 2).expect("both windows");
         assert!(space.backed(start, 3 * GRANULE + 1));
         drop(space); // Submit and settle the pending mappings before checking the debug queue.
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn records_beside_each_other_are_in_one_buffer_only_inside_it() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let seam = 5 * STEP;
+        space.back(seam - 64, 128).expect("both sides of a seam");
+        space.back(seam + 2 * GRANULE, 1).expect("one with a hole before it");
+        assert!(space.in_one_buffer(seam, seam + 64, 12));
+        assert!(!space.in_one_buffer(seam - 64, seam, 12), "another window's buffer");
+        assert!(!space.in_one_buffer(seam + 2 * GRANULE - 64, seam + 2 * GRANULE, 12), "no memory in front");
+        assert!(!space.in_one_buffer(0, 64, 12));
+        let arena = 9 * STEP + GRANULE;
+        space.back(arena - GRANULE, 1).expect("memory before the frames' data");
+        space.arena(arena, 1 << 20, 1 << 19, 1 << 19).expect("the frames' data");
+        assert!(space.in_one_buffer(arena, arena + 64, 12));
+        assert!(!space.in_one_buffer(arena - 64, arena, 12), "what lies before the frames' data");
+        drop(space);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
