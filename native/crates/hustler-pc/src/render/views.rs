@@ -339,6 +339,12 @@ enum Keep {
     File(FileTexture),
 }
 
+/// Retired views only keep the resource alive. Their words and plane are no longer read.
+enum Retired {
+    Ours(Arc<Tex>),
+    File { _place: Arc<super::files_card::Made> },
+}
+
 /// How a slot shows a texture of ours: the view's words as the card takes them, and which plane they are of.
 #[derive(Clone, Copy)]
 struct How {
@@ -526,7 +532,7 @@ pub(crate) struct Views {
     kept: Box<[AtomicU64]>,
     keeps: Box<[Shard<Map<u32, Keep>>]>,
     /// What was written over, until no list reads it.
-    old: Mutex<VecDeque<(u64, Keep)>>,
+    old: Mutex<VecDeque<(u64, Retired)>>,
     frame: AtomicU64,
     /// [`Views::let_go_of`].
     went: AtomicU64,
@@ -639,7 +645,11 @@ impl Views {
 
     /// Keeps something until no list reads it.
     fn past(&self, k: Keep) {
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+        let owner = match k {
+            Keep::Ours(t, _) => Retired::Ours(t),
+            Keep::File(t) => Retired::File { _place: t.into_place() },
+        };
+        self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), owner));
     }
 
     /// The heaps every list of ours sets.
@@ -1065,7 +1075,7 @@ impl Views {
         };
         drop(shard);
         if let Some(k) = before {
-            self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+            self.past(k);
         }
         turn
     }
@@ -1196,7 +1206,7 @@ impl Views {
         }
         let gone: VecDeque<_> = {
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
-            let (gone, others) = old.drain(..).partition(|(_, k)| is(k));
+            let (gone, others) = old.drain(..).partition(|(_, k)| matches!(k, Retired::Ours(t) if these.contains(&t.id)));
             *old = others;
             gone
         };
@@ -1883,7 +1893,7 @@ impl Views {
         {
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
             while old.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-                done.extend(old.pop_front());
+                done.extend(old.pop_front().map(|(_, owner)| owner));
             }
         }
         // (Released outside the lock: the last holder of a texture frees it.)
@@ -2128,6 +2138,11 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn retired_views_keep_only_the_owner_and_age() {
+        assert!(size_of::<(u64, Retired)>() < size_of::<(u64, Keep)>());
+    }
 
     #[test]
     fn persistent_table_updates_keep_the_two_words_together() {
