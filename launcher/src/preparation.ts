@@ -52,17 +52,18 @@ function keptReady(profile: string): boolean {
 }
 
 function shadersReady(profile?: string): boolean {
-  if (state.config.launch.renderer === 'native' && nativeDoubt) return false
+  if (state.config.launch.renderer === 'native' && nativeAnswer) return nativeAnswer === 'current'
   if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs(profile) || keptReady(profile)
   return (!!preparedInputs && preparedInputs === preparationInputs()) || keptReady(state.config.launch.console)
 }
 
-// The records are the launcher's own notes. Native also ties a preparation to its programs, the game and the card,
-// so it is asked: a replaced program or an updated game would otherwise still read as ready.
+// The records are the launcher's own notes. For Native they can be wrong both ways: they miss a replaced program or
+// an updated game, and go stale over what Native does not prepare for, such as depth of field changed in the game.
+// So Native is asked, and where it has answered, its answer decides.
 let askedAbout = ''
 let knownAbout = ''
 let nativeQuestion = 0
-let nativeDoubt: 'asking' | 'outdated' | undefined
+let nativeAnswer: 'asking' | 'current' | 'outdated' | undefined
 
 // Asked at the first draw, after every run, and for another game or cache folder. Until the first answer about
 // those folders, nothing reads as ready.
@@ -74,14 +75,14 @@ async function checkNativePreparation(): Promise<void> {
   if (about === askedAbout) return
   askedAbout = about
   const mine = ++nativeQuestion
-  if (about !== knownAbout) nativeDoubt = 'asking'
+  if (about !== knownAbout) nativeAnswer = 'asking'
   redrawReadiness()
   let fits: boolean | null = null
   try { fits = await invoke<boolean | null>('native_preparation_current', { config: state.config }) }
   catch { /* It cannot say, and the record stands. */ }
   if (mine !== nativeQuestion) return
   knownAbout = about
-  nativeDoubt = fits === false ? 'outdated' : undefined
+  nativeAnswer = fits == null ? undefined : fits ? 'current' : 'outdated'
   redrawReadiness()
 }
 
@@ -96,10 +97,15 @@ function redrawReadiness(): void {
   views.renderPane('Benchmark')
 }
 
+function forgetNativeAnswer(): void {
+  nativeQuestion++
+  nativeAnswer = undefined
+}
+
 // A preparation or a start that just got through is newer than any answer.
 function nativeIsCurrent(): void {
   nativeQuestion++
-  nativeDoubt = undefined
+  nativeAnswer = 'current'
 }
 
 function playWhenDone(): boolean {
@@ -115,6 +121,7 @@ function beginPreparation(): void {
     paths: preparationPaths(), settings: preparationInputs(), profile: state.config.launch.console,
     native: state.config.launch.renderer === 'native',
   }
+  if (activeInputs.native) forgetNativeAnswer()
   preparedProfiles.delete(activeInputs.profile)
   keepPreparation(activeInputs.profile)
   preparedInputs = undefined

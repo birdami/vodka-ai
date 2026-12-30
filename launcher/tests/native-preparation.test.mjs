@@ -107,3 +107,21 @@ test('Recheck all asks again, for a change made while the launcher is open', asy
   assert.equal(launcher.shadersReady(), false)
   assert.equal(bindings.asked, 2)
 })
+
+test('where Native says current, a setting it does not prepare for cannot make the shaders stale', async () => {
+  const { launcher, bindings } = await fixture(() => true)
+  // The game writes this when it is left; the record was made without it.
+  bindings.values.depth_of_field = 'on'
+  assert.equal(launcher.shadersReady(), false, 'the record alone says not ready')
+  await launcher.checkNativePreparation()
+  assert.equal(launcher.shadersReady(), true)
+  await launcher.recheckNativePreparation()
+  assert.equal(launcher.shadersReady(), true)
+})
+
+test('a preparation under way is not ready on the strength of the answer about the one before it', async () => {
+  const { launcher } = await fixture(() => true)
+  await launcher.checkNativePreparation()
+  launcher.beginPreparation()
+  assert.equal(launcher.shadersReady(), false)
+})

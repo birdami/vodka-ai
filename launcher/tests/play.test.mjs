@@ -11,10 +11,10 @@ const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'sel
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'preparedFor', 'keptPreparations', 'keepPreparation', 'keptReady', 'nativeIsCurrent',
+  'preparedFor', 'keptPreparations', 'keepPreparation', 'keptReady', 'nativeIsCurrent', 'forgetNativeAnswer',
   'playHeading', 'homeText', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
-const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart', 'PREPARED_KEY', 'nativeQuestion', 'nativeDoubt']
+const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart', 'PREPARED_KEY', 'nativeQuestion', 'nativeAnswer']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
