@@ -122,18 +122,63 @@ fn destination(available: impl Iterator<Item = (usize, u64, u64, Option<Instant>
     available.max_by_key(|&(n, used, bytes, empty)| (used, empty.is_none(), empty, Reverse(bytes), Reverse(n))).map(|(n, ..)| n)
 }
 
+/// Trial moves never free space or use offsets. Keep one largest gap inline, including the single-gap case.
+#[derive(Clone, Debug, PartialEq)]
+struct Gaps {
+    longest: u64,
+    other: Vec<u64>,
+}
+
+impl Gaps {
+    fn of(stretches: &Stretches) -> Self {
+        let mut longest = 0;
+        let mut other = Vec::with_capacity(stretches.free.len().saturating_sub(1));
+        for &len in stretches.free.values() {
+            if longest != 0 {
+                other.push(len.min(longest));
+            }
+            longest = longest.max(len);
+        }
+        Self { longest, other }
+    }
+
+    /// As in Stretches::take, use the shortest sufficient gap. Equal lengths leave the same room.
+    fn take(&mut self, bytes: u64) -> bool {
+        if self.longest == 0 || self.longest < bytes {
+            return false;
+        }
+        if let Some((i, len)) = self.other.iter_mut().enumerate().filter(|(_, n)| **n >= bytes).min_by_key(|(_, n)| **n) {
+            *len -= bytes;
+            if *len == 0 {
+                self.other.swap_remove(i);
+            }
+        } else {
+            self.longest -= bytes;
+            if let Some((i, len)) = self.other.iter_mut().enumerate().max_by_key(|(_, n)| **n)
+                && *len > self.longest
+            {
+                std::mem::swap(&mut self.longest, len);
+                if *len == 0 {
+                    self.other.swap_remove(i);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Only the placement state is needed when trying a move.
 #[derive(Clone)]
 struct TrialHeap {
     bytes: u64,
     used: u64,
     empty: Option<Instant>,
-    stretches: Stretches,
+    stretches: Gaps,
 }
 
 impl TrialHeap {
     fn of(h: &Heap) -> Self {
-        Self { bytes: h.bytes, used: h.used, empty: h.empty, stretches: h.stretches.clone() }
+        Self { bytes: h.bytes, used: h.used, empty: h.empty, stretches: Gaps::of(&h.stretches) }
     }
 }
 
@@ -806,7 +851,7 @@ impl Card {
                 (h.stretches.longest >= bytes).then_some((n, h.used, h.bytes, h.empty))
             }));
             let Some(h) = pick.and_then(|n| open[n].as_mut()) else { return false };
-            if h.stretches.take(bytes).is_none() {
+            if !h.stretches.take(bytes) {
                 return false;
             }
             h.used += bytes;
@@ -1668,6 +1713,28 @@ mod tests {
     }
 
     #[test]
+    fn trial_gaps_leave_the_same_room_as_real_allocations() {
+        let mut real = Stretches::default();
+        for (at, len) in [(0, 9), (10, 3), (15, 9), (26, 6)] {
+            real.give(at, len);
+        }
+        let mut trial = Gaps::of(&real);
+        for bytes in [10, 4, 7, 6, 3, 4, 2, 1, 2, 1, 1, 1] {
+            assert_eq!(trial.take(bytes), real.take(bytes).is_some());
+            assert_eq!(trial.longest, real.longest);
+            let mut expected: Vec<_> = real.free.values().copied().collect();
+            let mut actual = trial.other.clone();
+            if trial.longest != 0 {
+                actual.push(trial.longest);
+            }
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+        assert!(real.free.is_empty());
+    }
+
+    #[test]
     fn what_has_no_stretch_elsewhere_stays_where_it_is() {
         // Two heaps of 16 with 6 free each, in stretches of 3: 12 are free, and none of them takes 4.
         let torn = || {
@@ -1675,7 +1742,7 @@ mod tests {
             assert_eq!([3, 5, 3, 5].map(|n| s.take(n)), [Some(0), Some(3), Some(8), Some(11)]);
             s.give(0, 3);
             s.give(8, 3);
-            Some(TrialHeap { bytes: 16, used: 10, empty: None, stretches: s })
+            Some(TrialHeap { bytes: 16, used: 10, empty: None, stretches: Gaps::of(&s) })
         };
         assert!(!all_fit(&[4], vec![torn(), torn()]));
         assert!(all_fit(&[3, 3, 3, 3], vec![torn(), torn()]));
@@ -2274,7 +2341,7 @@ mod tests {
     fn partial(used: u64, free: u64) -> Option<TrialHeap> {
         let mut stretches = Stretches::of(used + free);
         stretches.take(used).unwrap();
-        Some(TrialHeap { bytes: used + free, used, empty: None, stretches })
+        Some(TrialHeap { bytes: used + free, used, empty: None, stretches: Gaps::of(&stretches) })
     }
 
     #[test]
@@ -2284,7 +2351,7 @@ mod tests {
         assert_eq!(torn.take(13), Some(0));
         torn.give(0, 3);
         torn.give(5, 4);
-        let heaps = vec![partial(4, 3), partial(4, 3), Some(TrialHeap { bytes: 16, used: 6, empty: None, stretches: torn })];
+        let heaps = vec![partial(4, 3), partial(4, 3), Some(TrialHeap { bytes: 16, used: 6, empty: None, stretches: Gaps::of(&torn) })];
         let original = |i: usize| heaps[i].clone();
         let mut open = heaps.clone();
         let mut outgoing = Vec::new();
@@ -2305,7 +2372,7 @@ mod tests {
         // The second source was the first destination. Both moves fit on the two heaps left open.
         assert!(Card::try_close(&mut open, &mut outgoing, 1, vec![4], original));
         assert!(open[0].is_none() && open[1].is_none());
-        assert!(open.iter().flatten().all(|h| h.stretches.free.is_empty()));
+        assert!(open.iter().flatten().all(|h| h.stretches.longest == 0));
         assert_eq!(outgoing, [4, 4]);
     }
 
@@ -2331,7 +2398,7 @@ mod tests {
         assert!(Card::try_close(&mut open, &mut outgoing, 0, vec![4], original));
         // The heap with four free is now the candidate. Its own three fit, but the earlier four no longer do.
         assert!(!Card::try_close(&mut open, &mut outgoing, 1, vec![3], original));
-        assert!(open[1].as_ref().unwrap().stretches.free.is_empty());
+        assert!(open[1].as_ref().unwrap().stretches.longest == 0);
         assert_eq!(outgoing, [4]);
     }
 
@@ -2343,7 +2410,7 @@ mod tests {
         assert_eq!(open[0].as_ref().unwrap().used, 16);
         assert_eq!(open[1].as_ref().unwrap().used, 11);
 
-        let empty = |at| Some(TrialHeap { bytes: 16, used: 0, empty: Some(at), stretches: Stretches::of(16) });
+        let empty = |at| Some(TrialHeap { bytes: 16, used: 0, empty: Some(at), stretches: Gaps::of(&Stretches::of(16)) });
         let now = Instant::now();
         let mut open = [empty(now - KEPT), empty(now)];
         assert!(Card::reserve(&mut open, &[6, 1]));
@@ -2355,9 +2422,10 @@ mod tests {
     fn the_fullest_heap_takes_the_first_move_even_when_an_earlier_stretch_fits() {
         const MIB: u64 = 1 << 20;
         // A has 4 + 3 free, B has 6. First fit puts C in A and wrongly promises B to D.
-        let mut a = partial(13 * MIB, 3 * MIB).unwrap();
-        a.stretches.give(0, 4 * MIB);
-        a.used -= 4 * MIB;
+        let mut s = Stretches::of(16 * MIB);
+        s.take(13 * MIB).unwrap();
+        s.give(0, 4 * MIB);
+        let a = TrialHeap { bytes: 16 * MIB, used: 9 * MIB, empty: None, stretches: Gaps::of(&s) };
         let heaps = vec![Some(a), partial(10 * MIB, 6 * MIB), partial(4 * MIB, 12 * MIB), partial(6 * MIB, 10 * MIB)];
         let original = |i: usize| heaps[i].clone();
         let mut open = heaps.clone();
@@ -2369,7 +2437,7 @@ mod tests {
         assert!(!all_fit(&[4 * MIB, 6 * MIB], heaps[..2].to_vec()));
         let b = open[1].as_ref().unwrap();
         assert_eq!((b.used, b.stretches.longest), (14 * MIB, 2 * MIB));
-        assert_eq!(open[0].as_ref().unwrap().stretches.free, heaps[0].as_ref().unwrap().stretches.free);
+        assert_eq!(open[0].as_ref().unwrap().stretches, heaps[0].as_ref().unwrap().stretches);
     }
 
     #[test]
