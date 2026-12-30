@@ -368,7 +368,11 @@ struct Room {
 
 impl Room {
     /// Share one idle allowance between file input and the texture cache probe. Keep the smaller warm buffer.
-    fn tidy(&mut self) {
+    fn tidy(&mut self, packed_before: usize) {
+        // Discard the input that doubling would have put over budget, before weighing the cache probe.
+        if packed_before > KEPT / 2 && self.packed.capacity() > packed_before {
+            self.packed = Vec::new();
+        }
         for buffer in [&mut self.packed, &mut self.other] {
             if buffer.capacity() > KEPT {
                 *buffer = Vec::new();
@@ -409,8 +413,9 @@ fn joined(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
 /// The first so many bytes of a buffer, which grows for them.
 fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
     if buffer.len() < bytes {
-        // Above the idle limit the buffer goes away after this read and its retries.
-        if bytes > KEPT {
+        // No spare capacity if either the request or doubling would exceed the idle limit.
+        let cap = buffer.capacity();
+        if bytes > cap && (bytes > KEPT || cap > KEPT / 2) {
             buffer.reserve_exact(bytes - buffer.len());
         }
         buffer.resize(bytes, 0);
@@ -570,6 +575,7 @@ impl Reads {
         }
         // SAFETY: the place is the engine's for this read, or the renderer's, which has as many bytes; nobody else touches it until it has landed.
         let out = unsafe { std::slice::from_raw_parts_mut(read.to as *mut u8, read.bytes as usize) };
+        let packed_before = room.packed.capacity();
         // Retry damaged pieces individually before bypassing the Windows cache.
         let mut done = self.unpacked(read, had, out, room, since);
         if matches!(done, Err(Wrong::Damaged(_))) {
@@ -593,7 +599,7 @@ impl Reads {
                 Err(error) => Err(Wrong::Gone(format!("{why}; direct read failed: {error}"))),
             };
         }
-        room.tidy();
+        room.tidy(packed_before);
         match done {
             Ok(n) => {
                 out[n..].fill(0);

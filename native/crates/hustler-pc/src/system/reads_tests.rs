@@ -78,12 +78,25 @@ fn joined_reads_stop_growing_at_the_largest_span() {
 fn oversize_input_grows_only_for_the_current_read() {
     let mut room = Room::default();
     part(&mut room.packed, KEPT);
-    room.tidy();
+    room.tidy(0);
     assert_eq!(room.packed.capacity(), KEPT);
     part(&mut room.packed, KEPT + 1);
     assert_eq!(room.packed.capacity(), KEPT + 1);
-    room.tidy();
+    room.tidy(0);
     assert_eq!(room.packed.capacity(), 0);
+}
+
+#[test]
+fn packed_growth_stays_exact_through_retries_and_preserves_the_probe() {
+    let mut room = Room::default();
+    part(&mut room.packed, 12 << 20);
+    let before = room.packed.capacity();
+    part(&mut room.packed, 13 << 20).fill(7);
+    assert_eq!(room.packed.capacity(), 13 << 20);
+    assert_eq!(part(&mut room.packed, 13 << 20).last(), Some(&7));
+    room.other = Vec::with_capacity(14 << 20);
+    room.tidy(before);
+    assert_eq!((room.packed.capacity(), room.other.capacity()), (0, 14 << 20));
 }
 
 #[test]
@@ -100,7 +113,7 @@ fn file_and_cache_scratch_share_one_idle_allowance() {
         (17, 17, (0, 0)),
     ] {
         let mut room = Room { packed: Vec::with_capacity(file * MIB), other: Vec::with_capacity(probe * MIB), ..Room::default() };
-        room.tidy();
+        room.tidy(0);
         assert_eq!((room.packed.capacity(), room.other.capacity()), (kept.0 * MIB, kept.1 * MIB));
     }
 }

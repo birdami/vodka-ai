@@ -817,14 +817,16 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
-        // A copy too large to keep does not need spare capacity.
-        if bytes > KEEP && bytes > copy.capacity() {
+        // Skip the spare capacity when growth would put this copy over budget.
+        let cap = copy.capacity();
+        let discard = bytes > cap && (bytes > KEEP || cap > KEEP / 2);
+        if discard {
             copy.reserve_exact(bytes - copy.len());
         }
         copy.resize(bytes, 0);
         let done = copied(address, copy);
         let r = look(done.then(|| (sum(copy), &copy[..])));
-        if copy.capacity() > KEEP {
+        if discard || copy.capacity() > KEEP {
             *copy = Vec::new();
         }
         r

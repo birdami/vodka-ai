@@ -1074,3 +1074,15 @@ fn a_large_texture_copy_is_discarded_after_its_callback() {
         assert_eq!(COPY.with_borrow(Vec::capacity), if n > 8 << 20 { 0 } else { 8 << 20 });
     }
 }
+
+#[test]
+fn a_growing_texture_copy_drops_the_buffer_that_would_have_doubled_past_the_limit() {
+    let data = vec![43u8; 7 << 20];
+    COPY.with_borrow_mut(|copy| *copy = Vec::new());
+    for (mib, kept) in [(6, 6), (1, 6), (7, 0)] {
+        with_copy(data.as_ptr() as u64, mib << 20, |value| {
+            assert!(value.unwrap().1 == &data[..mib << 20]);
+        });
+        assert_eq!(COPY.with_borrow(Vec::capacity), kept << 20);
+    }
+}
