@@ -368,7 +368,7 @@ impl State {
                 let warp = framewarp::wants_inputs();
                 // Keep sources alive until this list's fence passes, even without a UI plane.
                 if warp || dlss != 0 || bare.is_some() {
-                    flight.copies = inputs.as_ref().map(|i| i.copies.clone());
+                    flight.copies = inputs.as_ref().and_then(|i| copies_for_present(&i.copies, dlss, i.view().is_some()));
                 }
                 if warp {
                     warped = flight.warp.get_or_insert_with(Default::default).record(
@@ -848,6 +848,15 @@ impl Sheet {
 // ---------------------------------------------------------------------------
 // The lists
 // ---------------------------------------------------------------------------
+
+// Warp, FSR and XeSS skip these inputs without a camera. DLSS-G may still use
+// both textures. Keep the usual reuse order for every pair still in the pool.
+fn copies_for_present<T>(copies: &Arc<T>, dlss: u32, camera: bool) -> Option<Arc<T>> {
+    if dlss == 0 && !camera && Arc::strong_count(copies) == 1 && Arc::weak_count(copies) == 0 {
+        return None;
+    }
+    Some(copies.clone())
+}
 
 /// One list, and what it needs until it has run.
 struct Flight {
