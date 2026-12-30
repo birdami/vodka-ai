@@ -960,6 +960,26 @@ fn readback_retains_only_the_first_complete_image() {
 }
 
 #[test]
+fn streamed_layout_identity_matches_the_full_key_except_for_padding() {
+    let mut all = HashMap::new();
+    let key = described(3, 256, 128, 1, 9, 98);
+    let layout = shared_layout(&mut all, &key, || panic!()).unwrap();
+    let mut padded = key;
+    (padded[1], padded[13]) = (7, 9);
+    let same = shared_layout(&mut all, &tiles::key(&padded), || panic!()).unwrap();
+    assert!(Arc::ptr_eq(&layout, &same));
+
+    // Zero and one sample both give the same geometry, but the descriptions differ.
+    let mut other = key;
+    other[9] = 0;
+    let distinct = shared_layout(&mut all, &other, || panic!()).unwrap();
+    assert_eq!(layout.size, distinct.size);
+    assert!(!Arc::ptr_eq(&layout, &distinct));
+    assert!(shared_layout(&mut all, &[0; 14], || {}).is_none());
+    assert!(shared_layout(&mut all, &[0; 14], || panic!()).is_none());
+}
+
+#[test]
 fn streamed_whole_handles_reserve_one_change() {
     let key = described(3, 256, 256, 1, 5, 28);
     let content = Some(Content { path: 8, index: 3 });

@@ -310,7 +310,8 @@ pub(super) struct Name {
 /// A whole texture on the card.
 struct Stored {
     tex: Arc<Tex>,
-    key: Key,
+    // Files::layout keeps a distinct Arc for every supported key, even for identical geometry.
+    layout: Arc<Layout>,
     /// Handles that have it, or are about to. With none it is kept since then ([`Store::kept`]).
     users: u32,
     since: u64,
@@ -330,8 +331,8 @@ struct Store {
 }
 
 impl Store {
-    fn find(&mut self, name: Name, key: &Key, accept: impl FnOnce(&Tex) -> bool) -> Option<Arc<Tex>> {
-        let s = self.named.get_mut(&name).filter(|s| s.key == *key && accept(&s.tex))?;
+    fn find(&mut self, name: Name, layout: &Arc<Layout>, accept: impl FnOnce(&Tex) -> bool) -> Option<Arc<Tex>> {
+        let s = self.named.get_mut(&name).filter(|s| Arc::ptr_eq(&s.layout, layout) && accept(&s.tex))?;
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
@@ -341,7 +342,7 @@ impl Store {
     }
 
     /// A new one has this name from now on, and one that has it. `false`: another in use has the name already.
-    fn enter(&mut self, name: Name, key: Key, tex: &Arc<Tex>) -> bool {
+    fn enter(&mut self, name: Name, layout: Arc<Layout>, tex: &Arc<Tex>) -> bool {
         if let Some(s) = self.named.get(&name) {
             if s.users > 0 {
                 return false;
@@ -349,7 +350,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.named.insert(name, Stored { tex: tex.clone(), layout, users: 1, since: 0, bytes: 0 });
         true
     }
 
@@ -738,6 +739,19 @@ struct Counts {
     alone: AtomicU64,
 }
 
+/// One allocation per supported key for the life of these books. Store::find relies on that identity.
+fn shared_layout(all: &mut HashMap<Key, Option<Arc<Layout>>>, key: &Key, unknown: impl FnOnce()) -> Option<Arc<Layout>> {
+    if let Some(l) = all.get(key) {
+        return l.clone();
+    }
+    let l = tiles::layout(key).map(Arc::new);
+    if l.is_none() {
+        unknown();
+    }
+    all.insert(*key, l.clone());
+    l
+}
+
 /// See the module.
 pub(crate) struct Files {
     card: Arc<Card>,
@@ -885,23 +899,16 @@ impl Files {
     }
 
     fn layout(&self, key: &Key) -> Option<Arc<Layout>> {
-        let mut all = lock(&self.layouts);
-        if let Some(l) = all.get(key) {
-            return l.clone();
-        }
-        let l = tiles::layout(key).map(Arc::new);
-        if l.is_none() {
+        shared_layout(&mut lock(&self.layouts), key, || {
             self.odd("a description nobody knows how it lies in memory", || format!("{key:x?}"));
-        }
-        all.insert(*key, l.clone());
-        l
+        })
     }
 
     // ---- What the engine wants.
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
-        let found = name.and_then(|n| store.find(n, &r.key, |_| true));
+        let found = name.zip(r.layout.as_ref()).and_then(|(n, l)| store.find(n, l, |_| true));
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
         let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::with_name(&self.card, &r.key, l, first, name)));
         r.changed += 1;
@@ -983,12 +990,12 @@ impl Files {
             // Another handle may have sent the same whole texture while our reads were out.
             // Never discard our upload for one still waiting for memory. A hit keeps our turn
             // in the queue without copying into the shared texture again.
-            if let Some(shared) = name.and_then(|n| store.find(n, &r.key, |t| t.bytes() != 0)) {
+            if let Some(shared) = name.and_then(|n| store.find(n, &l, |t| t.bytes() != 0)) {
                 tex = shared;
                 uploads.clear();
                 kept = None;
             } else {
-                name = name.filter(|&n| store.enter(n, r.key, &tex));
+                name = name.filter(|&n| store.enter(n, l, &tex));
             }
         }
         if let (Some(n), Some(t)) = (name, &r.latest)
