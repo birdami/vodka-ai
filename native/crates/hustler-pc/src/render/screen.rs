@@ -395,9 +395,7 @@ impl State {
                     framegen::Bare::ends(&list, target);
                 }
                 if by_hand {
-                    generated = self.fsr.record(&self.device, &list, &chain.swap, input, target, size, format, chain.white > 0.0);
-                    // A failed dispatch can already have recorded work.
-                    flight.fsr = self.fsr.context.clone();
+                    generated = self.fsr.record(&self.device, &list, &chain.swap, input, target, size, format, chain.white > 0.0, &mut flight.fsr);
                 }
             }
             let scene_shot = generated.is_none() && self.shots.wants(frame);

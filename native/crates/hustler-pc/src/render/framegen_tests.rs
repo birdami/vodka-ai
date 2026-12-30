@@ -376,6 +376,13 @@ fn fsr_framegen_gpu_readback() {
     }
     let retired = Arc::downgrade(state.fsr.context.as_ref().unwrap());
     state.air.settle(&gpu.queue).unwrap();
+    // The copies fit, but the camera does not match. No FSR work uses the context on this list.
+    let input = scene.next(&gpu, 1);
+    let skipped = framegen::Inputs::synthetic(input.copies, framegen::Said { fov: 0.0, ..input.said });
+    assert!(skipped.fits() && skipped.view().is_none());
+    state.show_with(&planes, Some(Generator::Fsr), Some(skipped), Owner::Plain).unwrap();
+    assert_eq!(retired.strong_count(), 1);
+    state.air.settle(&gpu.queue).unwrap();
     // Give a newer completed list a reference that reusing the oldest slot cannot release.
     let older = state.air.all.remove(0);
     state.air.all.clear();
