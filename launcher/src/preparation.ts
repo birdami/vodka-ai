@@ -1,4 +1,7 @@
+// VODKA Continued, 2026-12-30. Do not show a Native preparation as ready that Native would make anew.
+import { invoke } from '@tauri-apps/api/core'
 import { state } from './state'
+import { views } from './views'
 
 // The backend validates folders, but does not inspect a cache at startup.
 // Only a completed, non-legacy run for these inputs can establish readiness.
@@ -49,8 +52,54 @@ function keptReady(profile: string): boolean {
 }
 
 function shadersReady(profile?: string): boolean {
+  if (state.config.launch.renderer === 'native' && nativeDoubt) return false
   if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs(profile) || keptReady(profile)
   return (!!preparedInputs && preparedInputs === preparationInputs()) || keptReady(state.config.launch.console)
+}
+
+// The records are the launcher's own notes. Native also ties a preparation to its programs, the game and the card,
+// so it is asked: a replaced program or an updated game would otherwise still read as ready.
+let askedAbout = ''
+let knownAbout = ''
+let nativeQuestion = 0
+let nativeDoubt: 'asking' | 'outdated' | undefined
+
+// Asked at the first draw, after every run, and for another game or cache folder. Until the first answer about
+// those folders, nothing reads as ready.
+async function checkNativePreparation(): Promise<void> {
+  // A run can change the answer: ask again when it is over.
+  if (state.process?.active) { askedAbout = ''; return }
+  if (!state.boot?.nativePlay || state.config.launch.renderer !== 'native') return
+  const about = JSON.stringify([state.config.paths.gameDir, state.config.paths.cacheDir])
+  if (about === askedAbout) return
+  askedAbout = about
+  const mine = ++nativeQuestion
+  if (about !== knownAbout) nativeDoubt = 'asking'
+  redrawReadiness()
+  let fits: boolean | null = null
+  try { fits = await invoke<boolean | null>('native_preparation_current', { config: state.config }) }
+  catch { /* It cannot say, and the record stands. */ }
+  if (mine !== nativeQuestion) return
+  knownAbout = about
+  nativeDoubt = fits === false ? 'outdated' : undefined
+  redrawReadiness()
+}
+
+// "Recheck all" on Health: asked again whatever was answered, and what was known stays until the new answer.
+function recheckNativePreparation(): Promise<void> {
+  askedAbout = ''
+  return checkNativePreparation()
+}
+
+function redrawReadiness(): void {
+  views.updateChrome()
+  views.renderPane('Benchmark')
+}
+
+// A preparation or a start that just got through is newer than any answer.
+function nativeIsCurrent(): void {
+  nativeQuestion++
+  nativeDoubt = undefined
 }
 
 function playWhenDone(): boolean {
@@ -90,8 +139,9 @@ function finishPreparation(): boolean {
     preparedInputs = inputs.settings
     preparedProfiles.set(inputs.profile, inputs.settings)
     keepPreparation(inputs.profile, inputs.settings)
+    if (inputs.native) nativeIsCurrent()
   }
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }
 
-export { beginPreparation, finishPreparation, playWhenDone, setPlayWhenDone, shadersReady }
+export { beginPreparation, checkNativePreparation, finishPreparation, playWhenDone, recheckNativePreparation, setPlayWhenDone, shadersReady }

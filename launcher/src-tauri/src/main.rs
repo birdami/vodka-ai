@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Ask Native at start whether its preparation is still current.
 // VODKA Continued, 2026-12-28. Require all Native programs for separate play.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -544,6 +545,13 @@ async fn play_native(
             })
         }).await.map_err(|e| e.to_string())?
     }
+}
+
+/// The launcher's own notes of a preparation do not see a replaced program or an updated game; Native does.
+#[tauri::command]
+async fn native_preparation_current(config: Config) -> Reply<Option<bool>> {
+    async_runtime::spawn_blocking(move || process::native_preparation_current(config))
+        .await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1246,6 +1254,7 @@ fn main() {
             start_process,
             play_native,
             native_play_available,
+            native_preparation_current,
             native_menu_key,
             stop_process,
             benchmark_history,

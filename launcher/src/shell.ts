@@ -4,7 +4,7 @@ import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, home, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
 import { applyGraphicsPreset, resetExperimental, startOnQuality, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
-import { setPlayWhenDone } from './preparation'
+import { checkNativePreparation, setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, menuOpener, noteMenuOpener, placeMenu, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, nativeBlocked, pathsReady } from './controls'
 import { refreshDisplays } from './displays'
@@ -214,6 +214,8 @@ function updateSystemBadge(): void {
 }
 
 function updateChrome(): void {
+  // At the first draw, and when the renderer or a folder changes. Asked once for each.
+  void checkNativePreparation()
   const profileSelect = el<HTMLSelectElement>('play-profile')
   const profileControls = el<HTMLFieldSetElement>('profile-controls')
   if (profileSelect) profileSelect.disabled = profileEditBlocked()

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Say whether the last preparation still matches, without playing.
 // VODKA Continued, 2026-12-29. Keep the desktop texture cache limit across Native restarts.
 // VODKA Continued, 2026-12-29. Keep the prepared Native generation locked during VIrage runs.
 // VODKA Continued, 2026-12-29. Keep the desktop controller camera override for Play and restart.
@@ -63,7 +64,7 @@ const DEFAULT_DSTORAGE_GB: u64 = 15;
 #[path = "../../../dlss_int8.rs"]
 mod int8;
 
-const USAGE: &str = "vodka-native plan|prepare|play <game folder> [--nvidia | --no-nvidia] [--mfg | --dlss-int8 MODE [--dlss-int8-fg]] [--resolution auto|WIDTHxHEIGHT] [--ultrawide] [--mods [--mods-dir FOLDER]] [--vise-dir FOLDER] [--fetch] [--allow-nvidia-profile] [--warmup-learned] [--dred off|faults|hw|full] [--controller-only[=auto|xbox|playstation] | --bindings FILE] [--intro show|skip] [--shader-progress shown|hidden] [--launcher-config FILE] [--card-budget MB] [--stream-budget MB] [--dstorage-cache-gb GiB]\nFor standalone play or plan, --mods enables DLL and ASI mods in the standalone mods folder. Use --mods-dir with --mods to search an existing absolute folder first.\nUse --vise-dir with a trusted, enabled VISE installation for standalone plan or play. This is independent of --mods.\nFor standalone play or plan, --ultrawide with Auto reads uw-options.ini in the standalone ultrawide folder and uses the display size by default. An explicit preset sets the size directly.\nUse --intro show or --intro skip with plan or play to override Skip intro videos for the first start.\nUse --launcher-config with plan or play to read Skip intro videos, Steadier sound and its audio overrides, game thread overrides, game language, theme, VSync, mip bias, Resizable BAR, async compute, cinematic bars, learned warmup, Reflex and TAA overrides, tearing, recording worker count, offline add-on choices, desktop resolution and display, ultrawide, budgets, texture cache, shader progress, Rain Fix (on by default), Weather Fix (opt-in), GPU diagnostic overrides, the Super Resolution and Ray Reconstruction presets and DualSense triggers, trigger strength, haptics and light bar. Use Play native in the launcher to inherit all 19 DualSense settings.ini choices. Native stays on Series X.\nUse --dstorage-cache-gb only with plan or play. Use 0 to bypass the texture disk cache.\nUse memory budgets only with plan or play. Each takes at least 512 MB.\nUse --bindings with standalone plan or play for an existing absolute .ini file. In-game edits write to this file.\nUse --controller-only only with plan or play. Omit the icon style to keep native prompts.\nUse --dred only with plan or play. Full diagnostics can slow the game.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.\nFor standalone plan or play only, --mfg or --dlss-int8 requires NVIDIA preparation and the matching verified SDK package. Modes are auto-precision, auto-performance, m-int8, m-perf, l-int8 and l-perf. Add --dlss-int8-fg for INT8 frame generation.\nPrepare with --nvidia to remember NVIDIA support. Plan or play with --no-nvidia to skip it once.";
+const USAGE: &str = "vodka-native plan|prepare|play|check <game folder> [--nvidia | --no-nvidia] [--mfg | --dlss-int8 MODE [--dlss-int8-fg]] [--resolution auto|WIDTHxHEIGHT] [--ultrawide] [--mods [--mods-dir FOLDER]] [--vise-dir FOLDER] [--fetch] [--allow-nvidia-profile] [--warmup-learned] [--dred off|faults|hw|full] [--controller-only[=auto|xbox|playstation] | --bindings FILE] [--intro show|skip] [--shader-progress shown|hidden] [--launcher-config FILE] [--card-budget MB] [--stream-budget MB] [--dstorage-cache-gb GiB]\nFor standalone play or plan, --mods enables DLL and ASI mods in the standalone mods folder. Use --mods-dir with --mods to search an existing absolute folder first.\nUse --vise-dir with a trusted, enabled VISE installation for standalone plan or play. This is independent of --mods.\nFor standalone play or plan, --ultrawide with Auto reads uw-options.ini in the standalone ultrawide folder and uses the display size by default. An explicit preset sets the size directly.\nUse --intro show or --intro skip with plan or play to override Skip intro videos for the first start.\nUse --launcher-config with plan or play to read Skip intro videos, Steadier sound and its audio overrides, game thread overrides, game language, theme, VSync, mip bias, Resizable BAR, async compute, cinematic bars, learned warmup, Reflex and TAA overrides, tearing, recording worker count, offline add-on choices, desktop resolution and display, ultrawide, budgets, texture cache, shader progress, Rain Fix (on by default), Weather Fix (opt-in), GPU diagnostic overrides, the Super Resolution and Ray Reconstruction presets and DualSense triggers, trigger strength, haptics and light bar. Use Play native in the launcher to inherit all 19 DualSense settings.ini choices. Native stays on Series X.\nUse --dstorage-cache-gb only with plan or play. Use 0 to bypass the texture disk cache.\nUse memory budgets only with plan or play. Each takes at least 512 MB.\nUse --bindings with standalone plan or play for an existing absolute .ini file. In-game edits write to this file.\nUse --controller-only only with plan or play. Omit the icon style to keep native prompts.\nUse --dred only with plan or play. Full diagnostics can slow the game.\nCheck says whether the last preparation still matches, and writes nothing.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.\nFor standalone plan or play only, --mfg or --dlss-int8 requires NVIDIA preparation and the matching verified SDK package. Modes are auto-precision, auto-performance, m-int8, m-perf, l-int8 and l-perf. Add --dlss-int8-fg for INT8 frame generation.\nPrepare with --nvidia to remember NVIDIA support. Plan or play with --no-nvidia to skip it once.";
 const TOOLS: [&str; 4] = [
     "hustler.exe",
     "hustler_game.dll",
@@ -76,6 +77,8 @@ enum Action {
     Plan,
     Prepare,
     Play,
+    /// Play's question, without playing: is what was prepared still what Play would take?
+    Check,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -776,6 +779,21 @@ impl Generation {
     }
 }
 
+/// What `check` answers. The launcher reads these lines (`launcher/src-tauri/src/process/native.rs`).
+const CURRENT: &str = "The preparation matches.";
+const OUTDATED: &str = "The preparation is out of date.";
+
+/// Whether the last preparation was made for what is there now. `key` is only asked when there is one.
+fn preparation_matches(root: &Path, key: impl FnOnce() -> Result<String>) -> Result<bool> {
+    let Ok(Some(current)) = Generation::read(root) else {
+        return Ok(false);
+    };
+    if ["larp.exe", "hustler_game.dll", "render.pack"].iter().any(|f| !current.dir.join(f).is_file()) {
+        return Ok(false);
+    }
+    Ok(current.key == key()?)
+}
+
 // The game's virtual drive expects ordinary Win32 paths. Keep the canonical
 // path for preparation and only shorten a drive path that still resolves
 // to exactly the same folder. UNC and volume prefixes have different rules.
@@ -801,6 +819,7 @@ impl Session {
             "plan" => Action::Plan,
             "prepare" => Action::Prepare,
             "play" => Action::Play,
+            "check" => Action::Check,
             _ => return Err(USAGE.into()),
         };
         let mut resolution = None;
@@ -1547,14 +1566,15 @@ impl Session {
                 return Err(format!("Missing or empty Native tool: {name}").into());
             }
         }
-        let _held = if self.action == Action::Plan {
+        let reads_only = matches!(self.action, Action::Plan | Action::Check);
+        let _held = if reads_only {
             None
         } else {
             fs::create_dir_all(&self.root)?;
             Some(lock(&self.root)?)
         };
         #[cfg(windows)]
-        if self.hosted && self.action != Action::Plan {
+        if self.hosted && !reads_only {
             family::begin()?;
         }
         if self.hosted
@@ -1570,6 +1590,11 @@ impl Session {
         if self.action != Action::Plan {
             let sdk = self.sdk();
             self.optional = ["amd", "intel"].into_iter().filter(|name| self.has(&sdk, name)).collect();
+        }
+        if self.action == Action::Check {
+            let matches = preparation_matches(&self.root, || Ok(self.key()?.0))?;
+            println!("{}", if matches { CURRENT } else { OUTDATED });
+            return Ok(());
         }
         if self.action == Action::Prepare {
             // (On Windows 10 the card can only be asked with Microsoft's files.)

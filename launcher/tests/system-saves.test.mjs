@@ -98,18 +98,19 @@ test('components group by plan and preserve each secondary action and inline pro
   assert.match(s.renderRuntimes(), /data-action="refresh-runtimes" disabled/)
 })
 
-test('Recheck all refreshes both inventories and never wipes a save result', async () => {
+test('Recheck all refreshes both inventories and the shader state, and never wipes a save result', async () => {
   const s = fixture()
   const calls = []
   s.refreshPcChecks = () => calls.push('pc')
   s.refreshRuntimes = () => calls.push('components')
+  s.recheckNativePreparation = () => calls.push('shaders')
   s.setupResults = { problem: 'previous', 'saves:one': 'imported' }
   s.setupBusy = 'saves-backup'
   await s.runSetupAction('setup-recheck')
   assert.deepEqual(calls, [])
   s.setupBusy = null
   await s.runSetupAction('setup-recheck')
-  assert.deepEqual(calls, ['pc', 'components'])
+  assert.deepEqual(calls, ['pc', 'components', 'shaders'])
   assert.deepEqual(s.setupResults, { 'saves:one': 'imported' })
 })
 

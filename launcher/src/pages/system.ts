@@ -28,6 +28,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 
 import './system.css'
+import { recheckNativePreparation } from '../preparation'
 
 function renderRuntimeBadgeHtml(status: string): string {
   if (state.runtimeLoading) return tx('Checking…')
@@ -618,7 +619,7 @@ async function runSetupAction(name: string, triggerBtn?: HTMLButtonElement): Pro
     case 'setup-recheck':
       if (state.setupLoading || state.runtimeLoading || state.runtimeBusy) return
       for (const check of state.setupChecks) delete state.setupResults[check.id]
-      await Promise.all([refreshPcChecks(), state.runtimeAuto?.active ? undefined : refreshRuntimes()])
+      await Promise.all([refreshPcChecks(), state.runtimeAuto?.active ? undefined : refreshRuntimes(), recheckNativePreparation()])
       break
     case 'setup-pagefile':
       // The 1455 notice opens the same reviewed preview as the System row.
