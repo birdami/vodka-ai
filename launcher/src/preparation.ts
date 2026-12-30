@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Keep a shader record for each renderer, after ciborg900's #549 (51aba3bc). It follows cloudbywu's #553, in a smaller form.
 import { state } from './state'
 
 // The backend validates folders, but does not inspect a cache at startup.
@@ -7,15 +8,20 @@ function preparationPaths(): string {
   return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace])
 }
 
-function preparationInputs(profile = state.config.launch.console): string {
+function preparationInputs(profile = state.config.launch.console, renderer = state.config.launch.renderer): string {
   const effects = ['depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']
   const { launch } = state.config
   // Balanced and Full prepare pipelines for one console (`--console`). Fast has none.
   return JSON.stringify([preparationPaths(), launch.prepareMode, launch.prepareMode === 'fast' ? null : profile,
-    ...effects.map(key => state.values[key]), ...(launch.renderer === 'native' ? ['native'] : [])])
+    ...effects.map(key => state.values[key]), ...(renderer === 'native' ? ['native'] : [])])
 }
 
-let activeInputs: { paths: string; settings: string; profile: string; native: boolean; playing: boolean } | undefined
+// Each renderer has its own record: preparing or playing one says nothing of the other.
+function preparationKey(profile = state.config.launch.console, renderer = state.config.launch.renderer): string {
+  return renderer === 'native' ? `native ${profile}` : profile
+}
+
+let activeInputs: { paths: string; settings: string; key: string; native: boolean; playing: boolean } | undefined
 // Benchmark variants can use a different profile from the one currently selected.
 const preparedProfiles = new Map<string, string>()
 let preparedInputs: string | undefined
@@ -36,21 +42,22 @@ function keptPreparations(): Record<string, string> {
   } catch { return {} }
 }
 
-function keepPreparation(profile: string, inputs?: string): void {
+function keepPreparation(key: string, inputs?: string): void {
   const kept = keptPreparations()
-  if (inputs) kept[profile] = preparedFor(inputs)
-  else delete kept[profile]
+  if (inputs) kept[key] = preparedFor(inputs)
+  else delete kept[key]
   try { localStorage.setItem(PREPARED_KEY, JSON.stringify(kept)) } catch { /* This session still knows. */ }
 }
 
-function keptReady(profile: string): boolean {
+function keptReady(key: string, inputs: string): boolean {
   if (!state.hardware || ['missing', 'error'].includes(state.pathStates.cacheDir.state)) return false
-  return keptPreparations()[profile] === preparedFor(preparationInputs(profile))
+  return keptPreparations()[key] === preparedFor(inputs)
 }
 
-function shadersReady(profile?: string): boolean {
-  if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs(profile) || keptReady(profile)
-  return (!!preparedInputs && preparedInputs === preparationInputs()) || keptReady(state.config.launch.console)
+function shadersReady(profile?: string, renderer = state.config.launch.renderer): boolean {
+  const inputs = preparationInputs(profile, renderer), key = preparationKey(profile, renderer)
+  if (profile !== undefined) return preparedProfiles.get(key) === inputs || keptReady(key, inputs)
+  return preparedInputs === inputs || keptReady(key, inputs)
 }
 
 function playWhenDone(): boolean {
@@ -63,14 +70,15 @@ function setPlayWhenDone(value: boolean): void {
 
 // Native Play prepares what is missing by itself, so its start is followed too.
 function beginPreparation(): void {
-  const native = state.config.launch.renderer === 'native'
   const playing = state.process?.kind === 'play'
-  activeInputs = playing && !native ? undefined : { paths: preparationPaths(), settings: preparationInputs(),
-    profile: state.config.launch.console, native, playing }
+  const renderer = state.config.launch.renderer
+  const native = renderer === 'native'
+  activeInputs = playing && !native ? undefined : { paths: preparationPaths(),
+    settings: preparationInputs(undefined, renderer), key: preparationKey(undefined, renderer), native, playing }
   // Starting to play undoes nothing that was already prepared.
   if (playing || !activeInputs) return
-  preparedProfiles.delete(activeInputs.profile)
-  keepPreparation(activeInputs.profile)
+  preparedProfiles.delete(activeInputs.key)
+  keepPreparation(activeInputs.key)
   preparedInputs = undefined
 }
 
@@ -81,8 +89,8 @@ function noteNativeStart(text: string): boolean {
   activeInputs = undefined
   if (inputs.paths !== preparationPaths()) return false
   preparedInputs = inputs.settings
-  preparedProfiles.set(inputs.profile, inputs.settings)
-  keepPreparation(inputs.profile, inputs.settings)
+  preparedProfiles.set(inputs.key, inputs.settings)
+  keepPreparation(inputs.key, inputs.settings)
   return true
 }
 
@@ -103,8 +111,8 @@ function finishPreparation(): boolean {
   if (inputs.paths !== preparationPaths()) return false
   if (inputs.native || state.shaderStats.newlyTranslated != null) {
     preparedInputs = inputs.settings
-    preparedProfiles.set(inputs.profile, inputs.settings)
-    keepPreparation(inputs.profile, inputs.settings)
+    preparedProfiles.set(inputs.key, inputs.settings)
+    keepPreparation(inputs.key, inputs.settings)
   }
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }
