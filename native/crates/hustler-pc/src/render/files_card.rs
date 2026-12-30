@@ -595,6 +595,19 @@ fn can_burst(stranded: u64, short: bool, refused: Option<Instant>) -> bool {
     stranded > HIGH_SLACK && (short || refused.is_none_or(|last| last.elapsed() >= REST))
 }
 
+fn pending_moves<T>(queue: &VecDeque<Weak<T>>, place: impl Fn(&T) -> Option<Place>) -> Option<[Vec<u64>; 2]> {
+    let mut pending = [Vec::new(), Vec::new()];
+    for t in queue.iter().filter_map(Weak::upgrade) {
+        let p = place(&t)?;
+        pending[p.kind].push(p.bytes);
+    }
+    Some(pending)
+}
+
+fn needs_replay(pending: &[u64], outgoing: &[u64]) -> bool {
+    !pending.is_empty() && pending != outgoing
+}
+
 fn queue_moves<T>(queue: &Mutex<VecDeque<Weak<T>>>, mut moves: Vec<Weak<T>>, queued: impl Fn(&T) -> &AtomicBool) {
     if moves.is_empty() {
         return;
@@ -844,6 +857,7 @@ impl Card {
     fn choose(&self, refused: Option<Instant>) {
         const BURST_CLOSING: usize = 4;
         let short = self.is_short();
+        let mut pending = None;
         let mut moves = Vec::new();
         let mut all_heaps = lock(&self.heaps);
         let now = Instant::now();
@@ -879,12 +893,23 @@ impl Card {
             if closing >= limit || room < (2 * HEAP[kind]).max(all / if short { 32 } else { 8 }) {
                 continue;
             }
+            // Check the queue once, only when another heap could close. Never wait for a placement while holding heaps.
+            if pending.is_none() {
+                let Ok(queue) = self.moves.try_lock() else { break };
+                pending = pending_moves(&queue, |t| match &*t.made.try_lock().ok()? {
+                    Stand::There(m) => Some(m.place),
+                    _ => None,
+                });
+            }
+            let Some(pending) = &mut pending else { break };
             // (Some is lost where the others have it in short stretches.)
             let full = if short { 7 } else { 6 };
             let rested = |h: &Heap| h.rests.is_none_or(|r| r.elapsed() >= REST);
             let open = |h: &Heap| h.closing.is_none();
             let per_kind = if burst { budget.min(limit - closing) } else { 1 };
             let mut outgoing: Vec<_> = heaps.iter().flatten().filter(|h| h.closing.is_some()).flat_map(Heap::taken).collect();
+            // A previous burst queued in selection order. Heap order can put a different texture in the last large gap.
+            let recheck = needs_replay(&pending[kind], &outgoing);
             let mut remaining = (per_kind > 1 || closing > 0).then(|| {
                 heaps.iter().map(|h| h.as_ref().filter(|h| open(h)).map(TrialHeap::of)).collect::<Vec<_>>()
             });
@@ -921,6 +946,14 @@ impl Card {
                 }) else {
                     break;
                 };
+                if recheck {
+                    // Keep the closing reservations above. The queued moves and this burst must also fit in their actual order.
+                    pending[kind].extend(heaps[n].as_ref().expect("just found").taken());
+                    let others = (0..heaps.len()).filter(|&i| i != n).map(|i| heaps[i].as_ref().filter(|h| open(h)).map(TrialHeap::of));
+                    if !all_fit(&pending[kind], others.collect()) {
+                        break;
+                    }
+                }
                 let h = heaps[n].as_mut().expect("just found");
                 let own_free = h.bytes.saturating_sub(h.used);
                 room = room.saturating_sub(own_free + h.used + h.used / 4);
@@ -1901,6 +1934,26 @@ mod tests {
         assert!(!can_burst(slack + 1, false, Some(now)));
         assert!(can_burst(slack + 1, true, Some(now)));
         assert!(can_burst(slack + 1, false, Some(now - REST)));
+    }
+
+    #[test]
+    fn a_second_burst_must_replay_the_pending_sizes_in_order() {
+        let texture = |kind, bytes| Arc::new(Place { kind, bytes, heap: 0, at: 0 });
+        let (a, b, c) = (texture(1, 4), texture(0, 1), texture(1, 6));
+        let queue = VecDeque::from([Arc::downgrade(&a), Weak::new(), Arc::downgrade(&b), Arc::downgrade(&c)]);
+        let pending = pending_moves(&queue, |p| Some(*p)).unwrap();
+        let others = vec![partial(9, 4), partial(10, 6)];
+        assert!(all_fit(&[6, 4], others.clone()));
+        assert!(!all_fit(&pending[1], others));
+        assert!(needs_replay(&pending[1], &[6, 4]));
+        assert!(needs_replay(&pending[1], &[4]));
+        assert!(!needs_replay(&pending[1], &[4, 6]));
+        assert!(!needs_replay(&pending[0], &[1]));
+        assert!(pending_moves(&queue, |_| None).is_none());
+        drop(b);
+        let pending = pending_moves(&queue, |p| Some(*p)).unwrap();
+        assert!(!needs_replay(&pending[0], &[1]));
+        assert_eq!(pending[1], [4, 6]);
     }
 
     #[test]
