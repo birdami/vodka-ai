@@ -175,11 +175,14 @@ fn escaped_pairs_and_zero_vector_switch_to_runs() {
     };
     let mut d = Decoder::new(1, 48_000);
     d.ch[0].num_vec_coeffs = FRAME_SAMPLES;
-    d.coefficients(&mut b, 0).unwrap();
+    let at = FRAME_SAMPLES / 2;
+    d.ch[0].out.fill(7.0);
+    d.coefficients(&mut b, 0, at).unwrap();
+    assert!(d.ch[0].out[..at].iter().all(|&v| v == 7.0));
     assert_eq!(b.consumed(), 29);
     assert_eq!(
-        &d.ch[0].coeffs[..9],
+        &d.ch[0].out[at..at + 9],
         &[1.0, -1.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     );
-    assert!(d.ch[0].coeffs[9..].iter().all(|&v| v == 0.0));
+    assert!(d.ch[0].out[at + 9..].iter().all(|&v| v == 0.0));
 }
