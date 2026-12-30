@@ -289,8 +289,10 @@ impl State {
             if let Some(x) = self.chain.as_mut().and_then(|c| c.intel.as_mut()) {
                 x.disable()?;
             }
-            if let Some(amd) = self.chain.as_mut().and_then(|c| c.amd.as_mut()) {
+            if let Some(chain) = self.chain.as_mut() && let Some(amd) = &mut chain.amd {
                 amd.quiet()?;
+                // Drop follows immediately. A second wait could fail and strand the drained proxy.
+                chain.retiring = true;
             }
             self.chain = None;
             self.fsr.reset();
@@ -1025,13 +1027,14 @@ struct Chain {
     // Drop order: back buffers, proxy, then what made it (AMD; XeFG, XeLL).
     swap: IDXGISwapChain3,
     amd: Option<fsrfg::swap::Running>,
+    retiring: bool,
     intel: Option<xefg::Running>,
     colour: hdr::Colour,
 }
 
 impl Drop for Chain {
     fn drop(&mut self) {
-        if let Some(mut amd) = self.amd.take() {
+        if !self.retiring && let Some(mut amd) = self.amd.take() {
             match amd.quiet() {
                 Ok(()) => self.amd = Some(amd),
                 // Its threads may still use all of it, and nobody is left to ask again: it stays for the rest of the run.
@@ -1107,7 +1110,7 @@ impl Chain {
             }
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            Chain { swap, amd, intel, asked: owner, window, size, format, tears, views, targets: Vec::new(), white: 0.0, colour: hdr::Colour::default() }
+            Chain { swap, amd, retiring: false, intel, asked: owner, window, size, format, tears, views, targets: Vec::new(), white: 0.0, colour: hdr::Colour::default() }
         };
         chain.take(device)?;
         window::shows(window, size);
