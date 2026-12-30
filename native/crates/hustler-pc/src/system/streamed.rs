@@ -173,13 +173,19 @@ impl Kept {
     /// `pages` from `page` on are in use again. Whether all of them have memory.
     #[inline]
     fn take(&mut self, page: u32, pages: u32) -> bool {
+        self.consume(page, pages) == pages
+    }
+
+    /// Remove the range and count the pages that already have memory.
+    #[inline]
+    fn consume(&mut self, page: u32, pages: u32) -> u32 {
         if pages == 1 {
             let word = &mut self.is[(page / 64) as usize];
             let mask = 1 << (page % 64);
             let had = *word & mask != 0;
             *word &= !mask;
             self.pages -= u32::from(had);
-            return had;
+            return u32::from(had);
         }
         let mut had = 0;
         for (word, mask) in Self::masks(page, pages) {
@@ -187,7 +193,7 @@ impl Kept {
             self.is[word] &= !mask;
         }
         self.pages -= had;
-        had == pages
+        had
     }
 
     /// They came back. `gone` gets those that have waited the longest, once there are too many: what is no longer kept has no memory.
@@ -413,13 +419,23 @@ impl Pool {
 
     /// 2^`order` pages, `pages` of them with memory.
     fn take(&mut self, order: usize, pages: u32) -> Option<u32> {
+        self.take_with(order, pages, memory::commit)
+    }
+
+    fn take_with(&mut self, order: usize, pages: u32, commit: impl FnOnce(usize, usize) -> bool) -> Option<u32> {
         self.land();
         let page = if order < ORDERS { self.free.take(order) } else { None };
         let Some(page) = page else {
             self.counts.no_room += 1;
             return None;
         };
-        if !self.kept.take(page, pages) && !memory::commit(self.address(page), pages as usize * PAGE) {
+        let backed = self.kept.consume(page, pages);
+        if backed != pages && !commit(self.address(page), pages as usize * PAGE) {
+            // A partial hit removed the backed pages from Kept. The whole requested
+            // range is still ours, and decommitting its unbacked pages is harmless.
+            if backed != 0 {
+                memory::empty(self.address(page), pages as usize * PAGE);
+            }
             self.free.give(page, order);
             self.counts.no_room += 1;
             return None;
