@@ -2598,4 +2598,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Hãy chạy trò chơi trước: trình điều khiển đồ họa chưa biên dịch các pipeline shader. Chỉ “Chuẩn bị shader” thì chưa biên dịch chúng.",
   "Finish the required setup first.": "Hãy hoàn tất phần thiết lập bắt buộc trước.",
   "Wait for the installation to finish.": "Hãy chờ cài đặt xong.",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "Chuẩn bị shader nhanh: các pipeline được tạo trong khi chạy, nên có thể bị giật và điểm thấp hơn.",
 } satisfies Record<string, string>

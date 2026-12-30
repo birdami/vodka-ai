@@ -343,3 +343,24 @@ test('Native with compiled pipelines still waits while Health says the shaders a
   assert.match(made.renderBenchmark(), /Prepare shaders before benchmarking/)
   assert.doesNotMatch(made.renderBenchmark(), /Run the game first/)
 })
+
+test('After a Fast preparation Legacy may start, and is told that the pipelines are built during the run', () => {
+  const draw = (renderer, prepareMode, overrides = {}) => {
+    const config = { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x', renderer, prepareMode } }
+    const made = fixture({ config, ...overrides })
+    made.page.history = { active: false, cacheReady: false, nativeReady: 1000, downloading: false, virageInstalled: true, virageVersion: '1.0.0', runs: [] }
+    made.page.historyCacheDir = 'cache'
+    return made.renderBenchmark()
+  }
+  const fast = draw('normal', 'fast')
+  assert.doesNotMatch(fast, /data-bench-start disabled/)
+  assert.match(fast, /data-bench-start[^]*<div class="bench-blocked"[^>]*><p><span aria-hidden="true">⚠️<\/span> Fast shader preparation: the pipelines are built during the run/)
+  assert.doesNotMatch(draw('normal', 'full'), /bench-blocked/)
+  assert.doesNotMatch(draw('normal', 'balanced'), /bench-blocked/)
+  // Native's pipelines are waited for, so there is nothing to warn of.
+  assert.doesNotMatch(draw('native', 'fast'), /bench-blocked/)
+  // Before the preparation it is what Start waits for that is said.
+  const unprepared = draw('normal', 'fast', { shadersReady: () => false })
+  assert.match(unprepared, /data-bench-start disabled/)
+  assert.doesNotMatch(unprepared, /Fast shader preparation/)
+})

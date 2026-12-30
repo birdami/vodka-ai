@@ -2427,4 +2427,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Execute o jogo primeiro: o driver de vídeo ainda não compilou os pipelines de shaders. Só «Preparar shaders» não os compila.",
   "Finish the required setup first.": "Conclua primeiro a configuração necessária.",
   "Wait for the installation to finish.": "Aguarde o fim da instalação.",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "Preparação rápida de shaders: os pipelines são criados durante o teste, então pode haver engasgos e uma pontuação menor.",
 } satisfies Record<string, string>

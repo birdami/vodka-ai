@@ -2427,4 +2427,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "شغّل اللعبة أولاً: لم يقم برنامج تشغيل بطاقة الرسوميات بعد بتصريف خطوط أنابيب المظللات. «تجهيز المظللات» وحده لا يصرّفها.",
   "Finish the required setup first.": "أكمل الإعداد المطلوب أولاً.",
   "Wait for the installation to finish.": "انتظر حتى ينتهي التثبيت.",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "تجهيز سريع للمظللات: تُبنى خطوط الأنابيب أثناء التشغيل، لذا قد يحدث تقطّع وتكون النتيجة أقل.",
 } satisfies Record<string, string>

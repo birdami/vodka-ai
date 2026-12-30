@@ -2635,4 +2635,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "请先运行游戏：显卡驱动尚未编译着色器管线。仅“准备着色器”不会编译它们。",
   "Finish the required setup first.": "请先完成必需的设置。",
   "Wait for the installation to finish.": "请等待安装完成。",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "快速着色器准备：管线会在运行过程中生成，因此可能卡顿且得分偏低。",
 } satisfies Record<string, string>

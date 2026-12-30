@@ -121,6 +121,9 @@ const SHADERS_FIRST = 'Prepare shaders before benchmarking: otherwise VIrage mea
 // Native's graphics driver compiles the shader pipelines only when the game starts, and a benchmark skips that.
 const PLAY_FIRST = 'Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.'
 
+// A Fast preparation builds none. Legacy builds them as it flies; Native cannot, so it waits for them instead.
+const FAST_PIPELINES = 'Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.'
+
 /** A condition the benchmark waits for, with the button that meets it when there is one. */
 type Blocker = { why: string; fix?: 'play' | 'shaders' }
 
@@ -147,10 +150,17 @@ function blockers(): Blocker[] {
   return found
 }
 
-/** Under the Start button: what it is waiting for. */
+/** What changes a result without holding Start back. */
+function cautions(): Blocker[] {
+  const fast = state.config.launch.renderer !== 'native' && state.config.launch.prepareMode === 'fast'
+  return fast ? [{ why: t(FAST_PIPELINES) }] : []
+}
+
+/** Under the Start button: what it is waiting for, or else what to expect of the run. */
 function renderBlockers(found: Blocker[]): string {
-  if (!found.length) return ''
-  const rows = found.map(({ why, fix }) => `<p><span aria-hidden="true">⚠️</span> ${esc(why)}</p>${
+  const said = found.length ? found : cautions()
+  if (!said.length) return ''
+  const rows = said.map(({ why, fix }) => `<p><span aria-hidden="true">⚠️</span> ${esc(why)}</p>${
     fix === 'play' ? `<button type="button" class="btn sm" data-process="play">${icons.play}${tx('Play')}</button>` : ''}${
     fix === 'shaders' ? `<button type="button" class="btn sm" data-process="shaders">${icons.shaders}${tx('Prepare shaders')}</button>` : ''}`)
   return `<div class="bench-blocked" id="bench-blocked" role="status">${rows.join('')}</div>`
@@ -511,7 +521,7 @@ function renderBenchmark(): string {
     <div class="page-head bench-head">
       <button type="button" class="bench-brand" data-bench-link title="${brand} · GitHub · GPLv3+"><img src="${virageIcon}" alt="" width="52" height="52"></button>
       <div><h1 id="bench-title">${tx('Benchmark')} · ${esc(rendererName(state.config.launch.renderer))}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
-      <div class="bench-actions"><div class="bench-buttons">${head}</div>${renderBlockers(waiting)}</div>
+      <div class="bench-actions"><div class="bench-buttons">${head}</div>${busy ? '' : renderBlockers(waiting)}</div>
     </div>
     ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~9.5 MB) from GitHub.')}</p>` : ''}
     ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}

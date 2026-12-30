@@ -2660,4 +2660,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Сначала запустите игру: графический драйвер ещё не скомпилировал шейдерные конвейеры. Одна кнопка «Подготовить шейдеры» их не компилирует.",
   "Finish the required setup first.": "Сначала завершите обязательную настройку.",
   "Wait for the installation to finish.": "Дождитесь завершения установки.",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "Быстрая подготовка шейдеров: конвейеры создаются во время прогона, поэтому возможны подтормаживания и более низкий результат.",
 } satisfies Record<string, string>

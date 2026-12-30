@@ -2427,4 +2427,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "Önce oyunu çalıştırın: ekran kartı sürücünüz shader işlem hatlarını henüz derlemedi. Yalnızca “Shader’ları hazırla” bunları derlemez.",
   "Finish the required setup first.": "Önce gerekli kurulumu tamamlayın.",
   "Wait for the installation to finish.": "Kurulumun bitmesini bekleyin.",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "Hızlı shader hazırlığı: işlem hatları çalışma sırasında oluşturulur; takılma olabilir ve puan düşük çıkabilir.",
 } satisfies Record<string, string>

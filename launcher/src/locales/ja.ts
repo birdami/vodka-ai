@@ -2575,4 +2575,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "先にゲームを起動してください。グラフィックドライバーはまだシェーダーパイプラインをコンパイルしていません。「シェーダーを準備」だけではコンパイルされません。",
   "Finish the required setup first.": "先に必要なセットアップを完了してください。",
   "Wait for the installation to finish.": "インストールが完了するまでお待ちください。",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "高速シェーダー準備：パイプラインは実行中に作成されるため、カクつきやスコアの低下が起こることがあります。",
 } satisfies Record<string, string>

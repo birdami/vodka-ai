@@ -2627,4 +2627,5 @@ export default {
   "Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.": "먼저 게임을 실행하세요. 그래픽 드라이버가 아직 셰이더 파이프라인을 컴파일하지 않았습니다. «셰이더 준비»만으로는 컴파일되지 않습니다.",
   "Finish the required setup first.": "먼저 필수 설정을 완료하세요.",
   "Wait for the installation to finish.": "설치가 끝날 때까지 기다리세요.",
+  "Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.": "빠른 셰이더 준비: 파이프라인이 실행 중에 생성되므로 끊김이 생기고 점수가 낮게 나올 수 있습니다.",
 } satisfies Record<string, string>
