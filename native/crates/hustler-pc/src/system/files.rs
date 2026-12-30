@@ -459,26 +459,23 @@ impl GameFile {
             first[..bytes.len().min(16)].copy_from_slice(&bytes[..bytes.len().min(16)]);
             first
         };
-        let (bytes, time) = (file.bytes, file.time);
-        let file: &'static File = Box::leak(Box::new(file));
-        let mut made =
-            GameFile { file, bytes, time, next: 0, table: std::ptr::null(), entries: 0, _0: 0, handle: INVALID_HANDLE_VALUE, mark: sixteen(&start) };
-        if start.len() >= BEFORE && start.starts_with(PACKED) {
+        let (bytes, table, entries, mark) = if start.len() >= BEFORE && start.starts_with(PACKED) {
             let word = |at: usize| u64::from_le_bytes(start[at..at + 8].try_into().unwrap_or_default());
             let entries = (word(0) >> 32) as u32;
             let table = BEFORE + entries as usize * 8;
-            if entries < 2 || (table + 16) as u64 > bytes {
+            if entries < 2 || (table + 16) as u64 > file.bytes {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a table of {entries} blocks does not fit into it")));
             }
             let mut head = vec![0; table + 16];
-            made.file.read(0, &mut head)?;
+            file.read(0, &mut head)?;
             let words: Box<[u64]> = head[BEFORE..table].chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default())).collect();
-            made.bytes = word(8) & 0xFF_FFFF_FFFF;
-            made.entries = entries;
-            made.table = Box::leak(words).as_ptr();
-            made.mark = sixteen(&head[table..]);
-        }
-        Ok(made)
+            (word(8) & 0xFF_FFFF_FFFF, Box::leak(words).as_ptr(), entries, sixteen(&head[table..]))
+        } else {
+            (file.bytes, std::ptr::null(), 0, sixteen(&start))
+        };
+        // Only a file the engine receives stays open for good.
+        let file = Box::leak(Box::new(file));
+        Ok(GameFile { file, bytes, time: file.time, next: 0, table, entries, _0: 0, handle: INVALID_HANDLE_VALUE, mark })
     }
 
     fn table(&self) -> &[u64] {

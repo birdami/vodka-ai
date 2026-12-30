@@ -399,7 +399,27 @@ fn a_file_with_a_table_beyond_its_end_is_not_opened() {
     all.resize(600, 0);
     std::fs::write(&path, all).unwrap();
     let there: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    assert!(GameFile::new(File::open(&there, "").unwrap()).is_err());
+    let file = File::open(&there, "").unwrap();
+    let handle = Arc::downgrade(&file.readers.lock().unwrap().source);
+    assert_eq!(GameFile::new(file).err().unwrap().kind(), io::ErrorKind::InvalidData);
+    assert!(handle.upgrade().is_none());
+}
+
+#[test]
+fn a_short_read_of_the_packed_table_releases_the_file() {
+    let folder = Folder::new("short-table");
+    let path = folder.0.join("short.bin");
+    let mut all = PACKED.to_vec();
+    all.extend_from_slice(&509u32.to_le_bytes());
+    all.resize(BEFORE + 509 * 8 + 16, 0);
+    std::fs::write(&path, all).unwrap();
+    let there: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let file = File::open(&there, "").unwrap();
+    let handle = Arc::downgrade(&file.readers.lock().unwrap().source);
+    // The first read still fits, but the end of the table's mark has gone since opening.
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(PART).unwrap();
+    assert_eq!(GameFile::new(file).err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+    assert!(handle.upgrade().is_none());
 }
 
 /// Many files at once, by several threads: each one's place gets its file, and who waits is told once.
