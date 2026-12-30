@@ -6,7 +6,9 @@
 //! - [`DEAD`]: instructions without an effect whose result nothing reads
 //!   are left out (the lowering computes every dword of every register a
 //!   console instruction writes; a guarded write reads the register's old
-//!   value whether anything reads the new one or not).
+//!   value whether anything reads the new one or not). After the passes,
+//!   `drop_unread_group_memory` does the same for the plain stores to
+//!   group memory that nothing reads.
 //! - [`FOLD`]: integer arithmetic on constants is done here, and identities
 //!   (`x + 0`, `x & -1`, a select between a value and itself, a cast there
 //!   and back, a join of one value) give their operand.
@@ -100,6 +102,9 @@ pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
+
+/// The address space of the memory a group of threads shares.
+const GROUP_MEMORY: u32 = 3;
 
 /// `LARP_ABI_WIDE_LOADS` (default on; `0`, `off` or `false` turns it off):
 /// raw buffer reads are widened across what cannot change a buffer (texture
@@ -8534,6 +8539,80 @@ impl Module {
         self.drop_unused_tables();
     }
 
+    /// Leaves out group memory that the program never reads: the stores to it, what only they needed, and its declaration.
+    /// For after [`Self::optimise`], which drops the loads whose results nothing reads. Returns whether there was any; a
+    /// program without is not touched.
+    pub(crate) fn drop_unread_group_memory(&mut self) -> bool {
+        let found = self.has_group_memory() && self.drop_unread_group_stores();
+        if found {
+            self.drop_dead();
+        }
+        found
+    }
+
+    /// Drops the plain stores to group memory that the program never reads. A console walk through the
+    /// rays' structures keeps its stack there; where ray queries took the walk's place the stores are
+    /// left, and nothing asks for them. Group memory ends with the group, so nobody else can read it.
+    ///
+    /// Memory with any other use (a load, an atomic, its address in a join, a choice, a cast or a call)
+    /// keeps every store. Returns whether stores went.
+    fn drop_unread_group_stores(&mut self) -> bool {
+        let held = || self.blocks.iter().flat_map(|b| b.phis.iter().chain(&b.body)).copied();
+        // The group memory an address lies in, by the instruction that makes it. An address can stand in a
+        // block before the one it is made from, so this goes round until nothing is new.
+        let mut of: Vec<Option<u32>> = vec![None; self.insts.len()];
+        let root = |of: &[Option<u32>], v: V| match v {
+            V::Global(g) if self.globals[g as usize].space == GROUP_MEMORY => Some(g),
+            V::Inst(i) => of[i as usize],
+            _ => None,
+        };
+        loop {
+            let mut found = false;
+            for i in held() {
+                if let Op::Gep(_, base, _) = self.insts[i as usize].op
+                    && of[i as usize].is_none()
+                    && let Some(g) = root(&of, base)
+                {
+                    of[i as usize] = Some(g);
+                    found = true;
+                }
+            }
+            if !found {
+                break;
+            }
+        }
+        let mut read = vec![false; self.globals.len()];
+        for i in held() {
+            let mut left = match &self.insts[i as usize].op {
+                Op::Gep(_, base, _) => Some(*base),
+                Op::Store(to, _) => Some(*to),
+                _ => None,
+            };
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                // (The address stored to or indexed is no read; the same one as the value stored is.)
+                if left == Some(v) {
+                    left = None;
+                } else if let Some(g) = root(&of, v) {
+                    read[g as usize] = true;
+                }
+            });
+        }
+        let mut gone = vec![false; self.insts.len()];
+        for i in held() {
+            if let Op::Store(to, _) = self.insts[i as usize].op {
+                gone[i as usize] = root(&of, to).is_some_and(|g| !read[g as usize]);
+            }
+        }
+        let mut changed = false;
+        for block in &mut self.blocks {
+            block.body.retain(|&i| {
+                changed |= gone[i as usize];
+                !gone[i as usize]
+            });
+        }
+        changed
+    }
+
     fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
@@ -13517,10 +13596,10 @@ impl Module {
     }
 
     /// A constant table no remaining load reads leaves the module (the
-    /// validator refuses an internal declaration nothing uses). Shared
-    /// memory stays declared whether it is read or not.
+    /// validator refuses an internal declaration nothing uses), and
+    /// shared memory nothing uses: the card would set it aside for each group.
     fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none() && g.space != GROUP_MEMORY).collect();
         if used.iter().all(|&u| u) {
             return;
         }
@@ -13551,7 +13630,8 @@ impl Module {
             used[old - 1]
         });
         let renumber = |v: V| match v {
-            V::Global(g) if used[g as usize] => V::Global(new[g as usize]),
+            // (An instruction no block holds any more can name one that went the last time.)
+            V::Global(g) if used.get(g as usize) == Some(&true) => V::Global(new[g as usize]),
             v => v,
         };
         for inst in &mut self.insts {
@@ -16178,6 +16258,56 @@ mod pr3145_tests {
         m.optimise(DEAD);
         assert_eq!(body(&m, b), 3, "the load, the add and the store");
         m.write();
+    }
+
+    #[test]
+    fn group_memory_that_is_never_read_goes_with_its_stores() {
+        // What is done with the second memory; the first is only ever written.
+        for (uses, stays) in [("nothing", false), ("load", true), ("atomic", true), ("dead load", false), ("address in a join", true)] {
+            let Kit { mut m, b, writes, .. } = kit();
+            let (i32t, one, two) = (m.int(32), m.i32(1), m.i32(2));
+            let array = m.array(16, i32t);
+            let [stack, other] = ["stack", "other"].map(|name| m.global(name, array, GROUP_MEMORY));
+            for memory in [stack, other] {
+                let at = m.element(b, memory, two);
+                m.store(b, at, one);
+            }
+            let at = m.element(b, other, two);
+            let result = match uses {
+                "load" => m.load(b, at),
+                "atomic" => m.atomic(b, crate::emit::bitcode::Rmw::Add, at, one),
+                "dead load" => {
+                    m.load(b, at);
+                    one
+                }
+                "address in a join" => {
+                    let next = m.new_block();
+                    m.terminate(b, Term::Br(next));
+                    let ty = m.type_of(at);
+                    let join = m.phi(next, ty);
+                    m.set_phi(join, vec![(at, b)]);
+                    let read = m.load(next, join);
+                    m.call(next, writes, vec![read, one]);
+                    m.terminate(next, Term::Ret);
+                    one
+                }
+                _ => one,
+            };
+            if uses != "address in a join" {
+                m.call(b, writes, vec![result, one]);
+                m.terminate(b, Term::Ret);
+            }
+            m.drop_dead();
+            assert!(m.drop_unread_group_memory(), "{uses}: the first memory is never read");
+            let stores = m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| matches!(m.insts[i as usize].op, Op::Store(..))).count();
+            assert_eq!(stores, usize::from(stays), "{uses}");
+            let left: Vec<_> = m.globals.iter().map(|g| g.name.as_str()).collect();
+            assert_eq!(left, if stays { vec!["other"] } else { vec![] }, "{uses}");
+            // The whole clean-up runs again over what is left, which still has the dropped instructions in its list.
+            m.optimise(MODULE);
+            assert!(!m.drop_unread_group_memory(), "{uses}");
+            m.write();
+        }
     }
 
     #[test]
