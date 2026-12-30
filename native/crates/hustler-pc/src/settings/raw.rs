@@ -59,11 +59,14 @@ impl State {
         }
     }
 
-    fn stop(&mut self, why: &'static str) {
-        if self.phase == Phase::Active {
+    /// Whether this is what ends them: only the first failure is.
+    fn stop(&mut self, why: &'static str) -> bool {
+        let first = self.phase == Phase::Active;
+        if first {
             self.phase = Phase::Requested;
             self.reason = Some(why);
         }
+        first
     }
 
     fn begin(&mut self) -> bool {
@@ -234,7 +237,10 @@ pub(crate) unsafe fn install(base: usize, prepare: impl FnOnce() -> Result<(), &
 
 pub(crate) fn stand_down(why: &'static str) {
     if running() {
-        state().stop(why);
+        let first = state().stop(why);
+        if first {
+            tracing::warn!(why, "raw reflections failed. Switching to the game's own filters");
+        }
     }
 }
 
@@ -286,7 +292,7 @@ pub(crate) fn presented() {
         let mut state = state();
         if state.present(title::is_stock()) {
             HELD.store(false, Release);
-            tracing::warn!("raw reflections stopped for this run. The game's own filters are back");
+            tracing::warn!(why = state.reason, "raw reflections stopped for this run. The game's own filters are back");
         }
     }
 }
@@ -297,7 +303,7 @@ mod tests {
 
     fn restoring() -> State {
         let mut state = State { phase: Phase::Active, ..State::new() };
-        state.stop("failed");
+        assert!(state.stop("failed"));
         assert!(!state.reset());
         // The picture budget prevented the first request from being written.
         assert!(state.begin());
@@ -338,8 +344,9 @@ mod tests {
         assert!(!state.present(false));
         let last = stock_window(&mut state);
         state.completed(last);
+        assert!(!state.stop("later"));
         assert!(state.present(true));
-        assert_eq!(state.phase, Phase::Stopped);
+        assert_eq!((state.phase, state.reason), (Phase::Stopped, Some("failed")));
         assert!(!state.present(true));
     }
 
@@ -368,10 +375,10 @@ mod tests {
     #[test]
     fn a_second_failure_cannot_extend_the_initial_reset_deadline() {
         let mut state = State { phase: Phase::Active, ..State::new() };
-        state.stop("first");
+        assert!(state.stop("first"));
         assert!(state.begin());
         for _ in 0..OVERDUE {
-            state.stop("next");
+            assert!(!state.stop("next"));
             state.present(false);
         }
         assert_eq!(state.reason, Some("first"));

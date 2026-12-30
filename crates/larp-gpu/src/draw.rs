@@ -8130,32 +8130,33 @@ impl State {
         }
     }
 
+    // VODKA Continued, 2026-12-29. Keep bindings for untouched slots, following Anon0ne's LARP More Better #815.
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        let mut changed = false;
+        let mut changed = 0u32;
         for (i, v) in views.iter().enumerate() {
             if let Some(slot) = self.vertex.get_mut(start as usize + i)
                 && *slot != *v
             {
                 *slot = *v;
                 self.vertex_end = self.vertex_end.max(start as usize + i + 1);
-                changed = true;
+                changed |= 1u32 << (start as usize + i);
             }
         }
-        if changed {
+        if self.input_vertex.is_some_and(|k| k.3 & changed != 0) {
             self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        let mut changed = false;
+        let mut changed = 0u32;
         let zero = VertexView::default();
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
+        for (i, slot) in self.vertex.iter_mut().skip(start as usize).take(count as usize).enumerate() {
             if *slot != zero {
                 *slot = zero;
-                changed = true;
+                changed |= 1u32 << (start as usize + i);
             }
         }
-        if changed {
+        if self.input_vertex.is_some_and(|k| k.3 & changed != 0) {
             self.input_vertex = None;
         }
     }
@@ -20954,6 +20955,36 @@ mod tests {
         // With a topology of its own, that is the one the replay sends.
         s.topology_set = true;
         assert_eq!(stale_defaults(ALL, s.title_fixed()) & INHERITED_TOPOLOGY, 0);
+    }
+
+    #[test]
+    fn only_edits_to_slots_in_the_recorded_layout_invalidate_the_binding() {
+        let mut s = State::default();
+        let view = VertexView { address: 0x4000, size: 64, stride: 16 };
+        let other = VertexView { address: 0x6000, ..view };
+        let key: InputKey = ((5, 0), 7, 3, (1 << 1) | (1 << 31));
+        let index = (key.0, key.1, key.2, 0);
+        s.set_vertex_buffers(1, &[view]);
+        s.input_vertex = Some(key);
+        s.input_index = Some(index);
+
+        s.set_vertex_buffers(0, &[other, view, other]);
+        s.set_vertex_buffers(28, &[other, view]);
+        s.clear_vertex_buffers(2, 27);
+        assert_eq!(s.input_vertex, Some(key));
+        assert_eq!((s.vertex[0], s.vertex[1], s.vertex[29]), (other, view, view));
+        assert_eq!((s.vertex[2], s.vertex[28], s.vertex_end), (VertexView::default(), VertexView::default(), 30));
+
+        s.set_vertex_buffers(30, &[view, other, view]);
+        assert_eq!(s.input_vertex, None);
+        assert_eq!((s.vertex[31], s.vertex_end), (other, 32));
+        s.input_vertex = Some(key);
+        s.clear_vertex_buffers(32, 2);
+        s.clear_vertex_buffers(29, 2);
+        assert_eq!(s.input_vertex, Some(key));
+        s.clear_vertex_buffers(30, 4);
+        assert_eq!(s.input_vertex, None);
+        assert_eq!(s.input_index, Some(index));
     }
 
     /// What the host list's input buffers were recorded from is the

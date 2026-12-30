@@ -193,8 +193,18 @@ pub(crate) fn plain() -> Graphics {
 
 /// Every pipeline of the list at `path`. (The last one may have been cut short by the end of the run that wrote it: then it is left out.)
 pub(crate) fn pipelines(path: &Path) -> Result<Vec<Pipeline>, String> {
-    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    list(&data).map(|l| l.0)
+    list(&read(path)?, pipeline).map(|l| l.0)
+}
+
+pub(super) fn read(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Check the list without allocating vertex layouts before spending time naming
+/// any of its pipelines. Only the names need to survive the second pass.
+pub(super) fn index<T>(data: &[u8], name: impl Fn(&Pipeline) -> T) -> Result<(Vec<T>, usize), String> {
+    list(data, |record| decode::<false>(record).map(drop))?;
+    list(data, |record| pipeline(record).map(|p| name(&p)))
 }
 
 /// How many a list has. (None if it is no list.)
@@ -203,13 +213,13 @@ pub(super) fn count(data: &[u8]) -> u64 {
     std::iter::from_fn(|| r.word().and_then(|len| r.take(len as usize)).ok()).count() as u64
 }
 
-/// The pipelines of a list, and how many of its bytes are whole.
-pub(super) fn list(data: &[u8]) -> Result<(Vec<Pipeline>, usize), String> {
+/// What is kept of each pipeline, and how many bytes of the list are whole.
+fn list<T>(data: &[u8], parse: impl Fn(&[u8]) -> Result<T, String>) -> Result<(Vec<T>, usize), String> {
     let mut r = Reader(data.strip_prefix(TAG).ok_or("not a list of pipelines")?);
     let (mut out, mut whole) = (Vec::new(), TAG.len());
     while !r.0.is_empty() {
         let Ok(record) = r.word().and_then(|len| r.take(len as usize)) else { break };
-        out.push(pipeline(record).map_err(|e| format!("pipeline {}: {e}", out.len()))?);
+        out.push(parse(record).map_err(|e| format!("pipeline {}: {e}", out.len()))?);
         whole += 4 + record.len();
     }
     Ok((out, whole))
@@ -217,6 +227,10 @@ pub(super) fn list(data: &[u8]) -> Result<(Vec<Pipeline>, usize), String> {
 
 /// The pipeline one of the list's records describes (what stands behind its length).
 pub(crate) fn pipeline(record: &[u8]) -> Result<Pipeline, String> {
+    decode::<true>(record)
+}
+
+fn decode<const BUILD: bool>(record: &[u8]) -> Result<Pipeline, String> {
     let mut r = Reader(record);
     let mut p = Pipeline { compute: None, mesh: None, vertex: None, pixel: None, graphics: None };
     for _ in 0..r.take(1)?[0] {
@@ -257,7 +271,7 @@ pub(crate) fn pipeline(record: &[u8]) -> Result<Pipeline, String> {
                 };
             }
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 => g.depth = value(part)?,
-            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => g.inputs = inputs(part)?,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT => g.inputs = inputs::<BUILD>(part)?,
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE => g.strip_cut = value(part)?,
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY => g.topology = value(part)?,
             D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS => g.targets = value(part)?,
@@ -270,18 +284,31 @@ pub(crate) fn pipeline(record: &[u8]) -> Result<Pipeline, String> {
     Ok(p)
 }
 
-fn inputs(part: &[u8]) -> Result<Vec<Input>, String> {
+fn inputs<const BUILD: bool>(part: &[u8]) -> Result<Vec<Input>, String> {
     let mut r = Reader(part);
-    let n = r.word()?;
-    (0..n)
-        .map(|_| {
-            let len = r.word()? as usize;
-            let mut name = r.take(len)?.to_vec();
+    let count = r.word()? as usize;
+    // One length and six words follow for every input, even if the name is empty.
+    if count > r.0.len() / 28 {
+        return Err("it ends too early".to_owned());
+    }
+    let mut out = if BUILD { Vec::with_capacity(count) } else { Vec::new() };
+    for _ in 0..count {
+        let len = r.word()?;
+        let raw = r.take(len as usize)?;
+        let mut name = Vec::new();
+        if BUILD {
+            name = Vec::with_capacity(raw.len() + 1);
+            name.extend_from_slice(raw);
             name.retain(|&c| c != 0);
             name.push(0);
-            Ok(Input { name, index: r.word()?, format: DXGI_FORMAT(r.word()? as i32), slot: r.word()?, offset: r.word()?, per_instance: r.word()? != 0, step: r.word()? })
-        })
-        .collect()
+            name.shrink_to_fit();
+        }
+        let input = Input { name, index: r.word()?, format: DXGI_FORMAT(r.word()? as i32), slot: r.word()?, offset: r.word()?, per_instance: r.word()? != 0, step: r.word()? };
+        if BUILD {
+            out.push(input);
+        }
+    }
+    Ok(out)
 }
 
 /// One of D3D12's plain descriptions from its bytes.
@@ -332,6 +359,22 @@ fn a_list_cut_short_is_read_as_far_as_it_is_whole() {
 }
 
 #[test]
+fn input_names_have_one_terminator_and_counts_must_fit_the_record() {
+    let mut part = 1u32.to_le_bytes().to_vec();
+    part.extend(5u32.to_le_bytes());
+    part.extend(*b"A\0B\0C");
+    part.extend([0; 24]);
+    assert_eq!(inputs::<true>(&part).unwrap()[0].name, b"ABC\0");
+    assert!(inputs::<false>(&part).unwrap().is_empty());
+    for end in 0..part.len() {
+        assert!(inputs::<true>(&part[..end]).is_err());
+        assert!(inputs::<false>(&part[..end]).is_err());
+    }
+    assert!(inputs::<true>(&u32::MAX.to_le_bytes()).is_err());
+    assert!(inputs::<false>(&u32::MAX.to_le_bytes()).is_err());
+}
+
+#[test]
 fn a_listed_pipeline_is_read_as_the_engine_described_it() {
     let part = |out: &mut Vec<u8>, kind: i32, bytes: &[u8]| {
         out.extend(kind.to_le_bytes());
@@ -357,6 +400,18 @@ fn a_listed_pipeline_is_read_as_the_engine_described_it() {
     assert_eq!((g.topology, g.targets.NumRenderTargets, g.targets.RTFormats[1]), (super::desc::TOPOLOGY_RECTANGLES, 2, DXGI_FORMAT_R10G10B10A2_UNORM));
     assert_eq!((g.depth.DepthFunc, g.depth.DepthBoundsTestEnable.as_bool(), g.depth.StencilReadMask), (D3D12_COMPARISON_FUNC_GREATER_EQUAL, true, 0xff));
     assert_eq!(g.inputs, [Input { name: b"TEXCOORD\0".to_vec(), index: 3, format: DXGI_FORMAT_R32G32_FLOAT, slot: 2, offset: 12, per_instance: false, step: 0 }]);
+    let mut file = TAG.to_vec();
+    file.extend((record.len() as u32).to_le_bytes());
+    file.extend(&record);
+    let (names, whole) = index(&file, |p| super::ahead::name_of(p, false)).unwrap();
+    assert_eq!(names, [super::ahead::name_of(&p, false)]);
+    assert_eq!(whole, file.len());
+    let mut short = vec![0, 1];
+    part(&mut short, 12, &layout[..layout.len() - 1]);
+    file.extend((short.len() as u32).to_le_bytes());
+    file.extend(&short);
+    let why = index(&file, |_| -> () { panic!("naming a broken list") }).unwrap_err();
+    assert_eq!(why, format!("pipeline 1: {}", pipeline(&short).err().unwrap()));
     for n in 0..record.len() {
         // (Cut between two parts it is a shorter description; cut anywhere else it is refused. Never a panic.)
         let _ = pipeline(&record[..n]);

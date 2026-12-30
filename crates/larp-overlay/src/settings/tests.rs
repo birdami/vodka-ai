@@ -289,6 +289,26 @@ fn menu_hud_and_notices_share_background_opacity() {
 }
 
 #[test]
+fn native_menu_words_match_the_premultiplied_picture() {
+    let mut view = page();
+    view.hover = Some(Target::Row(2));
+    view.scroll = 12.5;
+    for (scale, opacity, preset) in [(0.5, 40, "paper"), (0.875, 77, "ocean"), (1.25, 100, "ember")] {
+        let theme = Theme::parse(preset).for_opacity(opacity);
+        let picture = view.draw_native(&theme, scale, opacity);
+        let packed = view.draw_native_bgra(&theme, scale, opacity);
+        assert_eq!(packed.size, [picture.width, picture.height]);
+        assert_eq!(packed.texels.len(), picture.pixels.len());
+        assert_eq!(packed.texels.len(), picture.alpha.len());
+        for (i, word) in packed.texels.iter().enumerate() {
+            let [r, g, b] = picture.pixels[i];
+            assert_eq!(word.to_le_bytes(), [b, g, r, picture.alpha[i]], "pixel {i} at scale {scale}");
+        }
+        assert_eq!(packed, crate::canvas::BgraPicture::from(picture));
+    }
+}
+
+#[test]
 fn renderer_name_changes_only_the_space_below_the_version() {
     let mut view = page();
     view.status = Some(Status { text: "Settings saved".into(), problem: false });

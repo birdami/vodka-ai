@@ -1,0 +1,71 @@
+# Programs by hand
+
+Compute and mesh programs that run in the place of the pack's own on Radeon RX 9000 cards. They are compiled with the renderer
+and are part of the program (`render/by_hand.rs`); the pack is not changed, so nobody's has to be made again. Each runs only where the pack binds what it
+was written for. `LARP_NATIVE_BY_HAND=0` turns them off, `=1` tries them on another card. A program that asks for waves of a width
+the card does not have is left out, and if the driver refuses one, the pack's own runs. They are compiled ahead of play like all others.
+
+Nearly all of the work written by hand is that of **recompdev/Tequila** (`shaders/native`, commit 2f7e0130, GPL-3.0). Changed here:
+
+* the registers, so that they are the ones of the pack this translator makes;
+* mesh programs: the word of the byte shifts is one place earlier (our root signature has no zero word before it);
+* mesh programs in `mesh`: 128 vertices and 128 triangles are announced at once, and what is not used shows nothing. Counting first was slower on
+  RDNA 4. `mesh_counted` holds what is faster as its authors have it.
+* whole-number textures are read as such, and what our pack does not bind is reached through the title's own table of views;
+* what the title rounds to half is rounded to the nearest, not cut (`71883e40620a567a`, 52 places), and sums are added in the title's order where that
+  brought the results closer (`34fb51b8a0312e82`, `940c2635dc1312f4`, `f0c91b4d2578f5bf`).
+
+## How they are built
+
+`crates/hustler-pc/build.rs` compiles all 18 from the sources in this folder with the build's own dxc, like the renderer's other helper shaders. No finished
+program of theirs is kept in the repository, and none is made from the pack. `2dc364df5d3278b8` is `shaders/replace/2dc364df5d3278b8.compute.hlsl` of this repository with the
+registers of the pack.
+
+`LARP_PC_RENDER_SWAP=<folder>` tries a changed one without a build. When the translator binds a program otherwise, its registers have to be compared again and its
+mark in `by_hand.rs` renewed (`they_all_fit_the_pack` says which).
+
+Times are of one RX 9060 XT without the title, on kept passes and draws of real frames: a dispatch, or one of 256 draws. "Apart" is how
+far the results are from the pack's program over all kept passes; buffers that differ by themselves when the pack's program runs twice are left out
+of it. Other cards were not tried. These passes are 1712x960 (FSR Quality at 1440p); 2560x1440 is below the table.
+
+| program | what it does | pack | here | apart |
+| --- | --- | --- | --- | --- |
+| `39f0e9aeb156a61c` | screen probes, the choice of rays | 0.632 ms | 0.035 ms | 12 passes, 578 words |
+| `34fb51b8a0312e82` | diffuse and specular light over time | 0.282 ms | 0.215 ms | 12 passes, 75873 words, nearly all by the last step; 170 by more than 4 % |
+| `71883e40620a567a` | reflections over time | 0.221 ms | 0.072 ms | 12 passes, 350 words, none by more than 4 % |
+| `940c2635dc1312f4` | the final gather, translucent tiles | 0.263 ms | 0.166 ms | 12 passes, 1861 words, 20 by more than 4 % |
+| `8cb27ccf2d50c606` | radiance of the probes, a tile at a time | 0.218 ms | 0.108 ms | 12 passes, 10 words |
+| `f0c91b4d2578f5bf` | material masks: normal, roughness, layer | 0.147 ms | 0.103 ms | 3 passes; the normal at 3 % of the points, at 0.1 % by more than 4 % |
+| `488b12f581b37bfc` | the material mask of the last frame | 0.103 ms | 0.089 ms | 3 passes, 72 words |
+| `84cab312955c0693` | two grids of samples weighted by brightness | 0.070 ms | 0.050 ms | 3 passes, none |
+| `2f03a2df10503cef` | depth hierarchy, tile kinds | 0.052 ms | 0.051 ms | 3 passes, none |
+| `2da4beb386509b77` | six smaller pictures weighted by colour | 0.038 ms | 0.035 ms | 3 passes, none |
+| `bad01f53f53248e5` | sorts 16x16 tiles by depth | 0.038 ms | 0.035 ms | 3 passes, none |
+| `93cbd0fbe56c13e3` | the smaller picture weighted by brightness | 0.036 ms | 0.032 ms | 3 passes, none |
+| `8f9eb68d0c6dd5cf` | skinning | 0.008 ms | 0.008 ms (-5 %) | 3 passes, none |
+| `b7a81f5b96f4ca93` | mesh, 9 groups | 0.292 us | 0.271 us | positions none, the rest at most 0.06 % |
+| `ea2eadde55090b27` | mesh, 14 and 25 groups | 0.567, 0.961 us | 0.448, 0.750 us | positions none, the rest at most 0.008 % |
+| `4ee6e34d8e008c63` | mesh, 3 groups | 0.570 us | 0.487 us | positions none, the rest at most 0.00003 % |
+| `792314eae4f7da77` | mesh, 1 group | 0.201 us | 0.147 us | positions none, the rest at most 0.005 % |
+
+At 2560x1440 (FSR at native resolution), one pass each of six of them, downtown:
+
+| program | pack | here | apart |
+| --- | --- | --- | --- |
+| `2dc364df5d3278b8` | 1.399 ms | 1.013 ms | 1075 words, 14 by more than 4 % |
+| `71883e40620a567a` | 1.188 ms | 0.387 ms | 265 words, none by more than 4 % |
+| `34fb51b8a0312e82` | 0.755 ms | 0.574 ms | 8201 words, 48 by more than 4 % |
+| `f0c91b4d2578f5bf` | 0.366 ms | 0.251 ms | the normal at 4 % of the points, at 0.2 % by more than 4 % |
+| `488b12f581b37bfc` | 0.221 ms | 0.206 ms | 21 words, 2 by more than 4 % |
+| `bad01f53f53248e5` | 0.082 ms | 0.083 ms | none |
+
+Compare at more than 2048 pixels too: from there on a half cannot hold every whole number. `71883e40620a567a` once cut the pixel's place there and
+was wrong right of that column, which no narrower pass showed.
+
+Tried and left out, slower than the pack's on this card: `57724872` +9 %, `11bbed94` +21 %, `ab5455fc` +100 %, `0a5ecfee` +21 %, `0c02` +43 %,
+`1171` +30 %, `5b6eed17` +20 %, `5c6224a6` +55 %, `bfad` +108 %; mesh `29f7805f` +21 %, `df4b2c77` +32 % (+415 % as it was), `a6a6702e` +16 %, `5cde73a5`.
+Left out because the results differ and the reason is not known: `a53a7977` (-35 %, single points of the probes), `cb6adcc6`, `5cf00dc3`.
+
+In the title, 1.1.4 beta 2 with VIrage, 1440p, FSR Quality, no frame generation, an earlier set of 24 took downtown from 21.41 to 19.72 ms and the Port Gellhorn road
+from 19.17 to 17.95 ms. Six of those are no longer here, and the 18 have not been timed in the title by themselves. More than half of the gain came from
+`39f0e9aeb156a61c`, which is here.

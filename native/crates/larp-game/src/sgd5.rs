@@ -29,8 +29,15 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
-        let mut state = zlib_rs::Inflate::new(false, 15);
         let mut out = Vec::new();
+        self.unpack_into(&mut out)?;
+        Some(out)
+    }
+
+    /// Reuse the previous container's storage. Only the returned slice is valid.
+    pub fn unpack_into<'b>(&self, out: &'b mut Vec<u8>) -> Option<&'b [u8]> {
+        out.clear();
+        let mut state = zlib_rs::Inflate::new(false, 15);
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         loop {
             if out_pos == self.unpacked_size {
@@ -134,4 +141,22 @@ fn name_before(file: &[u8], nul: usize) -> Option<&str> {
     (run.saturating_sub(1)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+#[test]
+fn reusing_storage_after_a_bad_record_returns_only_the_next_container() {
+    let record = Record {
+        offset: 0,
+        name: None,
+        kind: 0,
+        packed: &[1, 4, 0, 251, 255, b'D', b'X', b'B', b'C'],
+        unpacked_size: 4,
+    };
+    let mut scratch = vec![0xff; 128];
+    for size in [3, 5] {
+        let bad = Record { unpacked_size: size, ..record };
+        assert!(bad.unpack_into(&mut scratch).is_none());
+        assert_eq!(record.unpack_into(&mut scratch), Some(&b"DXBC"[..]));
+    }
+    assert_eq!(record.unpack().unwrap(), b"DXBC");
 }

@@ -1,6 +1,6 @@
 //! Outfit, the launcher's typeface: measuring, wrapping and drawing.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, Pixels};
 use crate::geometry::Point;
 use crate::theme::Rgb;
 use ab_glyph::{Font, FontRef, GlyphId, VariableFont, point};
@@ -277,7 +277,7 @@ impl Mask {
         Self { left: bounds.min.x as i32, top: bounds.min.y as i32, width, coverage }
     }
 
-    fn paint(&self, canvas: &mut Canvas, x: i32, y: i32, colour: Rgb) {
+    fn paint<P: Pixels>(&self, canvas: &mut Canvas<P>, x: i32, y: i32, colour: Rgb) {
         if self.width == 0 {
             return;
         }
@@ -312,7 +312,7 @@ struct Cache {
 }
 
 impl Cache {
-    fn paint(&mut self, key: Key, canvas: &mut Canvas, x: i32, y: i32, colour: Rgb) {
+    fn paint<P: Pixels>(&mut self, key: Key, canvas: &mut Canvas<P>, x: i32, y: i32, colour: Rgb) {
         if let Some(mask) = self.masks.get(&key) {
             mask.paint(canvas, x, y, colour);
             return;
@@ -334,7 +334,7 @@ thread_local! {
 }
 
 /// Draws `text` with its baseline's left end at `at`; its width.
-pub(crate) fn draw(canvas: &mut Canvas, at: Point, text: &str, style: TextStyle, colour: Rgb) -> f32 {
+pub(crate) fn draw<P: Pixels>(canvas: &mut Canvas<P>, at: Point, text: &str, style: TextStyle, colour: Rgb) -> f32 {
     let scale = canvas.scale();
     let pixels = style.size * scale;
     // Reject invalid sizes before allocating raster buffers.

@@ -216,10 +216,42 @@ fn engine_mask() -> Option<usize> {
     preferred_engine_mask(&host_topology()?, mode, process)
 }
 
+fn cached_engine_mask() -> Option<usize> {
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    *MASK.get_or_init(engine_mask)
+}
+
+fn effective_threads_for(engine_mask: Option<usize>, process_mask: Option<usize>, available: usize) -> usize {
+    if let Some(mask) = engine_mask.filter(|&m| m != 0) {
+        return mask.count_ones() as usize;
+    }
+    if let Some(mask) = process_mask.filter(|&m| m != 0) {
+        return mask.count_ones() as usize;
+    }
+    available.max(1)
+}
+
+/// Effective logical processor count available to engine threads, respecting
+/// both `LARP_CORES` placement (`engine_mask`) and any single-group process affinity pin.
+pub(crate) fn effective_engine_threads() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        // SAFETY: query our own process into writable masks; single-group only.
+        let process_mask = unsafe {
+            let (mut process, mut system) = (0usize, 0usize);
+            (GetActiveProcessorGroupCount() == 1
+                && GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) != 0
+                && process != 0)
+                .then_some(process)
+        };
+        let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+        effective_threads_for(cached_engine_mask(), process_mask, available)
+    })
+}
+
 /// Only the first thread and workers entering through the game's imports come here. Host workers keep the process mask.
 fn place_engine_thread() {
-    static MASK: OnceLock<Option<usize>> = OnceLock::new();
-    if let Some(mask) = *MASK.get_or_init(engine_mask) {
+    if let Some(mask) = cached_engine_mask() {
         bind_current(mask);
     }
 }
@@ -323,10 +355,9 @@ fn at_most(wish: i32, limit: Option<i32>) -> i32 {
 extern "system" fn priority(thread: HANDLE, wish: i32) -> i32 {
     static LIMIT: OnceLock<Option<i32>> = OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
-        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
         priority_limit(
             std::env::var("LARP_TITLE_PRIORITY_MAX").ok().as_deref(),
-            processors,
+            effective_engine_threads(),
         )
     });
     audio::set_priority(thread, at_most(wish, limit))
@@ -572,6 +603,19 @@ mod tests {
         }
         boost::finished();
         assert_eq!(boost::snapshot(), (None, 0));
+    }
+
+    #[test]
+    fn effective_engine_threads_prefers_engine_mask_then_process_affinity_then_available() {
+        // LARP_CORES placement mask wins over process affinity and available_parallelism.
+        assert_eq!(effective_threads_for(Some(0x00ff), Some(0xffff), 32), 8);
+        assert_eq!(effective_threads_for(Some(0x0fff), Some(0xffff_ffff), 32), 12);
+        // Process affinity pin wins when engine_mask is None (Mode::Free).
+        assert_eq!(effective_threads_for(None, Some(0x0fff), 32), 12);
+        assert_eq!(effective_threads_for(None, Some(0xffff), 32), 16);
+        // Multi-group / unavailable mask falls back to available_parallelism (clamped >= 1).
+        assert_eq!(effective_threads_for(None, None, 24), 24);
+        assert_eq!(effective_threads_for(Some(0), Some(0), 0), 1);
     }
 
     #[test]

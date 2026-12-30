@@ -1,6 +1,7 @@
 // VODKA Continued, 2026-12-26. Extend ClemEsBot1's instance guard to compacted structures.
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
 // VODKA Continued, 2026-12-26. Stage short ray tracing size queries without heap allocations.
+// VODKA Continued, 2026-12-30. Retain ray build scratch through the lists that use it.
 //! Structures rays are traced through (`docs/PC_RENDER.md`, "Structures").
 //!
 //! The engine describes geometry, asks how big a structure of it gets, takes memory for it, and has it built, updated and made smaller by the
@@ -14,18 +15,21 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::hash::Hasher;
 use std::ops::Not;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::core::{Interface, w};
 
-use super::fast::Sum;
+use super::fast::{Map, Sum};
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
 use super::views::Mapped;
@@ -62,6 +66,22 @@ const FLOATS_3: u32 = 6;
 pub(super) const SMALL_HEAD: u64 = 32;
 /// Words before a packed buffer's blocks, and the least it has behind them.
 pub(super) const PACKED_HEAD: u64 = 12;
+
+fn parse_force_opaque(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "true", "yes", "on"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+// Size queries, builds and updates must agree on geometry flags for the life of the process.
+fn force_opaque() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_force_opaque(std::env::var("LARP_RT_FORCE_OPAQUE").ok().as_deref());
+        if enabled {
+            tracing::info!("PC renderer: LARP_RT_FORCE_OPAQUE enabled, marking ray tracing triangles opaque");
+        }
+        enabled
+    })
+}
 
 /// What a structure is made of: the API's description of it, as the engine has written it.
 #[repr(C)]
@@ -205,8 +225,12 @@ impl Geometry {
 
     /// For the card: `places` are where it is moved to, its corners' numbers and its corners (or boxes), the way the card takes them.
     pub(super) fn for_card(&self, places: [u64; 3]) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        self.for_card_with_opacity(places, force_opaque())
+    }
+
+    fn for_card_with_opacity(&self, places: [u64; 3], opaque: bool) -> D3D12_RAYTRACING_GEOMETRY_DESC {
         let [transform, numbers_at, corners_at] = places;
-        let flags = D3D12_RAYTRACING_GEOMETRY_FLAGS((self.0[0] >> 32) as i32 & 3);
+        let mut flags = D3D12_RAYTRACING_GEOMETRY_FLAGS((self.0[0] >> 32) as i32 & 3);
         if !self.of_triangles() {
             let boxes = D3D12_RAYTRACING_GEOMETRY_AABBS_DESC {
                 AABBCount: self.0[1],
@@ -217,6 +241,9 @@ impl Geometry {
                 Flags: flags,
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 { AABBs: boxes },
             };
+        }
+        if opaque {
+            flags |= D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
         }
         let (numbers, corners) = self.counts();
         let (of_numbers, of_corners) = self.formats();
@@ -266,15 +293,41 @@ impl Built {
     }
 }
 
+/// A file entry carries its record between tables. The unpack call can also identify a copy by its packed source.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FileOwner {
+    pub record: usize,
+    pub source: u64,
+}
+
+impl FileOwner {
+    fn matches(self, other: Self) -> bool {
+        self.record == other.record || (self.source != 0 && self.source == other.source)
+    }
+}
+
 /// Memory of one structure.
 #[derive(Clone, Copy, Debug, Default)]
-struct Taken {
-    len: u64,
+pub(super) struct Taken {
+    /// The same address can be dealt out again while another context prepares its build.
+    generation: u64,
+    pub(super) len: u64,
+    /// The file's geometry record, independent of the table slot carrying the entry.
+    file: Option<FileOwner>,
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
-    built: Option<Built>,
+    pub(super) built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+}
+
+/// Recent file registrations and releases, including the addresses before the entry was rewritten.
+struct FileEvent {
+    frame: u64,
+    what: &'static str,
+    file: FileOwner,
+    original: u64,
+    to: u64,
 }
 
 /// Programs of ours that run for builds.
@@ -311,6 +364,9 @@ pub(crate) struct Counts {
     taken: AtomicU64,
     given_back: AtomicU64,
     refused: AtomicU64,
+    missing_files: AtomicU64,
+    missing_builds: AtomicU64,
+    recovered: AtomicU64,
     /// Peak materials and new file structures since the last line.
     materials: AtomicU64,
     files_new: AtomicU64,
@@ -330,7 +386,9 @@ pub(crate) struct Rays {
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
-    taken: Mutex<HashMap<u64, Taken>>,
+    taken: RwLock<Map<u64, Taken>>,
+    /// Bumped on every mutation to `taken` so per-recorder inline caches can validate lock-free.
+    generation: AtomicU64,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
@@ -346,9 +404,9 @@ pub(crate) struct Rays {
     /// A Radeon may never come back from rays into a structure with nothing in it, where the engine has one it has not built yet: such work is left out.
     pub(super) waits_for_built: bool,
     frame: AtomicU64,
-    old: Mutex<Vec<(u64, ID3D12Resource)>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
+    files: Mutex<VecDeque<FileEvent>>,
     pub(super) counts: Counts,
 }
 
@@ -489,6 +547,7 @@ impl Rays {
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
         pool.take(ALIGN)?;
+        force_opaque();
         Ok(Rays {
             device: own,
             nothing,
@@ -499,13 +558,14 @@ impl Rays {
             structures,
             pool,
             places,
-            taken: Mutex::default(),
+            taken: RwLock::default(),
+            generation: AtomicU64::new(1),
             dealt: Mutex::default(),
             signature,
             programs,
             frame: AtomicU64::new(0),
-            old: Mutex::default(),
             past: Mutex::default(),
+            files: Mutex::default(),
             counts: Counts::default(),
         })
     }
@@ -524,8 +584,25 @@ impl Rays {
         &self.programs[which as usize]
     }
 
-    fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
-        self.taken.lock().unwrap_or_else(|e| e.into_inner())
+    fn taken_read(&self) -> RwLockReadGuard<'_, Map<u64, Taken>> {
+        self.taken.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn taken_write(&self) -> RwLockWriteGuard<'_, Map<u64, Taken>> {
+        self.taken.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Acquire)
+    }
+
+    /// Single-lookup query for both whether rays can be traced into a structure (as [`Self::traceable`]) and its `beside` pool offset.
+    pub(super) fn bound(&self, address: u64) -> Option<(bool, Option<u64>)> {
+        if !self.holds(address) {
+            return None;
+        }
+        self.taken_read().get(&(address - self.structures.va)).map(|t| (matches!(t.built, Some(Built { top: true, .. })), t.beside.map(|(place, _)| place)))
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -570,11 +647,19 @@ impl Rays {
 
     /// Memory for a structure: its address.
     pub(crate) fn take(&self, bytes: u64) -> Option<u64> {
+        self.take_for(bytes, None)
+    }
+
+    pub(super) fn take_for(&self, bytes: u64, file: Option<FileOwner>) -> Option<u64> {
         match self.structures.take(bytes) {
             Ok(at) => {
-                self.counts.taken.fetch_add(1, Relaxed);
+                let generation = self.counts.taken.fetch_add(1, Relaxed);
                 self.notes("taken", at, bytes);
-                self.taken().insert(at, Taken { len: bytes, ..Default::default() });
+                {
+                    let mut taken = self.taken_write();
+                    taken.insert(at, Taken { generation, len: bytes, file, ..Default::default() });
+                    self.generation.fetch_add(1, Release);
+                }
                 Some(self.structures.va + at)
             }
             Err(_) => {
@@ -597,13 +682,19 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
+        let stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
+        if !at.is_multiple_of(ALIGN) || !stretches.iter().any(|&(base, len)| bytes <= len && at.wrapping_sub(base) <= len - bytes) {
+            return false;
+        }
         if self.structures.back(at, bytes).is_err() {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
-        self.counts.taken.fetch_add(1, Relaxed);
+        let generation = self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
-        let before = self.taken().insert(at, Taken { len: bytes, dealt: true, ..Default::default() });
+        let mut taken = self.taken_write();
+        let before = taken.insert(at, Taken { generation, len: bytes, dealt: true, ..Default::default() });
+        self.generation.fetch_add(1, Release);
         // (One that began there and that nobody told us the end of.)
         if let Some(t) = before {
             self.leaves(at, &t, self.frame.load(Relaxed));
@@ -614,28 +705,91 @@ impl Rays {
     /// The engine gives an address back (`why`: for whoever looks at it later). `true`: it was ours to deal out, and nobody else has to hear
     /// of it.
     pub(crate) fn given_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, false)
+    }
+
+    /// Both file callbacks carry only an address. As with heap frees, the engine must finish them before the delay for reuse expires.
+    pub(super) fn file_back(&self, address: u64, why: &'static str) -> bool {
+        self.release(address, why, true)
+    }
+
+    fn release(&self, address: u64, why: &'static str, file: bool) -> bool {
         if !self.holds(address) {
             return false;
         }
         let at = address - self.structures.va;
-        self.notes(why, at, 0);
         let now = self.frame.load(Relaxed);
-        // (The first piece of a stretch begins where the stretch does. The engine gives the stretch back when nothing of it is used.)
-        let gone = self.taken().remove(&at);
-        if let Some(t) = gone {
+        // The first piece and its stretch have the same address. Serialize the decision with piece(), in the same lock order.
+        let stretches = (!file).then(|| self.dealt.lock().unwrap_or_else(|e| e.into_inner()));
+        // A stale callback must neither retire a different kind of allocation nor pass a GPU address to the engine.
+        let mut taken = self.taken_write();
+        if let std::collections::hash_map::Entry::Occupied(entry) = taken.entry(at) {
+            if entry.get().file.is_some() != file {
+                return true;
+            }
+            let t = entry.remove();
+            self.generation.fetch_add(1, Release);
+            self.notes(why, at, 0);
+            if let Some(owner) = t.file {
+                self.file_event(why, owner, 0, address);
+            }
             self.leaves(at, &t, now);
             return !t.dealt;
         }
-        let mut stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut stretches) = stretches else { return true };
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
+            self.notes(why, at, 0);
             let (at, bytes) = stretches.swap_remove(i);
-            let left: Vec<_> = self.taken().extract_if(|a, _| (at..at + bytes).contains(a)).collect();
-            left.iter().for_each(|(at, t)| self.leaves(*at, t, now));
+            for (place, t) in taken.extract_if(|a, _| (at..at + bytes).contains(a)) {
+                self.generation.fetch_add(1, Release);
+                self.leaves(place, &t, now);
+            }
             self.structures.leave_bare(at, bytes, now);
             return true;
         }
         // (A piece nobody told us of is the engine's own to give back.)
         !stretches.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at))
+    }
+
+    pub(super) fn file_event(&self, what: &'static str, file: FileOwner, original: u64, to: u64) {
+        if to != 0 && self.holds(original) && self.counts.recovered.fetch_add(1, Relaxed) < 6 {
+            tracing::info!(
+                "PC renderer: reassigned ray destination {original:#x} to {to:#x}, {file:x?}, reserved {:#x}..{:#x}",
+                self.structures.va, self.structures.va + SPAN
+            );
+        }
+        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if files.len() == 1024 {
+            files.pop_front();
+        }
+        files.push_back(FileEvent { frame: self.frame.load(Relaxed), what, file, original, to });
+    }
+
+    /// Sample file and ordinary misses separately. Keep the original aggregate warning comparable across builds.
+    pub(super) fn missing(&self, to: u64, file: Option<FileOwner>, top: bool, again: bool) {
+        let count = if file.is_some() { &self.counts.missing_files } else { &self.counts.missing_builds };
+        if count.fetch_add(1, Relaxed) >= 6 {
+            return;
+        }
+        let start = self.structures.va;
+        let live = self.taken_write().get(&to.wrapping_sub(start)).map(|t| t.file);
+        let reason = match to {
+            0 => "null",
+            _ if !self.holds(to) => "outside",
+            _ if live.is_some() => "different owner",
+            _ => "unregistered",
+        };
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let history: Vec<_> = files.iter().rev()
+            .filter(|e| e.to == to || e.original == to || file.is_some_and(|f| f.matches(e.file)))
+            .take(4)
+            .map(|e| (e.frame, e.what, e.file.record, e.file.source, e.original, e.to))
+            .collect();
+        tracing::info!(
+            "PC renderer: missing ray destination {to:#x} ({reason}), frame {}, requested {file:x?}, live {live:x?}, top {top}, update {again}, \
+             reserved {start:#x}..{:#x}, recent (frame, event, record, source, original, destination) {history:x?}",
+            self.frame.load(Relaxed), start + SPAN
+        );
     }
 
     fn notes(&self, what: &'static str, at: u64, number: u64) {
@@ -670,25 +824,38 @@ impl Rays {
 
     /// How much memory a structure's address has, and what was built there.
     pub(super) fn at(&self, address: u64) -> Option<(u64, Option<Built>)> {
+        self.at_for(address, None).map(|t| (t.len, t.built))
+    }
+
+    /// An unpack must still name the exact start allocated to this file's record.
+    pub(super) fn at_for(&self, address: u64, file: Option<FileOwner>) -> Option<Taken> {
         if !self.holds(address) {
             return None;
         }
-        self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.taken_read().get(&(address - self.structures.va))
+            .filter(|t| file.is_none_or(|f| t.file.is_some_and(|owner| f.matches(owner))))
+            .copied()
     }
 
-    /// Where a view of the structure at `address` leads: there if one is built, else to one with nothing in it.
+    /// A trace target must be a built top level. A reused address may now hold geometry.
+    pub(super) fn traceable(&self, address: u64) -> bool {
+        matches!(self.at(address), Some((_, Some(Built { top: true, .. }))))
+    }
+
+    /// Where a view of the structure at `address` leads.
     pub(super) fn shown(&self, address: u64) -> u64 {
-        if self.at(address).is_some_and(|(_, built)| built.is_some()) { address } else { self.nothing }
+        if self.traceable(address) { address } else { self.nothing }
     }
 
     /// A structure is built at an address from here on. Keep room for more instances on the next top-level build.
     /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    pub(super) fn built(&self, address: u64, built: Built, beside: u64) -> u32 {
+    /// `None` if the allocation changed during preparation. Never publish the old build into its replacement.
+    pub(super) fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
+        let mut taken = self.taken_write();
+        let t = taken.get_mut(&at).filter(|t| t.generation == target.generation)?;
         self.notes("built", at, built.flags.into());
-        let mut taken = self.taken();
-        let Some(t) = taken.get_mut(&at) else { return NOWHERE };
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
             self.pool.leave(place, bytes, now);
@@ -701,14 +868,15 @@ impl Rays {
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
         self.places.put((at / ALIGN) as u32, built.instance_place(place));
-        place.unwrap_or(NOWHERE)
+        self.generation.fetch_add(1, Release);
+        Some(place.unwrap_or(NOWHERE))
     }
 
     /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
     pub(super) fn made_small(&self, from: u64, to: u64) {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         self.notes("made smaller at", from, self.structures.va + to);
-        let mut taken = self.taken();
+        let mut taken = self.taken_write();
         if !taken.contains_key(&to) {
             return;
         }
@@ -723,16 +891,13 @@ impl Rays {
         }
         let place = beside.map(|(place, _)| place as u32);
         self.places.put((to / ALIGN) as u32, compact.map_or(NOWHERE, |b| b.instance_place(place)));
+        self.generation.fetch_add(1, Release);
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
+    #[cfg(test)]
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
-        self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
-    }
-
-    /// A buffer the lists recorded so far still use.
-    pub(super) fn no_longer(&self, buffer: ID3D12Resource) {
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).push((self.frame.load(Relaxed), buffer));
+        self.taken_read().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
     }
 
     /// How full the engine's own lists for rays were in a frame ([`Counts`]).
@@ -749,7 +914,6 @@ impl Rays {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         self.structures.frame(now);
         self.pool.frame(now);
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
@@ -759,7 +923,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.taken_read().iter().map(|(&at, &t)| (at, t)).collect();
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
@@ -780,7 +944,7 @@ impl Rays {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
-        for t in self.taken().values() {
+        for t in self.taken_read().values() {
             alive += 1;
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());
@@ -790,7 +954,7 @@ impl Rays {
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; at most in a frame since the last line: \
+             {} sizes asked, {} taken, {} given back, {} without memory; missing ray destinations: {} file, {} other; {} reassigned; at most in a frame since the last line: \
              {} materials (16384 fit), {} new of files; {} frames with as many new ones as may be; {} of the engine's {} MiB counted",
             n(&c.built),
             n(&c.of_files),
@@ -811,6 +975,9 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
+            n(&c.missing_files),
+            n(&c.missing_builds),
+            n(&c.recovered),
             c.materials.swap(0, Relaxed),
             c.files_new.swap(0, Relaxed),
             n(&c.files_full),
@@ -860,3 +1027,52 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
 #[cfg(test)]
 #[path = "rays_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod opacity_tests {
+    use super::*;
+
+    #[test]
+    fn force_opaque_requires_an_explicit_opt_in() {
+        for value in ["1", "true", "yes", "on", "TrUe", "YES", " On "] {
+            assert!(parse_force_opaque(Some(value)));
+        }
+        for value in [None, Some("0"), Some("false"), Some(""), Some("off"), Some("2")] {
+            assert!(!parse_force_opaque(value));
+        }
+    }
+
+    #[test]
+    fn triangle_opacity_preserves_the_other_geometry_flag() {
+        for flags in 0..8u64 {
+            let mut triangles = tests::triangles([0, FLOATS_3], [0, 3], 0, ALIGN, 12);
+            triangles.0[0] = flags << 32;
+            let describe = |opaque| triangles.for_card_with_opacity([0, 0, ALIGN], opaque);
+            let stock = flags as i32 & 3;
+            assert_eq!(describe(false).Flags.0, stock);
+            assert_eq!(describe(true).Flags.0, stock | 1);
+        }
+    }
+
+    #[test]
+    fn prebuild_and_build_agree_on_triangle_opacity() {
+        let mut triangles = tests::triangles([0, FLOATS_3], [0, 3], 0, 2 * ALIGN, 12);
+        triangles.0[0] = 2 << 32;
+        let requested = parse_force_opaque(std::env::var("LARP_RT_FORCE_OPAQUE").ok().as_deref());
+        let build = triangles.for_card([0, 0, triangles.corners_at()]);
+        assert_eq!(build.Flags.0, if requested { 3 } else { 2 });
+        with_prebuild([triangles].into_iter(), |all| assert_eq!(all[0].Flags, build.Flags));
+    }
+
+    #[test]
+    fn force_opaque_leaves_boxes_alone() {
+        for flags in 0..4u64 {
+            let boxes = Geometry([1 | (flags << 32), 2, ALIGN, 24, 0, 0, 0]);
+            for opaque in [false, true] {
+                let desc = boxes.for_card_with_opacity([0, 0, ALIGN], opaque);
+                assert_eq!(desc.Type, D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS);
+                assert_eq!(desc.Flags.0, flags as i32);
+            }
+        }
+    }
+}

@@ -275,6 +275,20 @@ impl Reader {
         Pads { all: joined_input(mode, &pads, hid), scripted: self.script.as_ref().and(pads[0]), mode, used }
     }
 
+    /// Hand the menus and prompts to the physical pad before sampling the mouse.
+    fn record_pad(&mut self, pads: &Pads, focused: bool, out: bool) {
+        let (previous, _) = std::mem::replace(&mut *lock(&PADS_NOW), (pads.all, focused));
+        if let Some(input) = pads.used && !out {
+            note_input(input);
+            // Holding a stick must not repeatedly cancel new mouse gestures.
+            if !previous.pressed() || pads.all.buttons & !previous.buttons != 0 {
+                menumouse::on_menu_pad_press();
+            }
+            menumouse::on_pad_activity();
+            self.pad_used = true;
+        }
+    }
+
     /// The game's part of what the pads read, nothing while something of ours has the input (`out`).
     fn game_pad(&mut self, out: bool, all: PadState) -> PadState {
         let buttons = self.buttons.pass_buttons(out, all.buttons);
@@ -330,15 +344,9 @@ pub(crate) fn next() -> Keys {
     for_game(reader, window, out, pads)
 }
 
-fn for_game(reader: &mut Reader, window: Option<windows_sys::Win32::Foundation::HWND>, out: bool, Pads { all, scripted, mode, used }: Pads) -> Keys {
-    *lock(&PADS_NOW) = (all, window.is_some());
-    if let Some(input) = used
-        && !out
-    {
-        note_input(input);
-        menumouse::on_pad_activity();
-        reader.pad_used = true;
-    }
+fn for_game(reader: &mut Reader, window: Option<windows_sys::Win32::Foundation::HWND>, out: bool, pads: Pads) -> Keys {
+    reader.record_pad(&pads, window.is_some(), out);
+    let Pads { all, scripted, mode, used } = pads;
     let mut pad = reader.game_pad(out, all);
     if reader.chord.held {
         pad.buttons &= !MenuChord::BUTTONS;
@@ -518,6 +526,55 @@ mod tests {
             let back = reader.pads(mode, true, 100_000, |_, _| {});
             assert_eq!((back.all, back.used), (PRESSED, Some(LastInput::Pad)));
             assert_eq!(reader.motors, [MotorTarget::Sdl(1, 99)]);
+        }
+    }
+
+    #[test]
+    fn xbox_pad_reclaims_menu_input_and_prompts_after_refocus() {
+        use crate::menumouse::UiMode;
+        use crate::pad::{DOWN, last_input};
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let test = concat!(module_path!(), "::xbox_pad_reclaims_menu_input_and_prompts_after_refocus");
+        let Some(ini) = mnk::tests::alone_with_bindings(test, false) else { return };
+        std::fs::write(ini, "MoveUp = W\n").unwrap();
+        let (title, helper) = (0x2000, 0x3000);
+        let message = |kind| crate::window_message(title, kind, 0, 0);
+        let down = PadState { buttons: DOWN, ..PadState::REST };
+        for devices in [mapped::Devices::default(), mapped::Devices::fake(0, 7, false)] {
+            let mut reader = Reader::new(None);
+            reader.set_devices(devices);
+            reader.pads[0] = Some(down);
+            note_input(LastInput::Pad);
+            message(wm::WM_SETFOCUS);
+            message(wm::WM_KILLFOCUS);
+            assert!(keys::was_unfocused());
+            // A helper in this process is not the title. Its foreground
+            // status must neither activate the pad nor replace the title.
+            let away = reader.pads(Mode::Auto, mouselook::title_window(helper as _), 0, |_, _| {});
+            reader.record_pad(&away, false, false);
+            assert_eq!((away.all, away.used), (PadState::REST, None));
+            assert!(reader.motors.is_empty());
+            assert!(mouselook::title_window(title as _));
+            let activate = ((wm::WM_LBUTTONDOWN as isize) << 16) | wm::HTCLIENT as isize;
+            crate::window_message(title, wm::WM_MOUSEACTIVATE, 0, activate);
+            message(wm::WM_SETFOCUS);
+            message(wm::WM_LBUTTONDOWN);
+            message(wm::WM_LBUTTONUP);
+            assert_eq!(last_input(), Some(LastInput::Pad));
+            message(wm::WM_LBUTTONDOWN);
+            message(wm::WM_LBUTTONUP);
+            assert_eq!(last_input(), Some(LastInput::KeyboardMouse));
+            menumouse::window_message(UiMode::Menu, std::ptr::null_mut(), wm::WM_MOUSEWHEEL, 120 << 16, 0);
+            let back = reader.pads(Mode::Auto, mouselook::title_window(title as _), 16_667, |_, _| {});
+            reader.record_pad(&back, true, false);
+            let pad = reader.game_pad(false, back.all);
+            let typed = mnk::Sample { pad: menumouse::pad(UiMode::Menu, 0), ..Default::default() };
+            finish_frame(&mut reader, pad, Keys::default(), Some(typed), |pad| pad);
+            assert_eq!(shown().pad, down);
+            assert_eq!(last_input(), Some(LastInput::Pad));
+            menumouse::window_message(UiMode::Menu, std::ptr::null_mut(), wm::WM_MOUSEWHEEL, 120 << 16, 0);
+            reader.record_pad(&back, true, false);
+            assert_eq!(menumouse::pad(UiMode::Menu, 0).buttons, crate::pad::UP);
         }
     }
 

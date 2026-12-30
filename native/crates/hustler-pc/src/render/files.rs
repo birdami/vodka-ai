@@ -1,5 +1,9 @@
 // VODKA Continued, 2026-12-29. Also accept Normal's LARP_KEPT_MIPS_MB cache limit.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
+// VODKA Continued, 2026-12-29. Keep unpooled texture reads at their requested size, as in Normal's #99.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2680913f08802b6197baf8ebafe19e75e0bd5109
+// VODKA Continued, 2026-12-29. Reserve one change for a streamed whole range.
+// VODKA Continued, 2026-12-30. Keep only unfinished image slices and share the completed readback.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -64,7 +68,8 @@ const STAGED: usize = 256 << 20;
 /// Memory for reads that is kept for the next ones, in blocks of two to the power of so much and more.
 const BLOCKS: usize = 96 << 20;
 const LEAST: u32 = 12;
-const CLASSES: usize = 16;
+const CLASSES: usize = (BLOCKS.ilog2() - LEAST + 1) as usize;
+const LARGEST: usize = 1 << BLOCKS.ilog2();
 /// How long the processor waits for a texture it wants to look into.
 const LOOK: Duration = Duration::from_secs(2);
 /// So often somebody looks after the textures in the title's memory ([`Files::look_over`]), at so many bytes of it at the most.
@@ -134,54 +139,114 @@ pub(crate) enum Seen {
 
 /// Blocks of memory reads go into, by size.
 #[derive(Default)]
-struct Blocks(Mutex<([Vec<usize>; CLASSES], usize)>);
+struct Blocks(Mutex<FreeBlocks>);
+
+/// Only these blocks are idle. A read owns its block until the last user lets go.
+#[derive(Default)]
+struct FreeBlocks([Vec<usize>; CLASSES], usize);
+
+impl Drop for FreeBlocks {
+    fn drop(&mut self) {
+        for (class, blocks) in self.0.iter_mut().enumerate() {
+            let layout = Blocks::layout(Blocks::class_size(class));
+            for at in blocks.drain(..) {
+                // SAFETY: Block::drop returned this allocation to its own class. Nobody took it again.
+                unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+            }
+        }
+    }
+}
 
 /// One of them.
 struct Block {
     at: usize,
-    class: usize,
+    capacity: usize,
     blocks: Arc<Blocks>,
 }
 
 impl Blocks {
-    fn layout(class: usize) -> std::alloc::Layout {
-        std::alloc::Layout::from_size_align(1 << (LEAST as usize + class), 64).expect("a power of two")
+    fn capacity(bytes: usize) -> usize {
+        // Larger reads never fit the pool once rounded to a power of two.
+        if bytes > LARGEST { bytes } else { bytes.max(1 << LEAST).next_power_of_two() }
+    }
+
+    fn class(capacity: usize) -> Option<usize> {
+        (capacity <= LARGEST).then(|| (capacity.trailing_zeros() - LEAST) as usize)
+    }
+
+    fn class_size(class: usize) -> usize {
+        1 << (LEAST as usize + class)
+    }
+
+    fn layout(capacity: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(capacity, 64).expect("a texture read")
     }
 
     fn take(self: &Arc<Self>, bytes: usize) -> Block {
-        let class = (bytes.next_power_of_two().trailing_zeros().max(LEAST) - LEAST) as usize;
-        let free = {
+        let capacity = Self::capacity(bytes);
+        let free = Self::class(capacity).and_then(|class| {
             let mut b = lock(&self.0);
-            let free = b.0.get_mut(class).and_then(Vec::pop);
-            b.1 -= if free.is_some() { Self::layout(class).size() } else { 0 };
-            free
-        };
-        let at = free.unwrap_or_else(|| {
-            let layout = Self::layout(class);
+            let at = b.0[class].pop()?;
+            b.1 -= capacity;
+            Some(at)
+        });
+        let at = if let Some(at) = free {
+            at
+        } else {
+            let layout = Self::layout(capacity);
             // SAFETY: a layout of some size. (Noughts: nobody ever sees what somebody else left there.)
             let at = unsafe { std::alloc::alloc_zeroed(layout) };
             if at.is_null() {
-                std::alloc::handle_alloc_error(layout);
+                return self.recover(bytes);
             }
             at as usize
-        });
-        Block { at, class, blocks: self.clone() }
+        };
+        Block { at, capacity, blocks: self.clone() }
+    }
+
+    #[cold]
+    fn recover(self: &Arc<Self>, bytes: usize) -> Block {
+        let wanted = Self::capacity(bytes);
+        let layout = Self::layout(wanted);
+        let Ok(mut idle) = self.0.lock() else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        if let Some(first) = Self::class(wanted) {
+            for class in first..CLASSES {
+                if let Some(at) = idle.0[class].pop() {
+                    let capacity = Self::class_size(class);
+                    idle.1 -= capacity;
+                    drop(idle);
+                    // SAFETY: ours alone, with room for at least the requested class.
+                    unsafe { std::ptr::write_bytes(at as *mut u8, 0, wanted) };
+                    return Block { at, capacity, blocks: self.clone() };
+                }
+            }
+        }
+        let retired = std::mem::take(&mut *idle);
+        drop(idle);
+        drop(retired);
+        // SAFETY: the same non-zero layout as before, after returning the idle allocations.
+        let at = unsafe { std::alloc::alloc_zeroed(layout) };
+        if at.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        Block { at: at as usize, capacity: wanted, blocks: self.clone() }
     }
 }
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let bytes = Blocks::layout(self.class).size();
-        {
+        if let Some(class) = Blocks::class(self.capacity) {
             let mut b = lock(&self.blocks.0);
-            if self.class < CLASSES && b.1 + bytes <= BLOCKS {
-                b.0[self.class].push(self.at);
-                b.1 += bytes;
+            if b.1 + self.capacity <= BLOCKS {
+                b.0[class].push(self.at);
+                b.1 += self.capacity;
                 return;
             }
         }
         // SAFETY: a block of this layout nobody else has.
-        unsafe { std::alloc::dealloc(self.at as *mut u8, Blocks::layout(self.class)) };
+        unsafe { std::alloc::dealloc(self.at as *mut u8, Blocks::layout(self.capacity)) };
     }
 }
 
@@ -418,9 +483,9 @@ struct Record {
     /// The slots that show it: the slot's turn, and the view's words (`None`: all of the texture).
     slots: Map<u32, (u32, Option<[u32; 10]>)>,
     look_at: usize,
-    /// The finest level for the processor: its slices so far, and all of them.
-    plain: BTreeMap<u32, Vec<u8>>,
-    image: Option<CpuImage>,
+    /// The finest level for the processor. Only unfinished arrays need a map.
+    plain: Option<Box<BTreeMap<u32, Vec<u8>>>>,
+    image: Option<Arc<CpuImage>>,
     loaded: Option<Loading>,
     own: Option<Plain>,
 }
@@ -445,11 +510,45 @@ impl Record {
             came: 0,
             slots: Map::default(),
             look_at: 64,
-            plain: BTreeMap::new(),
+            plain: None,
             image: None,
             loaded: None,
             own: None,
         }
+    }
+
+    fn streamed(key: Key, layout: Option<Arc<Layout>>, range: &Range) -> Record {
+        let mut r = Self::new(key, layout, range.kind);
+        (r.cpu_read, r.shifted, r.content) = (range.cpu_read, range.shifted, range.content);
+        // A whole range opens once. The engine changes levels on in-place handles.
+        if range.kind == Kind::Whole {
+            r.changes.reserve_exact(1);
+        }
+        r
+    }
+
+    fn keep_image(&mut self, layout: &Layout, mut slices: Vec<(u32, Vec<u8>)>) {
+        // Another read can finish while these rows are laid out.
+        if self.image.is_some() {
+            return;
+        }
+        let bytes = if tiles::slices(layout) == 1 {
+            slices.pop().expect("at least one slice").1
+        } else {
+            let parts = self.plain.get_or_insert_with(Box::default);
+            parts.extend(slices);
+            if parts.len() < tiles::slices(layout) as usize {
+                return;
+            }
+            let mut all = self.plain.take().expect("just filled").into_values();
+            let mut bytes = all.next().expect("at least one slice");
+            bytes.reserve_exact(bytes.len() * all.len());
+            for slice in all {
+                bytes.extend_from_slice(&slice);
+            }
+            bytes
+        };
+        self.image = Some(Arc::new(picture(layout, 0, bytes)));
     }
 
     /// The slots that show it.
@@ -940,7 +1039,7 @@ impl Files {
             let mut books = self.books();
             let Some(r) = books.get(b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
-            let (cpu_read, shifted, kind, held) = (r.cpu_read, r.shifted, r.kind, r.latest.as_ref().map(|t| t.held));
+            let (cpu_read, shifted, kind, held) = (r.cpu_read && r.image.is_none(), r.shifted, r.kind, r.latest.as_ref().map(|t| t.held));
             let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
             c.since.get_or_insert_with(Instant::now);
             match (r.layout.clone(), c.tex.clone()) {
@@ -978,10 +1077,8 @@ impl Files {
         self.counts.laying.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         let mut books = self.books();
         let Some(r) = books.get(b.handle) else { return };
-        r.plain.extend(slices);
-        if plain && r.image.is_none() && r.plain.len() as u32 >= tiles::slices(&layout) {
-            let bytes: Vec<u8> = std::mem::take(&mut r.plain).into_values().flatten().collect();
-            r.image = Some(picture(&layout, 0, bytes));
+        if !slices.is_empty() {
+            r.keep_image(&layout, slices);
         }
         let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
         if let Some((upload, done)) = laid {
@@ -1509,7 +1606,7 @@ fn picture(l: &Layout, level: u32, bytes: Vec<u8>) -> CpuImage {
     let r = Rows::of(l, level, 1);
     let of = |n: u32| (n >> level).max(1);
     let depth = if tiles::volume(l) { of(l.desc.depth) } else { tiles::slices(l) };
-    CpuImage { bytes: bytes.into(), width: of(l.desc.width), height: of(l.desc.height), depth, row_bytes: r.row, rows: r.rows }
+    CpuImage { bytes, width: of(l.desc.width), height: of(l.desc.height), depth, row_bytes: r.row, rows: r.rows }
 }
 
 /// What the functions in place of the engine's streaming ask ([`super::handles`], which says what each is for).
@@ -1521,8 +1618,7 @@ impl Files {
         }
         .fetch_add(1, Relaxed);
         let key = tiles::key(&range.desc);
-        let mut r = Record::new(key, self.layout(&key), range.kind);
-        (r.cpu_read, r.shifted, r.content) = (range.cpu_read, range.shifted, range.content);
+        let mut r = Record::streamed(key, self.layout(&key), range);
         let new = (range.first, r.mips().max(range.first));
         let mut books = self.books();
         self.open(&mut books.store, &mut r, range.first, new);
@@ -1600,7 +1696,7 @@ impl Files {
         }
     }
 
-    pub(super) fn cpu_image(&self, handle: u64) -> Option<CpuImage> {
+    pub(super) fn cpu_image(&self, handle: u64) -> Option<Arc<CpuImage>> {
         self.books().get(handle)?.image.clone()
     }
 

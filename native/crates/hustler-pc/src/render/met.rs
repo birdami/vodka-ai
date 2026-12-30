@@ -8,8 +8,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
 
@@ -30,6 +30,8 @@ const OFTEN: Duration = Duration::from_secs(2);
 type Wanted = (u8, u64, Vec<u8>);
 
 pub(super) struct Met {
+    record: bool,
+    early: bool,
     pack: Arc<Pack>,
     new: Mutex<Vec<Arc<[u8]>>>,
     /// Programs the pack does not have: which, and those not written down yet.
@@ -41,13 +43,13 @@ pub(super) struct Met {
     unheard: AtomicU64,
     /// Those created during play.
     pub(super) soon: Soon,
-    /// What the engine's call does with one of those before it returns ([`super::soon::in_call`]).
-    pub(super) in_call: OnceLock<Box<dyn Fn(&[u8]) + Send + Sync>>,
 }
 
 impl Met {
-    pub(super) fn new(pack: Arc<Pack>) -> Met {
+    pub(super) fn new(pack: Arc<Pack>, record: bool, early: bool) -> Met {
         Met {
+            record,
+            early,
             pack,
             new: Mutex::default(),
             without: Mutex::default(),
@@ -55,18 +57,17 @@ impl Met {
             looked: AtomicU64::new(0),
             unheard: AtomicU64::new(0),
             soon: Soon::default(),
-            in_call: OnceLock::new(),
         }
     }
 
     /// The engine created a pipeline. `words`: as it is written down ([`created`]).
     pub(super) fn pipeline(&self, words: &Arc<[u8]>) {
         self.created.fetch_add(1, Relaxed);
-        self.new.lock().unwrap_or_else(PoisonError::into_inner).push(words.clone());
-        if self.soon.created(words)
-            && let Some(does) = self.in_call.get()
-        {
-            does(words);
+        if self.record {
+            self.new.lock().unwrap_or_else(PoisonError::into_inner).push(words.clone());
+        }
+        if self.early {
+            self.soon.created(words, Instant::now);
         }
     }
 
@@ -78,7 +79,9 @@ impl Met {
         let mut w = self.without.lock().unwrap_or_else(PoisonError::into_inner);
         if w.0.insert((stage, hash)) {
             tracing::info!("PC renderer: the pack does not have program {hash:016x} (stage {stage}), which the engine makes a pipeline of");
-            w.1.push((stage, hash, code.to_vec()));
+            if self.record {
+                w.1.push((stage, hash, code.to_vec()));
+            }
         }
     }
 
@@ -140,14 +143,16 @@ impl Book {
         let of = |e: std::io::Error| format!("{}: {e}", path.display());
         std::fs::create_dir_all(folder).map_err(of)?;
         let mut known = HashSet::new();
+        let names = |data: &[u8]| created::index(data, |p| name_of(p, false));
         for list in lists.iter().filter(|l| **l != path && l.exists()) {
-            known.extend(created::pipelines(list)?.iter().map(|p| name_of(p, false)));
+            let (all, _) = names(&created::read(list)?)?;
+            known.extend(all);
         }
         let mut pipelines = OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(of)?;
-        let have = std::fs::read(&path).map_err(of)?;
+        let have = created::read(&path)?;
         // (A list that is none, or the last of it cut short, is written over.)
-        let whole = created::list(&have).map_or(0, |(all, whole)| {
-            known.extend(all.iter().map(|p| name_of(p, false)));
+        let whole = names(&have).map_or(0, |(all, whole)| {
+            known.extend(all);
             whole
         });
         pipelines.set_len(whole as u64).and_then(|()| pipelines.seek(SeekFrom::End(0))).map_err(of)?;
@@ -218,6 +223,46 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_list_leaves_none_of_its_names_behind() {
+        let folder = folder("bad-list");
+        std::fs::create_dir_all(&folder).unwrap();
+        let own = folder.join(PIPELINES);
+        let came = folder.join("came.pipelines");
+        let words = compute(42);
+        let mut list = created::TAG.to_vec();
+        list.extend((words.len() as u32).to_le_bytes());
+        list.extend(&*words);
+        list.extend(1u32.to_le_bytes());
+        list.push(1);
+        std::fs::write(&came, &list).unwrap();
+        std::fs::write(&own, &list).unwrap();
+        let why = Book::open(&folder, &[came]).err().unwrap();
+        assert!(why.starts_with("pipeline 1:"), "{why}");
+        assert_eq!(std::fs::read(&own).unwrap(), list);
+        let mut book = Book::open(&folder, &[]).unwrap();
+        assert!(book.pipeline(&words));
+        assert!(!book.pipeline(&words));
+        assert_eq!(created::pipelines(&own).unwrap()[0].compute, Some(42));
+    }
+
+    #[test]
+    fn without_a_writer_only_the_missing_program_names_stay() {
+        let there = Arc::new(pack("no writer", &[(7, 3, 0, Vec::new(), Vec::new())]));
+        let met = Met::new(there, false, false);
+        let words = compute(42);
+        met.pipeline(&words);
+        met.program(5, 7, b"packed");
+        met.program(5, 42, b"missing");
+        met.program(5, 42, b"missing");
+        assert_eq!(met.created(), 1);
+        assert_eq!(Arc::strong_count(&words), 1);
+        assert!(met.new.lock().unwrap().is_empty());
+        let missing = met.without.lock().unwrap();
+        assert_eq!(missing.0, HashSet::from([(5, 42)]));
+        assert!(missing.1.is_empty());
+    }
+
+    #[test]
     fn only_what_no_list_has_is_written_down() {
         let folder = folder("met");
         std::fs::create_dir_all(&folder).unwrap();
@@ -232,7 +277,7 @@ mod tests {
         let hashes = || created::pipelines(&own).unwrap().iter().map(|p| p.compute.unwrap()).collect::<Vec<_>>();
         let there = Arc::new(pack("met", &[(7, 3, 0, Vec::new(), Vec::new())]));
         let run = |of: &[u64], code: &[(u8, u64, &[u8])]| {
-            let met = Met::new(there.clone());
+            let met = Met::new(there.clone(), true, false);
             let mut book = Book::open(&folder, &lists).unwrap();
             for &hash in of {
                 met.pipeline(&compute(hash));

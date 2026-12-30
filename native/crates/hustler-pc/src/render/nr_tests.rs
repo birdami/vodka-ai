@@ -78,6 +78,20 @@ fn read(gpu: &Gpu, tex: &ID3D12Resource, state: D3D12_RESOURCE_STATES) -> Vec<u3
 }
 
 #[test]
+fn creation_keeps_only_the_surfaces_for_the_working_passes() {
+    for passes in 0..=3 {
+        let base = Arc::new(());
+        let ping = Arc::new(());
+        let mut sets = vec![(base.clone(), Some(ping.clone())); SETS];
+        trim_unbound(&mut sets, passes, |set| set.1 = None);
+        let kept = if passes == 0 { 0 } else { SETS };
+        assert_eq!(sets.len(), kept);
+        assert_eq!(Arc::strong_count(&base), 1 + kept);
+        assert_eq!(Arc::strong_count(&ping), if passes >= 2 { 1 + SETS } else { 1 });
+    }
+}
+
+#[test]
 fn failure_limit_counts_only_consecutive_refusals() {
     let mut failures = 0;
     for _ in 0..7 {

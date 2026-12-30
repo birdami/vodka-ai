@@ -1,12 +1,22 @@
 // VODKA Continued, 2026-12-28. Identify the Native renderer without moving overlay controls.
 use super::layout::*;
 use super::{Control, Row, Setting, SettingsView, Target, SIZE};
+use crate::canvas::Pixels;
 use crate::text::{baseline, fit, measure, Face, TextStyle};
 use crate::widgets::{self, ButtonLook, Stepper};
 use crate::{CORNER, Canvas, Picture, Point, Rect, Rgb, Theme, Vram};
 
 pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32, native: bool) -> Picture {
-    let mut canvas = Canvas::panel(SIZE, scale, theme.bg, opacity);
+    let canvas = Canvas::panel(SIZE, scale, theme.bg, opacity);
+    paint(canvas, view, theme, native).finish(CORNER)
+}
+
+pub(super) fn panel_bgra(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32) -> crate::canvas::BgraPicture {
+    let canvas = Canvas::<crate::canvas::Bgra>::raster(SIZE, scale, theme.bg, opacity);
+    paint(canvas, view, theme, true).finish_bgra(CORNER)
+}
+
+fn paint<P: Pixels>(mut canvas: Canvas<P>, view: &SettingsView, theme: &Theme, native: bool) -> Canvas<P> {
     header(&mut canvas, theme, view);
     lead(&mut canvas, theme, view);
     list(&mut canvas, theme, view);
@@ -18,19 +28,19 @@ pub(super) fn panel(view: &SettingsView, theme: &Theme, scale: f32, opacity: u32
     }
     footer(&mut canvas, theme, view, native);
     canvas.outline(PANEL, CORNER, 1.0, theme.line);
-    canvas.finish(CORNER)
+    canvas
 }
 
-fn text(c: &mut Canvas, x: f32, y: f32, s: &str, style: TextStyle, colour: Rgb) -> f32 {
+fn text<P: Pixels>(c: &mut Canvas<P>, x: f32, y: f32, s: &str, style: TextStyle, colour: Rgb) -> f32 {
     c.text(Point::new(x, baseline(y, style)), s, style, colour)
 }
 
-fn centred(c: &mut Canvas, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
+fn centred<P: Pixels>(c: &mut Canvas<P>, rect: Rect, s: &str, style: TextStyle, colour: Rgb) {
     let s = fit(s, style, rect.width);
     text(c, rect.center().x - measure(&s, style) / 2.0, rect.center().y, &s, style, colour);
 }
 
-fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+fn header<P: Pixels>(c: &mut Canvas<P>, t: &Theme, view: &SettingsView) {
     let sky = Rect { height: LEAD.y, ..PANEL };
     c.sky(sky, t.sky_top, t.sky_mid);
     // The sun goes down behind the menu, as on the launcher's pages.
@@ -61,7 +71,7 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     widgets::key_cap(c, &on_sky, Point::new(x + width + 8.0, y), "Esc");
 }
 
-fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+fn lead<P: Pixels>(c: &mut Canvas<P>, t: &Theme, view: &SettingsView) {
     c.fill(rule(LEAD.x, LEAD.bottom() - 1.0, LEAD.right()), t.line);
     let middle = LEAD.center().y;
     let mut width = LEAD.width;
@@ -94,7 +104,7 @@ fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     }
 }
 
-fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+fn list<P: Pixels>(c: &mut Canvas<P>, t: &Theme, view: &SettingsView) {
     let list = List::new(view);
     c.clipped(LIST, |c| {
         for (i, rect, line) in list.visible_rows() {
@@ -127,7 +137,7 @@ fn list(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     }
 }
 
-fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, setting: &Setting) {
+fn row<P: Pixels>(c: &mut Canvas<P>, t: &Theme, view: &SettingsView, i: usize, rect: Rect, setting: &Setting) {
     let selected = view.selected == i;
     if selected {
         c.surface(rect, 14.0, t.surface);
@@ -196,7 +206,7 @@ fn row(c: &mut Canvas, t: &Theme, view: &SettingsView, i: usize, rect: Rect, set
     }
 }
 
-fn card(c: &mut Canvas, t: &Theme, rect: Rect) {
+fn card<P: Pixels>(c: &mut Canvas<P>, t: &Theme, rect: Rect) {
     c.surface(rect, 14.0, t.panel);
     c.outline(rect, 14.0, 1.0, t.line);
 }
@@ -225,7 +235,7 @@ fn vram_label_distinguishes_target_from_budget_and_fits_the_card() {
     }
 }
 
-fn vram(c: &mut Canvas, t: &Theme, memory: &Vram) {
+fn vram<P: Pixels>(c: &mut Canvas<P>, t: &Theme, memory: &Vram) {
     card(c, t, VRAM);
     let y = VRAM.y + 24.0;
     let bold = TextStyle::new(Face::Bold, BODY.size);
@@ -239,7 +249,7 @@ fn vram(c: &mut Canvas, t: &Theme, memory: &Vram) {
     widgets::vram_bar(c, t, BAR, memory);
 }
 
-fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+fn info<P: Pixels>(c: &mut Canvas<P>, t: &Theme, view: &SettingsView) {
     let layout = InfoCard::new(view);
     card(c, t, layout.rect);
     let x = layout.rect.x + INSET;
@@ -272,7 +282,7 @@ fn info(c: &mut Canvas, t: &Theme, view: &SettingsView) {
     }
 }
 
-fn footer(c: &mut Canvas, t: &Theme, view: &SettingsView, native: bool) {
+fn footer<P: Pixels>(c: &mut Canvas<P>, t: &Theme, view: &SettingsView, native: bool) {
     c.surface(FOOT, 0.0, t.panel);
     c.fill(rule(FOOT.x, FOOT.y, FOOT.right()), t.line);
     let style = TextStyle::new(Face::SemiBold, 14.0);

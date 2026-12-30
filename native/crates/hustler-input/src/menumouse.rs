@@ -168,6 +168,16 @@ pub(super) fn on_keys(pad: PadState, previous: &mut u32) {
     }
 }
 
+/// Only physical pad activity takes over a menu. The wheel itself produces
+/// directions in `on_keys`, and must not cancel its own remaining notches.
+pub(super) fn on_menu_pad_press() {
+    let mut ui = lock(&UI);
+    if ui.mode == UiMode::Menu {
+        // A delayed click must not confirm the pad's new selection.
+        *ui = Ui { mode: UiMode::Menu, ..Default::default() };
+    }
+}
+
 /// Real host gamepad input arrived: yield the map cursor back to the controller
 /// immediately so a resting Windows cursor never blocks gamepad map navigation.
 pub(super) fn on_pad_activity() {
@@ -704,6 +714,32 @@ mod tests {
         assert_eq!(pad(UiMode::Map, 1 << 1).buttons, 0);
         assert!(window_message(UiMode::Map, window, wm::WM_LBUTTONUP, 0, 0));
         assert_eq!(pad(UiMode::Map, 0).buttons, A);
+        cancel();
+    }
+
+    #[test]
+    fn a_pad_taking_over_a_menu_cancels_the_mouse_selection_and_wheel() {
+        let _guard = lock(&CURSOR_TEST);
+        cancel();
+        let send = |message, buttons| window_message(UiMode::Menu, std::ptr::null_mut(), message, buttons, 0);
+        assert!(send(wm::WM_MOUSEWHEEL, 240 << 16));
+        assert!(send(wm::WM_LBUTTONDOWN, MK_LBUTTON));
+        assert!(send(wm::WM_LBUTTONUP, 0));
+        let now = lock(&UI).clicks[0].pressed;
+        let wheel = sample(&mut lock(&UI), 0, now);
+        assert_eq!(wheel.buttons, UP);
+        // The wheel itself makes a virtual direction. It must not cancel its own queue.
+        on_keys(wheel, &mut 0);
+        assert_eq!(lock(&UI).wheel_steps, 1);
+        on_menu_pad_press();
+        let down = PadState { buttons: DOWN, ..PadState::REST };
+        let mouse = sample(&mut lock(&UI), 0, now);
+        assert_eq!(crate::pad::with_keys(down, &mouse).buttons, DOWN);
+        assert_eq!(lock(&UI).take_hover(now), None);
+        assert_eq!(sample(&mut lock(&UI), 0, now + CLICK_WAIT).buttons, 0);
+        // A new mouse gesture still works.
+        assert!(send(wm::WM_MOUSEWHEEL, 120 << 16));
+        assert_eq!(sample(&mut lock(&UI), 0, now + CLICK_WAIT).buttons, UP);
         cancel();
     }
 

@@ -871,6 +871,16 @@ impl Shape {
     }
 }
 
+// Creation takes parameter maps only. Every feature, even one that
+// failed to start, stays in the flight. No surface is bound until evaluation.
+fn trim_unbound<T>(sets: &mut Vec<T>, passes: usize, single: impl FnMut(&mut T)) {
+    match passes {
+        0 => sets.clear(),
+        1 => sets.iter_mut().for_each(single),
+        _ => {}
+    }
+}
+
 struct Set {
     slot: u32,
     shape: Shape,
@@ -1221,15 +1231,12 @@ impl State {
             if features.len() < target as usize || target < tuning.model.passes {
                 self.pressure.limit = Some((tuning.model.passes, features.len() as u32));
             }
-            if features.len() == 1 {
-                for set in &mut sets {
-                    set.ping = None;
-                }
-            }
+            trim_unbound(&mut sets, features.len(), |set| set.ping = None);
             let mut failed = None;
             for (i, feature) in features.iter_mut().enumerate() {
                 let code = feature.create(list);
                 if !succeeded(code) || !feature.created() {
+                    trim_unbound(&mut sets, i, |set| set.ping = None);
                     failed = Some((i, code));
                     break;
                 }

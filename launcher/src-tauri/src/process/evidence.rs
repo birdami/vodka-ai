@@ -363,6 +363,20 @@ impl FaultStack {
         })
     }
 
+    /// Whether the title's own thread that ends a hung game caused this fault.
+    /// It calls another function for the write, and that one is not always at
+    /// the same address (#851), so its caller says more than the fault's site.
+    pub(super) fn title_watchdog(&self) -> bool {
+        let title = |frame: &String| {
+            let (module, offset) = frame.split_once("+0x")?;
+            let module = module.to_ascii_lowercase();
+            (module.starts_with("larp-image-") && module.ends_with(".dll"))
+                .then(|| u64::from_str_radix(offset, 16).ok())?
+        };
+        matches!(&self.frames[..], [site, caller, ..]
+            if title(site).is_some() && title(caller) == Some(0x2215c35))
+    }
+
     pub(super) fn rtss_dlss_fg(&self) -> bool {
         self.frames.windows(3).any(|frames| {
             frames
@@ -478,6 +492,12 @@ impl Diagnostics {
             self.mods.push(file.to_owned());
         }
         if let Some(code) = trimmed.strip_prefix("native game exited with exit code: 0x") {
+            self.native_exit = u32::from_str_radix(code, 16).ok();
+        }
+        // The first start collects the pipelines in a game process of its own. If that one crashes,
+        // Native itself ends with 1 and names the code only here.
+        if let Some((_, code)) = trimmed.split_once("hustler_pc::start: the game cannot start: pipeline collection ended with exit code: 0x") {
+            let code = code.split_once('.').map_or(code, |(code, _)| code);
             self.native_exit = u32::from_str_radix(code, 16).ok();
         }
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();

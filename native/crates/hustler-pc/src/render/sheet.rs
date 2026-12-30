@@ -468,13 +468,11 @@ impl Job {
         };
         for sheet in 0..sheets {
             let from = sheet * PICTURE as usize;
-            let mut pixels = all[from..from + PICTURE as usize].to_vec();
             let first = sheet * (GRID[0] * GRID[1]) as usize;
-            for on in 0..(tiled - first).min((GRID[0] * GRID[1]) as usize) {
-                number(&mut pixels, on as u32 % GRID[0] * TILE[0] + 2, on as u32 / GRID[0] * TILE[1] + 2, first + on);
-            }
+            let count = (tiled - first).min((GRID[0] * GRID[1]) as usize);
+            let image = bitmap(&all[from..from + PICTURE as usize], first, count);
             let file = name(&format!("-targets{}.bmp", sheet + 1));
-            std::fs::write(&file, bitmap(&pixels)).map_err(|e| format!("{}: {e}", file.display()))?;
+            std::fs::write(&file, image).map_err(|e| format!("{}: {e}", file.display()))?;
         }
         if let Some((back, whole)) = self.whole.take() {
             let mut p = std::ptr::null_mut();
@@ -486,11 +484,14 @@ impl Job {
             for w in &whole {
                 // Its size, its format and the bytes of a row; then the rows, slice behind slice, without what the copy has between them.
                 let f = &w.place.Footprint;
-                let mut file = Vec::from(*b"HTEX");
+                let rows = (w.rows * f.Depth) as usize;
+                let size = rows.checked_mul(w.row as usize).filter(|&n| n <= bytes.len()).unwrap_or(0);
+                let mut file = Vec::with_capacity(4 + 6 * 4 + size);
+                file.extend(b"HTEX");
                 file.extend([f.Width, f.Height, f.Depth, w.texture.format, w.row as u32, w.rows].iter().flat_map(|n| n.to_le_bytes()));
-                for n in 0..(w.rows * f.Depth) as usize {
+                for n in 0..rows {
                     let from = w.place.Offset as usize + n * f.RowPitch as usize;
-                    file.extend(&bytes[from..from + w.row as usize]);
+                    file.extend_from_slice(&bytes[from..from + w.row as usize]);
                 }
                 let to = name(&format!("-tex{}.bin", w.texture.id));
                 std::fs::write(&to, file).map_err(|e| format!("{}: {e}", to.display()))?;
@@ -531,14 +532,18 @@ impl Job {
 }
 
 /// A picture file of a sheet's pixels.
-fn bitmap(pixels: &[u8]) -> Vec<u8> {
+fn bitmap(pixels: &[u8], first: usize, count: usize) -> Vec<u8> {
     let mut b = Vec::with_capacity(54 + pixels.len());
     b.extend(b"BM");
     b.extend((54 + pixels.len() as u32).to_le_bytes());
     b.extend([0, 54, 40, WIDTH, HEIGHT.wrapping_neg()].iter().flat_map(|w| w.to_le_bytes()));
     b.extend([1u16, 32].iter().flat_map(|w| w.to_le_bytes()));
     b.extend([0u8; 24]);
+    let offset = b.len();
     b.extend(pixels);
+    for on in 0..count {
+        number(&mut b[offset..], on as u32 % GRID[0] * TILE[0] + 2, on as u32 / GRID[0] * TILE[1] + 2, first + on);
+    }
     b
 }
 
@@ -555,5 +560,21 @@ fn number(pixels: &mut [u8], x: u32, y: u32, n: usize) {
             let at = 4 * ((y + py) * WIDTH + x + i as u32 * 4 * SCALE + px) as usize;
             pixels[at..at + 4].copy_from_slice(&[if lit { 255 } else { 0 }; 4]);
         }
+    }
+}
+
+#[test]
+fn sheet_marks_the_final_tile_after_its_bitmap_header() {
+    let mut pixels = vec![17; PICTURE as usize];
+    let image = bitmap(&pixels, 256, 64);
+    assert_eq!(&image[..2], b"BM");
+    assert_eq!(&image[10..14], &54u32.to_le_bytes());
+    assert_eq!(image.len(), 54 + pixels.len());
+    let (x, y) = (WIDTH - TILE[0], HEIGHT - TILE[1]);
+    number(&mut pixels, x + 2, y + 2, 319);
+    for row in y..HEIGHT {
+        let at = (4 * (row * WIDTH + x)) as usize;
+        let end = at + 4 * TILE[0] as usize;
+        assert_eq!(&image[54 + at..54 + end], &pixels[at..end]);
     }
 }

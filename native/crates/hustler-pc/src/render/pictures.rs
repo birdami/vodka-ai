@@ -117,7 +117,10 @@ fn png([width, height]: [u32; 2], texels: &[u8]) -> std::io::Result<Vec<u8>> {
         return Err(std::io::Error::other("cannot compress the picture"));
     }
     let head = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
-    let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+    drop(rows);
+    // The signature, three chunk headers and checksums, and the 13 bytes of IHDR.
+    let mut file = Vec::with_capacity(8 + 3 * 12 + 13 + packed.len());
+    file.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     for (name, data) in [(b"IHDR", &head[..]), (b"IDAT", packed), (b"IEND", &[])] {
         file.extend((data.len() as u32).to_be_bytes());
         let from = file.len();

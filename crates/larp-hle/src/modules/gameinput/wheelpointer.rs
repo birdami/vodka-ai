@@ -7,10 +7,118 @@
 //! (GPL-3.0), commit 868b0c8, `pengvin-hle/src/modules/gameinput/mouse.rs`.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+fn cursor_override(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" | "no" => Some(false),
+        "1" | "true" | "on" | "yes" => Some(true),
+        _ => None,
+    }
+}
+
+fn native_controls(name: &str) -> bool {
+    // Tool Help gives us just the basename. Both patterns also match the jf prefix.
+    let name = name.to_ascii_lowercase();
+    (name.ends_with(".dll") || name.ends_with(".asi"))
+        && (name.contains("pc-native-controls") || name.contains("pc_native_controls"))
+}
+
+fn loaded_module_matches(matches: fn(&str) -> bool) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, INVALID_HANDLE_VALUE};
+
+    // Neither input crate enables the windows-sys ToolHelp bindings.
+    const TH32CS_SNAPMODULE: u32 = 8;
+    #[repr(C)]
+    struct ModuleEntry32W {
+        size: u32,
+        module_id: u32,
+        process_id: u32,
+        global_usage: u32,
+        process_usage: u32,
+        base: *mut u8,
+        base_size: u32,
+        module: HMODULE,
+        name: [u16; 256],
+        path: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
+        fn Module32FirstW(snapshot: HANDLE, entry: *mut ModuleEntry32W) -> i32;
+        fn Module32NextW(snapshot: HANDLE, entry: *mut ModuleEntry32W) -> i32;
+    }
+
+    // SAFETY: Snapshot our own process, passing a sized MODULEENTRY32W with
+    // valid zero values for all fields. Close the handle even on a match.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, std::process::id());
+        if snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut entry: ModuleEntry32W = std::mem::zeroed();
+        entry.size = size_of::<ModuleEntry32W>() as u32;
+        let mut more = Module32FirstW(snapshot, &mut entry);
+        while more != 0 {
+            let len = entry
+                .name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.name.len());
+            if matches(&String::from_utf16_lossy(&entry.name[..len])) {
+                break;
+            }
+            more = Module32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        more != 0
+    }
+}
+
+enum ModCheck {
+    Unknown,
+    Absent(Instant),
+    Found,
+}
+
+impl ModCheck {
+    fn detected(&mut self, now: Instant, scan: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Found => return true,
+            Self::Absent(last) if now.duration_since(*last) < Duration::from_secs(2) => {
+                return false;
+            }
+            _ => {}
+        }
+        if scan() {
+            *self = Self::Found;
+            tracing::info!(
+                "PC Native Controls detected, disabling the built-in weapon wheel cursor"
+            );
+            true
+        } else {
+            *self = Self::Absent(now);
+            false
+        }
+    }
+}
+
+/// A mod can load after startup. Only check while the wheel is in use.
+pub(super) fn enabled() -> bool {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    static CHECK: Mutex<ModCheck> = Mutex::new(ModCheck::Unknown);
+    let setting = OVERRIDE
+        .get_or_init(|| cursor_override(std::env::var("LARP_WEAPON_WHEEL_CURSOR").ok().as_deref()));
+    setting.unwrap_or_else(|| {
+        let mut check = CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        !check.detected(Instant::now(), || loaded_module_matches(native_controls))
+    })
+}
 
 /// The boxes' middles from the wheel's, in heights of a 16:9 picture, y down.
 /// Box k is where the stick points at k times 45°, counter-clockwise from the right.
@@ -135,6 +243,56 @@ impl WheelPointer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_cursor_override_accepts_switches_and_defaults_to_detection() {
+        for value in ["0", " false ", "OFF", "No"] {
+            assert_eq!(cursor_override(Some(value)), Some(false));
+        }
+        for value in ["1", " TrUe ", "ON", "yes"] {
+            assert_eq!(cursor_override(Some(value)), Some(true));
+        }
+        for value in [None, Some(""), Some("  "), Some("automatic"), Some("2")] {
+            assert_eq!(cursor_override(value), None);
+        }
+    }
+
+    #[test]
+    fn recognizes_native_controls_dll_and_asi_variants() {
+        for name in [
+            "jf-pc-native-controls.dll",
+            "JF_PC_NATIVE_CONTROLS.ASI",
+            "pc-native-controls.dll",
+            "pc_native_controls-v2.dll",
+        ] {
+            assert!(native_controls(name), "{name}");
+        }
+        for name in [
+            "kernel32.dll",
+            "controls.asi",
+            "native-controls.dll",
+            "pc-native-controls.exe",
+        ] {
+            assert!(!native_controls(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn module_snapshot_reads_basenames_from_this_process() {
+        assert!(loaded_module_matches(
+            |name| name.eq_ignore_ascii_case("kernel32.dll")
+        ));
+    }
+
+    #[test]
+    fn late_mod_load_is_detected_once_without_scanning_each_poll() {
+        let now = Instant::now();
+        let mut check = ModCheck::Unknown;
+        assert!(!check.detected(now, || false));
+        assert!(!check.detected(now + Duration::from_secs(1), || panic!("early rescan")));
+        assert!(check.detected(now + Duration::from_secs(2), || true));
+        assert!(check.detected(now + Duration::from_secs(10), || panic!("already found")));
+    }
 
     fn direction(k: usize) -> [f32; 2] {
         let (sin, cos) = (k as f32 * std::f32::consts::FRAC_PI_4).sin_cos();

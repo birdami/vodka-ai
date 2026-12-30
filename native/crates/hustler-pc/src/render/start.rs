@@ -113,7 +113,7 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
 
 /// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
 /// does without: all is compiled at its first use.
-pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
+pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, limit: usize) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
     let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
@@ -122,7 +122,7 @@ pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Op
         let off = if card::is_amd() { "stays on for AMD" } else { driver::without_its_own(device) };
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
     }
-    match Drawn::open(folder) {
+    match Drawn::first(folder, limit) {
         Ok((drawn, before)) => (compiled, Some(drawn), before),
         Err(why) => {
             say(why);
@@ -140,9 +140,11 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let device = device.clone();
     let folder = folder(places);
     prepare::before_play(&device, places);
-    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref());
-    let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
-    let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    let most: usize = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
+    // Keep only what Programs::ahead will use. Leave the choice to it if an override overflows.
+    let limit = most.checked_mul(3).map_or(usize::MAX, |n| n / 4);
+    let (compiled, drawn, before) = kept(&device, graphics, folder.as_deref(), limit);
+    let pack = Arc::new(Pack::for_device(&places.programs, &device)?);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
     // SAFETY: the verified title has not started. The device and frame
     // reset hook are known now. Validate the pack before any filter change.
@@ -168,7 +170,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let screen = Arc::new(Screen::new(&device, lists.queue(0).clone(), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
-    let met = Arc::new(Met::new(pack));
+    // Collection writes the list but never starts the early compiler.
+    let early = soon::on() && !collect::only_collects();
+    let met = Arc::new(Met::new(pack, folder.is_some(), early));
     let made: &'static Device = Box::leak(Device::new(Parts {
         objects: Objects::new(lists.clone(), screen.clone(), base),
         writer: Writer::new(views.clone(), engine.views),
@@ -233,12 +237,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         };
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
-    if soon::on() && !collect::only_collects() {
-        if soon::in_call() {
-            tracing::info!("PC renderer: the engine's call that creates a pipeline during play lasts until it is compiled (LARP_PC_PIPELINES_IN_CALL)");
-            let r = r.clone();
-            let _ = met.in_call.set(Box::new(move |words| r.programs.soon_and_wait(words)));
-        }
+    let caller = r.clone();
+    if early && met.soon.install(collect::only_collects(), move |words| caller.programs.soon_and_wait(words)) {
         let r = r.clone();
         thread("pc-soon".into(), Box::new(move || loop {
             met.soon.next().iter().for_each(|words| drop(r.programs.soon(words)));

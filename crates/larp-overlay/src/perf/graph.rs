@@ -1,6 +1,7 @@
 use super::PerfView;
 use super::draw::{card, left, low, right};
 use super::layout::{CAPTION, LABEL, PAD, ROW, VALUE};
+use crate::canvas::Pixels;
 use crate::text::{Face, TextStyle, fit};
 use crate::{Canvas, Point, Rect, Rgb, Theme};
 
@@ -86,7 +87,7 @@ fn cap(points: &[Point], spike: &Spike, base: f32) -> Vec<Point> {
     path
 }
 
-fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
+fn caption<P: Pixels>(c: &mut Canvas<P>, t: &Theme, r: Rect, view: &PerfView) {
     let y = r.y + CAPTION - ROW / 2.0;
     let label = if view.frame_generation.is_some() { "Real frame time" } else { "Frame time" };
     let start = left(c, r.x + PAD, y, label, LABEL, t.muted);
@@ -104,7 +105,7 @@ fn caption(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
     }
 }
 
-pub(super) fn draw(c: &mut Canvas, t: &Theme, r: Rect, view: &PerfView) {
+pub(super) fn draw<P: Pixels>(c: &mut Canvas<P>, t: &Theme, r: Rect, view: &PerfView) {
     c.surface(card(r), 12.0, t.panel);
     caption(c, t, r, view);
     let axis = if view.full.is_some() { AXIS } else { PAD };

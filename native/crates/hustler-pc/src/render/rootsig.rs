@@ -80,8 +80,8 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
         let (own, shared) = b.split_srvs();
         let tables = own.chunks(1).chain((!shared.is_empty()).then_some(shared));
-        plan.srvs = tables.map(|views| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, views)).collect();
-        plan.uavs = (!b.uavs.is_empty()).then(|| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, &b.uavs)).into_iter().collect();
+        plan.srvs = tables.map(|views| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, views, &b.halves)).collect();
+        plan.uavs = (!b.uavs.is_empty()).then(|| params.run(stage, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, &b.uavs, &b.halves)).into_iter().collect();
     }
     for (plan, &(stage, b)) in plans.iter_mut().zip(stages) {
         let run = |s: &SamplerRun| {
@@ -101,7 +101,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     slot_entries.dedup();
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords, inputs } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -242,10 +242,37 @@ impl Params {
     }
 
     /// One table over the registers of `views` (rising, not empty), from the first to the last.
-    fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)]) -> Run {
+    fn run(&mut self, stage: Stage, kind: D3D12_DESCRIPTOR_RANGE_TYPE, views: &[(u8, TableView)], halves: &[(u8, u32)]) -> Run {
         let first = u32::from(views[0].0);
         let count = u32::from(views[views.len() - 1].0) - first + 1;
-        Run { param: self.table(stage, kind, first, count), count, views: views.iter().map(|&(register, view)| (u32::from(register) - first, view)).collect() }
+        let mut used_slots = [0xffu8; 4];
+        let mut used_len = 0usize;
+        let mut all_slots = views.is_empty();
+        let mut half_mask = 0u64;
+        let mut any_half_high = false;
+        let mapped: Vec<(u32, TableView)> = views
+            .iter()
+            .enumerate()
+            .map(|(idx, &(register, view))| {
+                if !all_slots && !used_slots[..used_len].contains(&view.slot) {
+                    if view.slot == 0xff || used_len >= 4 {
+                        all_slots = true;
+                    } else {
+                        used_slots[used_len] = view.slot;
+                        used_len += 1;
+                    }
+                }
+                if halves.binary_search(&(view.slot, view.entry)).is_ok() {
+                    if idx < 64 {
+                        half_mask |= 1u64 << idx;
+                    } else {
+                        any_half_high = true;
+                    }
+                }
+                (u32::from(register) - first, view)
+            })
+            .collect();
+        Run { param: self.table(stage, kind, first, count), count, views: mapped, used_slots, all_slots, half_mask, any_half_high }
     }
 
     /// The shared table. Its descriptors stay as they are; with that alone a driver may take the view of a buffer for a plain address, and a
@@ -362,6 +389,9 @@ pub(crate) mod tests {
                     _ => {
                         assert_eq!(p.Anonymous.DescriptorTable.NumDescriptorRanges, 1);
                         let r = *p.Anonymous.DescriptorTable.pDescriptorRanges;
+                        if r.RangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV && r.RegisterSpace == ADDRESS_SPACE && r.BaseShaderRegister == u32::from(FIRST_SYSTEM) {
+                            assert!(r.Flags.contains(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS));
+                        }
                         let kind = match r.RangeType { D3D12_DESCRIPTOR_RANGE_TYPE_SRV => "t..", D3D12_DESCRIPTOR_RANGE_TYPE_UAV => "u..", _ => "s.." };
                         Read { seen, kind, register: r.BaseShaderRegister, space: r.RegisterSpace, count: r.NumDescriptors }
                     }
@@ -708,5 +738,31 @@ pub(crate) mod tests {
             assert!(refused.is_empty());
         }
         println!("done after {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn run_metadata_tracks_used_slots_halves_and_plan_inputs() {
+        let mut d = Data::of(VERTEX);
+        d.srvs = vec![[0, 2, 0, 10], [1, 5, 3, 10], [2, 2, 4, 10]];
+        d.bundle = 3;
+        d.halves = vec![[5, 24]];
+        let b = d.read().unwrap();
+        let sig_with_inputs = build(&[(Stage::Vertex, &b)], true).expect("valid signature");
+        assert!(sig_with_inputs.plan.inputs);
+        let run = &sig_with_inputs.plan.stages[0].srvs[0];
+        assert!(!run.all_slots);
+        assert_eq!(run.used_slots, [2, 5, 0xff, 0xff]);
+        assert_eq!(run.half_mask, 1u64 << 1);
+        assert!(!run.any_half_high);
+
+        let sig_no_inputs = build(&[(Stage::Vertex, &b)], false).expect("valid signature");
+        assert!(!sig_no_inputs.plan.inputs);
+
+        // Over 4 distinct table slots falls back to all_slots = true.
+        d.srvs.extend([[3, 6, 0, 10], [4, 7, 0, 10], [5, 8, 0, 10]]);
+        d.bundle = 6;
+        let b_many = d.read().unwrap();
+        let sig_many = build(&[(Stage::Vertex, &b_many)], false).expect("valid signature");
+        assert!(sig_many.plan.stages[0].srvs[0].all_slots);
     }
 }

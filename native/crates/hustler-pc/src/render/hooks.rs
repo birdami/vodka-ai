@@ -360,10 +360,13 @@ fn barriers(b: usize, back: usize) {
     if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
         return;
     }
-    // SAFETY: as above.
-    let said: Vec<Said> = unsafe { waiting(b) };
     if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
-        c.inbox.put(said);
+        // SAFETY: as above.
+        unsafe { c.inbox.put_waiting(b) };
+    } else {
+        // Drain the block even if no context is registered.
+        // SAFETY: as above.
+        let _ = unsafe { waiting(b) };
     }
 }
 

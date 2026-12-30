@@ -200,6 +200,10 @@ The engine cuts the work of a frame into some 5,000 jobs of about 20 microsecond
 once, and whoever has a new one wakes it. On a PC both together cost as much as such a job, and half of that is paid by the thread that has the job, often
 the one the frame waits for. So a worker looks on for 30 microseconds before it sleeps, and counts as awake meanwhile, so that nobody wakes another one for
 what it will find. In a drive through the city 1,069 jobs a frame were found so, and the times asleep went from about 1,350 to 283.
+With 8 processors or fewer (counted are those the process may use) they sleep at once, as the engine has it: all processors are busy there, and a worker that
+looks on keeps a thread with work from running. With 8 of 12 threads of a Ryzen 5 7500F that made 44.7 instead of 42.8 frames a second in the city and 55.7
+instead of 53.7 on a country road.
+
 `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says how long and how many at once, `0` leaves it as the engine has it; several with commas between them take
 turns of ten seconds, and the log tells them apart.
 
@@ -288,7 +292,7 @@ Work without a kind of its own asks by 0x2, and is recorded by functions in tabl
 with the drawing; the log's line says how often. (At their own calls only. Jobs that draw ask the same for the marks they leave for such work, and one of them
 told "no" was a mark nobody left: the game stood still.)
 
-`LARP_PC_BESIDE=0` turns it off by the engine's own switch; then all dispatches stand in the lists that draw. `on` takes all kinds, a hexadecimal number
+`LARP_PC_BESIDE=0`, or the launcher's `LARP_ASYNC_COMPUTE=0`, turns it off by the engine's own switch; then all dispatches stand in the lists that draw. `on` takes all kinds, a hexadecimal number
 those; several with a `+` between them take turns, a stretch between two reports each (`LARP_PC_RENDER_EVERY=<frames>`). The log's line about recording says
 how long threads waited for a context, and the one about lists how many each queue ran.
 
@@ -564,8 +568,9 @@ nought at `+0x2215C35` or `+0x2215DA9`). Of such a crash the log says where ever
 ## Play preferences
 
 Play native and standalone `--launcher-config` use the saved VSync, mip bias, Resizable BAR and overlay theme.
-They also use the launcher's async compute and cinematic bar settings. Turning async compute off puts
-dispatches on direct queues and keeps their separate fences. Removing cinematic bars affects cutscenes and
+They also use the launcher's async compute and cinematic bar settings. Turning async compute off has the
+engine record its dispatches with the drawing (`LARP_PC_BESIDE` can still ask for them beside it), and puts
+what still goes to the four dispatch queues on direct queues with their separate fences. Removing cinematic bars affects cutscenes and
 the idle camera on the supported build. It leaves the window's aspect ratio alone. Both choices apply at launch.
 Full preparation warms learned pipelines unless lazy pipelines are enabled. Standalone `--warmup-learned`
 can also request that warmup explicitly. The active profile can override `LARP_ALLOW_TAA_OFF` and, on NVIDIA,

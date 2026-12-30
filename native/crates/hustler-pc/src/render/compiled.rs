@@ -35,6 +35,8 @@ const TAG: &[u8; 8] = b"HPCPIPE1";
 pub(super) const HEAD: usize = 64;
 /// An entry: the blob's name (16), its place in the file and its length (8 each), its sum, and the sum of all that (8 each).
 pub(super) const ENTRY: usize = 48;
+/// Read at most this many saved entries at a time.
+const PER_READ: usize = 8192;
 /// Blobs that wait to be written, at the most. Whoever has one more waits.
 const WAITING: usize = 256;
 /// Others may read the files, not write them.
@@ -49,10 +51,32 @@ struct Place {
     sum: u64,
 }
 
+#[derive(Default)]
+struct Known(HashMap<Name, Place>);
+
+impl Known {
+    fn insert(&mut self, name: Name, p: Place) {
+        // A plain insert can grow a full table even when a newer blob takes the same name.
+        self.0.entry(name).and_modify(|old| *old = p).or_insert(p);
+    }
+
+    fn get(&self, name: &Name) -> Option<Place> {
+        self.0.get(name).copied()
+    }
+
+    fn contains_key(&self, name: &Name) -> bool {
+        self.0.contains_key(name)
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// See the module.
 pub(crate) struct Compiled {
     code: Arc<File>,
-    known: Arc<Mutex<HashMap<Name, Place>>>,
+    known: Arc<Mutex<Known>>,
     /// Names of blobs that wait to be written.
     coming: Arc<Mutex<HashSet<Name>>>,
     /// (Gone first when this goes: then the writer writes what waits and ends.)
@@ -164,8 +188,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Compiled {
-    /// The files of a folder, for the card and driver `head` names ([`card`]). An error: somebody else writes them, or they cannot be.
-    pub(crate) fn open(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
+    fn files(folder: &Path, head: [u8; HEAD], of: impl Fn(std::io::Error) -> String + Copy) -> Result<(File, File), String> {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let patience = Patience::of(Duration::from_secs(2));
         let file = |name: &str| {
@@ -174,7 +197,6 @@ impl Compiled {
             patience.with(open).map_err(|e| format!("{}: {e}", path.display()))
         };
         let (code, list) = (file(CODE)?, file(LIST)?);
-        let of = |e: std::io::Error| format!("the kept pipelines in {}: {e}", folder.display());
         let heads = [&code, &list].map(|f| {
             let mut have = [0; HEAD];
             read_all(f, &mut have, 0).is_ok() && have == head
@@ -184,16 +206,42 @@ impl Compiled {
                 f.set_len(0).and_then(|()| write_all(f, &head, 0)).map_err(of)?;
             }
         }
-        let code_len = code.metadata().map_err(of)?.len();
-        let mut entries = vec![0; (list.metadata().map_err(of)?.len() as usize).saturating_sub(HEAD)];
-        read_all(&list, &mut entries, HEAD as u64).map_err(of)?;
-        let mut known = HashMap::new();
+        Ok((code, list))
+    }
+
+    fn accept(known: &mut Known, entries: &[u8], code_len: u64) -> (usize, u64) {
         let (mut whole, mut end) = (0, HEAD as u64);
         for e in entries.as_chunks::<ENTRY>().0 {
             let Some((name, p)) = read_entry(e).filter(|(_, p)| p.at >= HEAD as u64 && p.at.checked_add(p.len).is_some_and(|to| to <= code_len)) else { break };
             known.insert(name, p);
             (whole, end) = (whole + 1, end.max(p.at + p.len));
         }
+        (whole, end)
+    }
+
+    /// The files of a folder, for the card and driver `head` names ([`card`]). An error: somebody else writes them, or they cannot be.
+    pub(crate) fn open(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
+        let of = |e: std::io::Error| format!("the kept pipelines in {}: {e}", folder.display());
+        let (code, list) = Self::files(folder, head, of)?;
+        let code_len = code.metadata().map_err(of)?.len();
+        let len = (list.metadata().map_err(of)?.len() as usize).saturating_sub(HEAD);
+        let mut entries = vec![0; len.min(ENTRY * PER_READ)];
+        let mut known = Known::default();
+        let (mut whole, mut end) = (0, HEAD as u64);
+        let mut offset = 0;
+        while offset < len {
+            let count = entries.len().min(len - offset);
+            let entries = &mut entries[..count];
+            read_all(&list, entries, (HEAD + offset) as u64).map_err(of)?;
+            // Read the whole file before trimming it, even after an invalid entry.
+            if whole * ENTRY == offset {
+                let (read, last) = Self::accept(&mut known, entries, code_len);
+                whole += read;
+                end = end.max(last);
+            }
+            offset += count;
+        }
+        drop(entries);
         let mut list_end = (HEAD + whole * ENTRY) as u64;
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
 
@@ -234,7 +282,7 @@ impl Compiled {
 
     /// What was made under a name.
     pub(super) fn get(&self, name: Name) -> Option<Vec<u8>> {
-        let place = *lock(&self.known).get(&name)?;
+        let place = lock(&self.known).get(&name)?;
         let mut blob = vec![0; place.len as usize];
         if read_all(&self.code, &mut blob, place.at).is_err() || sum(&blob) != place.sum {
             self.counts.damaged.fetch_add(1, Relaxed);
@@ -362,7 +410,7 @@ pub(super) mod tests {
 
         // A blob that is not what was written is none.
         let kept = open(1);
-        let place = lock(&kept.known)[&7];
+        let place = lock(&kept.known).get(&7).unwrap();
         write_all(&kept.code, &[1, 2, 3], place.at + 500).unwrap();
         assert!(kept.get(7).is_none() && kept.get(8).is_some() && kept.counts.damaged.load(Relaxed) == 1);
         drop(kept);
@@ -381,6 +429,51 @@ pub(super) mod tests {
         assert!(head[8..32].iter().any(|&b| b != 0));
         assert!(runtime()[..4] != [0; 4] && runtime()[4..] != [0; 4]);
         assert_eq!((&head[..8], &head[32..40], &head[40..]), (&TAG[..], &runtime()[..], &[0; HEAD - 40][..]));
+    }
+
+    #[test]
+    fn replacing_a_blob_does_not_grow_a_full_index() {
+        let mut known = Known::default();
+        let p = Place { at: HEAD as u64, len: 1, sum: 0 };
+        known.insert(0, p);
+        let full = known.0.capacity();
+        for i in 1..full {
+            known.insert(i as Name, p);
+        }
+        let newer = Place { at: u64::MAX - 1, len: 1, sum: u64::MAX };
+        known.insert(0, newer);
+        assert_eq!(known.get(&0), Some(newer));
+        assert_eq!(known.len(), full);
+        assert_eq!(known.0.capacity(), full);
+    }
+
+    #[test]
+    fn the_last_whole_entry_counts_across_reads() {
+        let at = folder("compiled-reads");
+        let head = [9; HEAD];
+        drop(Compiled::open(&at, head).unwrap());
+        let mut code = head.to_vec();
+        code.extend([3, 5, 7]);
+        let place = |offset, value| Place { at: HEAD as u64 + offset, len: 1, sum: sum(&[value]) };
+        let mut list = head.to_vec();
+        let first = entry(7, place(0, 3));
+        for _ in 0..PER_READ {
+            list.extend(first);
+        }
+        list.extend(entry(7, place(1, 5)));
+        let whole = list.len();
+        list.extend(entry(8, place(3, 9)));
+        list.extend(entry(7, place(2, 7)));
+        std::fs::write(at.join(CODE), code).unwrap();
+        std::fs::write(at.join(LIST), &list).unwrap();
+        let kept = Compiled::open(&at, head).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.get(7), Some(vec![5]));
+        assert!(!kept.has(8));
+        drop(kept);
+        assert_eq!(std::fs::read(at.join(LIST)).unwrap(), &list[..whole]);
+        assert_eq!(std::fs::metadata(at.join(CODE)).unwrap().len(), HEAD as u64 + 2);
+        let _ = std::fs::remove_dir_all(at);
     }
 
     #[test]

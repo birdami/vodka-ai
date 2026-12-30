@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Keep record order and tail recovery across index batches.
 // VODKA Continued, 2026-12-27. Cover exact fits and full cache queue behavior.
 // VODKA Continued, 2026-12-27. Check a smaller launch limit preserves valid texture records.
 use super::super::files::tests::{Folder, bytes};
@@ -17,6 +18,34 @@ fn there(store: &Store, i: u32, n: usize) -> bool {
     let mut out = vec![0; n + 5];
     let got = store.get(&key(i), &format!("g:\\{i}.x"), &mut out, &mut Vec::new());
     got.is_some_and(|got| got == n && out[..n] == bytes(n, i) && out[n..] == [0; 5])
+}
+
+#[test]
+fn index_batches_preserve_the_last_valid_duplicate_and_the_furthest_end() {
+    let first = Place { at: 800, name: 12, bytes: 32, sum: 1 };
+    let last = Place { at: 100, sum: 2, ..first };
+    let end = first.at + first.all() as u64;
+    let mut index = first.entry(&key(1)).repeat((1 << 20) / ENTRY);
+    index.extend(last.entry(&key(1)));
+    let mut bad = first.entry(&key(1));
+    bad[ENTRY - 1] ^= 1;
+    index.extend(bad);
+    for at in [0, end, u64::MAX] {
+        index.extend(Place { at, ..first }.entry(&key(1)));
+    }
+    let whole = (START + index.len()) as u64;
+    index.extend(&bad[..ENTRY - 1]);
+    let mut known = HashMap::new();
+    assert_eq!(restore_index(index.as_slice(), index.len() as u64, end, &mut known).unwrap(), [end, whole]);
+    assert_eq!(known, HashMap::from([(key(1), last)]));
+}
+
+#[test]
+fn an_unreadable_index_tail_is_not_a_successful_restore() {
+    let batch = (1 << 20) / ENTRY * ENTRY;
+    let index = vec![0; batch];
+    let result = restore_index(index.as_slice(), batch as u64 + 1, 0, &mut HashMap::new());
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
 }
 
 /// Those kept by the versions before this one are still good: both files begin as they did.

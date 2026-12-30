@@ -127,13 +127,17 @@ impl Targets {
     }
 
     /// Makes sure that the targets of one draw find slots without going round: what was bound before may be written over.
-    pub(crate) fn room(&mut self) {
+    /// Returns `true` if either descriptor heap wrapped and cleared its cached handles.
+    pub(crate) fn room(&mut self) -> bool {
+        let mut wrapped = false;
         for (heap, known) in [&mut self.colour, &mut self.depth].into_iter().zip(&mut self.known) {
             if heap.next + 8 > heap.count {
                 heap.next = 0;
                 known.clear();
+                wrapped = true;
             }
         }
+        wrapped
     }
 
     /// The texture of the engine's target view object `view`, and our view of it.

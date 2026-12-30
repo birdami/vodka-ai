@@ -1,5 +1,8 @@
+// VODKA Continued, 2026-12-30. Check completed texture readback ownership.
+// VODKA Continued, 2026-12-29. Check pooled and unpooled texture read sizes.
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
+// VODKA Continued, 2026-12-29. Check initial change capacity by texture kind.
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
 use std::sync::atomic::AtomicBool;
@@ -925,6 +928,101 @@ fn landed_pieces_are_counted_once() {
         assert_eq!(l.bytes, all, "after {from}..{to}");
     }
     assert_eq!(l.pieces, BTreeMap::from([(0, 60)]));
+}
+
+#[test]
+fn readback_retains_only_the_first_complete_image() {
+    for slices in [1, 3] {
+        let key = described(3, 16, 16, slices, 1, 28);
+        let layout = tiles::layout(&key).unwrap();
+        let mut r = Record::new(key, None, Kind::InPlace);
+        let (tiled, mut pieces) = painted(&layout, 31);
+        let read = Read { bytes: &tiled, offset: 0, image: &layout, shift: 0 };
+        let expected: Vec<u8> = pieces.values().flatten().copied().collect();
+        for slice in (0..slices).rev() {
+            let bytes = plain_rows(&read, (0, slice)).unwrap();
+            r.keep_image(&layout, vec![(slice, bytes)]);
+            assert_eq!(r.image.is_some(), slice == 0);
+        }
+        let first = r.image.clone().unwrap();
+        assert_eq!(first.bytes, expected);
+        assert!(r.plain.is_none());
+
+        // A second read already had its rows when the first one finished.
+        let mut late = pieces.remove(&(0, 0)).unwrap();
+        late.fill(0);
+        r.keep_image(&layout, vec![(0, late)]);
+        assert!(r.plain.is_none());
+        assert!(Arc::ptr_eq(r.image.as_ref().unwrap(), &first));
+        drop(r);
+        assert_eq!(first.bytes, expected);
+    }
+}
+
+#[test]
+fn streamed_whole_handles_reserve_one_change() {
+    let key = described(3, 256, 256, 1, 5, 28);
+    let content = Some(Content { path: 8, index: 3 });
+    let mut range = Range { kind: Kind::Whole, desc: key, first: 2, cpu_read: true, shifted: true, content };
+    let r = Record::streamed(key, None, &range);
+    assert!(r.changes.is_empty() && r.cpu_read && r.shifted);
+    assert_eq!(r.content, content);
+    assert_eq!(r.changes.capacity(), 1);
+    range.kind = Kind::InPlace;
+    assert_eq!(Record::streamed(key, None, &range).changes.capacity(), 0);
+    assert_eq!(Record::new(key, None, Kind::Whole).changes.capacity(), 0);
+}
+
+#[test]
+fn large_texture_reads_skip_only_classes_the_pool_cannot_keep() {
+    assert_eq!(Blocks::capacity(0), 4096);
+    assert_eq!(Blocks::capacity(LARGEST - 1), LARGEST);
+    assert_eq!(Blocks::class(LARGEST), Some(CLASSES - 1));
+    for n in [LARGEST + 1, LARGEST + 4096, BLOCKS, BLOCKS + 1, 2 * LARGEST, 65535 << 12] {
+        let capacity = Blocks::capacity(n);
+        assert_eq!(capacity, n);
+        assert_eq!(Blocks::class(capacity), None);
+        assert_eq!(Blocks::layout(capacity).size(), n);
+        assert_eq!(Blocks::layout(capacity).align(), 64);
+    }
+}
+
+#[test]
+fn a_failed_texture_allocation_uses_the_smallest_idle_block_that_fits() {
+    let all = Arc::new(Blocks::default());
+    let small = all.take(4096);
+    let spare = all.take(16384);
+    let big = all.take(32768);
+    let held = all.take(8192);
+    let at = spare.at;
+    // SAFETY: the whole block is ours until it goes back to the pool.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 7, spare.capacity) };
+    drop((small, spare, big));
+
+    let read = all.recover(5000);
+    assert_eq!((read.at, read.capacity), (at, 16384));
+    assert_eq!(lock(&all.0).1, 4096 + 32768);
+    // SAFETY: this block now belongs to the read.
+    let bytes = unsafe { std::slice::from_raw_parts(read.at as *const u8, read.capacity) };
+    assert!(bytes[..8192].iter().all(|&v| v == 0));
+    assert!(bytes[8192..].iter().all(|&v| v == 7));
+    drop(read);
+    assert_eq!(all.take(16384).at, at);
+    drop(held);
+    assert_eq!(lock(&all.0).1, 4096 + 8192 + 16384 + 32768);
+}
+
+#[test]
+fn a_read_larger_than_the_idle_blocks_returns_them_before_retrying() {
+    let all = Arc::new(Blocks::default());
+    let held = all.take(16384);
+    drop((all.take(4096), all.take(8192)));
+    let read = all.recover(12000);
+    assert_eq!(read.capacity, 16384);
+    assert_ne!(read.at, held.at);
+    assert_eq!(lock(&all.0).1, 0);
+    drop((read, held));
+    assert_eq!(lock(&all.0).1, 32768);
 }
 
 #[test]

@@ -86,6 +86,39 @@ impl Bench {
 }
 
 #[test]
+fn frame_inputs_are_published_only_after_their_list_is_submitted() {
+    use super::super::framegen;
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let done = Arc::new(Word::default());
+    let queue = |reset| {
+        let Order::Run(mut list) = b.copy(false, 0, 1) else { unreachable!() };
+        // Only the leases are used here. Neither resource is sampled.
+        let inputs = framegen::Inputs::test(b.places.clone(), b.places.clone(), framegen::Said {
+            render: [64, 32], frame_ms: 16.0, motion_size: [64, 32], motion_scale: [1.0; 2], jitter: [0.0; 2],
+            reset, planes: [0.1, 1000.0], fov: 1.0, depth_inverted: true, motion_jittered: false,
+        });
+        let lease = Arc::downgrade(&inputs.copies);
+        list.scene = Some(Box::new(inputs));
+        b.s.go(0, vec![Order::Run(list)]);
+        lease
+    };
+    let first = queue(true);
+    let last = queue(false);
+    assert!(framegen::take().is_none(), "the producer is still buffered");
+    b.s.sent(0);
+    let shown = framegen::take().unwrap();
+    assert!(Arc::ptr_eq(&shown.copies, &last.upgrade().unwrap()));
+    assert!(shown.said.reset);
+    drop(shown);
+    assert!(first.upgrade().is_some() && last.upgrade().is_some());
+    b.s.signal(0, &done, 1);
+    b.until("the producer", || done.now() == 1);
+    assert!(first.upgrade().is_none() && last.upgrade().is_none());
+    b.quiet();
+}
+
+#[test]
 fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(b) = Bench::new() else { return };
@@ -470,8 +503,10 @@ fn only_an_unconsumed_fence_notification_survives_a_poll() {
     }
     // A different queue advanced just after the timeout. A late word then clears while this watch remains armed.
     assert_eq!(step(b, true, true, LOOK, WAIT_TIMEOUT), 2);
+    // A wake from `signals.wake` (WAIT_LATE) does not consume `queue_wake`, so `pending` stays armed.
+    assert_eq!(step(b, true, true, LOOK, WAIT_LATE), 2);
     assert_eq!(step(b, true, false, INFINITE, WAIT_OBJECT_0), 2);
-    // A wake can come from a new late word even if no queue advanced.
+    // A `queue_wake` hit consumes the registration even if no queue advanced.
     assert_eq!(step(b, true, true, LOOK, WAIT_OBJECT_0), 3);
     assert_eq!(step(b, false, false, LOOK, WAIT_TIMEOUT), 4);
     assert_eq!(step(b, true, true, LOOK, WAIT_FAILED), 5);
@@ -502,5 +537,66 @@ fn a_thread_follows_the_queues() {
         assert_eq!(word.load(Relaxed), n, "a batch is through before a word it wrote is in memory");
     }
     println!("{:.0} us for a batch there and back", began.elapsed().as_micros() as f64 / 200.0);
+    b.quiet();
+}
+
+#[test]
+fn satisfied_wait_coalesces_batches_and_by_card_write_uses_event_wake() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let worker = b.s.clone();
+    std::thread::spawn(move || worker.work());
+    let word = AtomicU64::new(0);
+    let addr = word.as_ptr() as u64;
+    let done: Arc<Word> = Arc::default();
+    b.put(&[9, 0, 0]);
+    // Signal word via CPU (`told`) so the fence is followed and already completed at value 5.
+    word.store(5, Release);
+    b.s.told(addr, 5);
+    let calls_before = b.s.counts.calls[0].load(Relaxed);
+    b.s.go(0, vec![b.copy(false, 0, 1), Order::Wait { address: addr, value: 5 }, b.copy(false, 1, 2)]);
+    b.s.signal(0, &done, 1);
+    let began = Instant::now();
+    while done.now() != 1 {
+        assert!(began.elapsed() < Duration::from_secs(5), "coalesced batch did not land");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    // The already-satisfied wait must not split ExecuteCommandLists into two calls.
+    assert_eq!(b.s.counts.calls[0].load(Relaxed), calls_before + 1);
+    assert_eq!(b.has(3), [9, 9, 9]);
+
+    // Gate a GPU-written fence (`Order::Write`) behind a CPU-signaled wait so `worker` is
+    // deterministically asleep in `WaitForMultipleObjects(..., INFINITE)` before the GPU write
+    // completes and wakes it via `SetEventOnCompletion` on `signals.wake` (with no `signal()`
+    // and no manual `land()`).
+    let gate_word = Box::leak(Box::new(AtomicU64::new(0)));
+    let gate_addr = gate_word.as_ptr() as u64;
+    b.s.told(gate_addr, 0);
+    let gpu_word = Box::leak(Box::new(AtomicU64::new(0)));
+    let gpu_addr = gpu_word.as_ptr() as u64;
+    b.s.go(0, vec![
+        Order::Wait { address: gate_addr, value: 1 },
+        b.copy(false, 0, 1),
+        Order::Write { address: gpu_addr, value: 7 },
+    ]);
+    assert!(!b.s.signals.any_poll_late(), "by_card fence write should be event-driven, not 1 ms polled");
+    std::thread::sleep(Duration::from_millis(15));
+    assert_eq!(gpu_word.load(Acquire), 0, "Order::Write should still be gated before release");
+    gate_word.store(1, Release);
+    b.s.told(gate_addr, 1);
+    let began = Instant::now();
+    while gpu_word.load(Acquire) != 7 || b.s.signals.any_late() {
+        assert!(began.elapsed() < Duration::from_secs(5), "work() did not wake from by_card Order::Write");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(!b.s.signals.any_late());
+    assert!(!b.s.signals.any_poll_late());
+    // Now drain the queue batch so `b.quiet()` sees the pair returned.
+    b.s.signal(0, &done, 2);
+    let wait_done = Instant::now();
+    while done.now() != 2 {
+        assert!(wait_done.elapsed() < Duration::from_secs(5), "batch 2 did not land");
+        std::thread::sleep(Duration::from_micros(200));
+    }
     b.quiet();
 }

@@ -25,6 +25,8 @@ const BEGINS_ANYWAY: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept.
 const AWAKE: Duration = Duration::from_micros(1500);
+/// With a high-resolution waitable timer, leave a 1 ms spin tail for hybrid CPU and Wine/Proton jitter.
+const AWAKE_HIRES: Duration = Duration::from_micros(1000);
 
 /// The title's effective interval, before any extra hold for a picture.
 /// Reflex reads this without locking the clock. Zero until the first set or wait.
@@ -193,12 +195,63 @@ fn cap_wait(cap: Duration, target: Duration, elapsed: Duration, blocked: Duratio
     if target > cap { blocked.min(cap.saturating_sub(elapsed)) } else { blocked }
 }
 
+struct HiResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HiResTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: creating an anonymous high-resolution waitable timer owned by this thread-local.
+        let h = unsafe { CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS) };
+        (!h.is_null()).then_some(Self(h))
+    }
+
+    fn sleep(&self, dur: Duration) -> bool {
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        let ticks_100ns = (dur.as_nanos() / 100).min(i64::MAX as u128) as i64;
+        if ticks_100ns <= 0 {
+            return true;
+        }
+        let due: i64 = -ticks_100ns;
+        // SAFETY: valid waitable timer handle and aligned relative due time.
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE) == 0
+        }
+    }
+}
+
+impl Drop for HiResTimer {
+    fn drop(&mut self) {
+        // SAFETY: closing the thread-local timer handle owned by `Self`.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+thread_local! {
+    static HIRES_TIMER: Option<HiResTimer> = HiResTimer::new();
+}
+
 fn sleep_until(started: Instant, time: Duration) -> Duration {
     if time.is_zero() {
         return Duration::ZERO;
     }
     let until = started + time;
-    if let Some(most) = time.checked_sub(AWAKE) {
+    let slept_hires = HIRES_TIMER
+        .try_with(|timer| {
+            let Some(timer) = timer.as_ref() else { return false };
+            if let Some(most) = until.saturating_duration_since(Instant::now()).checked_sub(AWAKE_HIRES) {
+                return timer.sleep(most);
+            }
+            true
+        })
+        .unwrap_or(false);
+    if !slept_hires
+        && let Some(most) = until.saturating_duration_since(Instant::now()).checked_sub(AWAKE)
+    {
         std::thread::sleep(most);
     }
     while Instant::now() < until {
@@ -221,6 +274,28 @@ mod tests {
         assert_eq!(cap_wait(2 * MS, 5 * MS, 6 * MS, Duration::ZERO), Duration::ZERO);
         assert_eq!(cap_wait(2 * MS, 2 * MS, MS, 3 * MS), 3 * MS);
         assert_eq!(sleep_until(Instant::now(), Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn hires_sleep_until_hits_deadline_without_excess_overshoot() {
+        // Past deadline returns promptly without spinning or sleeping.
+        let past = Instant::now().checked_sub(Duration::from_millis(5)).unwrap();
+        let call_start = Instant::now();
+        assert!(sleep_until(past, Duration::from_millis(2)) >= Duration::from_millis(5));
+        assert!(call_start.elapsed() < Duration::from_millis(2), "past deadline slept unexpectedly");
+        // Exercise the high-resolution waitable timer path (`target > AWAKE_HIRES`).
+        let mut overshoots = Vec::with_capacity(16);
+        let target = Duration::from_millis(3);
+        for _ in 0..16 {
+            let took = sleep_until(Instant::now(), target);
+            assert!(took >= target, "woke early: {took:?} < {target:?}");
+            overshoots.push(took - target);
+        }
+        overshoots.sort_unstable();
+        if HiResTimer::new().is_some() {
+            let median = overshoots[overshoots.len() / 2];
+            assert!(median < Duration::from_millis(1), "median wake overshoot too high: {median:?} ({overshoots:?})");
+        }
     }
 
     #[test]

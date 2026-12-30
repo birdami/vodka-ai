@@ -1,6 +1,6 @@
 //! The pieces the panels share, each drawn into a rectangle it is given.
 
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, Pixels};
 use crate::geometry::{Point, Rect};
 use crate::text::{self, Face, TextStyle};
 use crate::theme::{Rgb, Theme};
@@ -11,7 +11,7 @@ const CONTROL_RADIUS: f32 = 17.0;
 const BORDER: f32 = 1.0;
 const WHITE: Rgb = Rgb::hex(0xffffff);
 
-fn centered(canvas: &mut Canvas, rect: Rect, label: &str, style: TextStyle, colour: Rgb) {
+fn centered<P: Pixels>(canvas: &mut Canvas<P>, rect: Rect, label: &str, style: TextStyle, colour: Rgb) {
     // Allow for rounding when the view adds padding and we subtract it.
     let label = text::fit(label, style, rect.width + 0.001);
     let x = rect.center().x - text::measure(&label, style) / 2.0;
@@ -21,7 +21,7 @@ fn centered(canvas: &mut Canvas, rect: Rect, label: &str, style: TextStyle, colo
 
 /// The project's icon, `size` wide: the logo and its plus on an evening sky.
 /// It keeps its own colours in every theme.
-pub fn logo(canvas: &mut Canvas, at: Point, size: f32) {
+pub fn logo<P: Pixels>(canvas: &mut Canvas<P>, at: Point, size: f32) {
     // `launcher/public/brand/icon.svg`. The logo keeps its own coordinates there.
     enum Edge {
         Line(i16, i16),
@@ -122,7 +122,7 @@ fn cap_width(key: &str) -> f32 {
 }
 
 /// A key cap, its left and middle at `at`; its width.
-pub fn key_cap(canvas: &mut Canvas, theme: &Theme, at: Point, key: &str) -> f32 {
+pub fn key_cap<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, at: Point, key: &str) -> f32 {
     let rect = Rect::new(at.x, at.y - CAP_HEIGHT / 2.0, cap_width(key), CAP_HEIGHT);
     canvas.outline(rect, CAP_RADIUS, BORDER, theme.line_strong);
     if let Some(d) = arrow(key) {
@@ -142,7 +142,7 @@ pub fn key_cap(canvas: &mut Canvas, theme: &Theme, at: Point, key: &str) -> f32 
 }
 
 /// The caps of `hint` and what they do, from `at` (left, middle); the width.
-pub fn key_hint(canvas: &mut Canvas, theme: &Theme, at: Point, hint: &KeyHint) -> f32 {
+pub fn key_hint<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, at: Point, hint: &KeyHint) -> f32 {
     let mut width = 0.0;
     for key in &hint.keys {
         width += key_cap(canvas, theme, Point::new(at.x + width, at.y), key) + HINT_GAP;
@@ -159,7 +159,7 @@ pub fn key_hint_width(hint: &KeyHint) -> f32 {
 }
 
 /// The accent's gradient, the mark of what is chosen or active.
-fn chosen(canvas: &mut Canvas, theme: &Theme, rect: Rect, radius: f32) {
+fn chosen<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, rect: Rect, radius: f32) {
     canvas.gradient(rect, radius, theme.accent, theme.glow);
 }
 
@@ -205,7 +205,7 @@ pub struct Stepper<'a> {
     pub selected: bool,
 }
 
-pub fn stepper(canvas: &mut Canvas, theme: &Theme, rect: Rect, stepper: &Stepper) {
+pub fn stepper<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, rect: Rect, stepper: &Stepper) {
     let parts = stepper_parts(rect);
     let bg = if stepper.selected { theme.bg } else { theme.surface };
     canvas.rounded(rect, CONTROL_RADIUS, bg);
@@ -251,7 +251,7 @@ pub fn stepper(canvas: &mut Canvas, theme: &Theme, rect: Rect, stepper: &Stepper
 
 const SWITCH_INSET: f32 = 3.0;
 
-pub fn switch(canvas: &mut Canvas, theme: &Theme, rect: Rect, on: bool) {
+pub fn switch<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, rect: Rect, on: bool) {
     let end = rect.height.min(rect.width).max(0.0) / 2.0;
     let x = if on { rect.right() - end } else { rect.x + end };
     if on {
@@ -277,7 +277,7 @@ fn slider_travel(rect: Rect) -> (f32, f32) {
 }
 
 /// A slider's track in `rect`, its knob at `fraction` (0 to 1).
-pub fn slider(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32) {
+pub fn slider<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, rect: Rect, fraction: f32) {
     let (start, travel) = slider_travel(rect);
     let middle = rect.center().y;
     let x = start + travel * unit(fraction);
@@ -309,8 +309,8 @@ const BUTTON_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
 const BUTTON_PADDING: f32 = 14.0;
 const KEY_PADDING: f32 = 12.0;
 
-pub fn button(
-    canvas: &mut Canvas, theme: &Theme, rect: Rect, label: &str, look: ButtonLook, hover: bool, selected: bool,
+pub fn button<P: Pixels>(
+    canvas: &mut Canvas<P>, theme: &Theme, rect: Rect, label: &str, look: ButtonLook, hover: bool, selected: bool,
 ) {
     let colour = if look == ButtonLook::Listening {
         chosen(canvas, theme, rect, CONTROL_RADIUS);
@@ -331,7 +331,7 @@ pub fn button(
 const METER_RADIUS: f32 = 2.5;
 
 /// A thin bar filled to `fraction`.
-pub fn meter(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32, accent: bool) {
+pub fn meter<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, rect: Rect, fraction: f32, accent: bool) {
     canvas.rounded(rect, METER_RADIUS, theme.line_strong);
     let filled = Rect { width: rect.width * unit(fraction), ..rect };
     if accent {
@@ -350,7 +350,7 @@ const MARK_RADIUS: f32 = 2.0;
 
 /// The card's memory: its pools as segments from bright to dim, and a mark
 /// at the target.
-pub fn vram_bar(canvas: &mut Canvas, theme: &Theme, rect: Rect, vram: &Vram) {
+pub fn vram_bar<P: Pixels>(canvas: &mut Canvas<P>, theme: &Theme, rect: Rect, vram: &Vram) {
     if !(rect.width >= MARK_WIDTH && rect.height > 0.0) {
         return;
     }
@@ -363,14 +363,14 @@ pub fn vram_bar(canvas: &mut Canvas, theme: &Theme, rect: Rect, vram: &Vram) {
     let mark = position(u128::from(limit)).min(rect.right() - MARK_WIDTH);
 
     // Leave the marker's ring unpainted so it matches the panel under the bar.
-    let paint = |canvas: &mut Canvas, left: f32, right: f32, colour| {
+    let paint = |canvas: &mut Canvas<P>, left: f32, right: f32, colour| {
         if right <= left {
             return;
         }
         let span = Rect::new(left, rect.y, right - left, rect.height);
         canvas.clipped(span, |canvas| canvas.rounded(rect, SEGMENT_RADIUS, colour));
     };
-    let span = |canvas: &mut Canvas, left: f32, right: f32, colour| {
+    let span = |canvas: &mut Canvas<P>, left: f32, right: f32, colour| {
         if limit > 0 {
             paint(canvas, left, right.min(mark - MARK_GAP), colour);
             paint(canvas, left.max(mark + MARK_WIDTH + MARK_GAP), right, colour);

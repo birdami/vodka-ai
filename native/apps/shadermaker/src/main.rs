@@ -137,19 +137,37 @@ fn at<E: std::fmt::Display>(path: &Path) -> impl FnOnce(E) -> String + '_ {
     move |e| format!("{}: {e}", path.display())
 }
 
+#[derive(Clone, Copy)]
+enum Keep {
+    Hashes,
+    Bodies,
+}
+
 /// The console's programs in `data`, as they lie there or packed as the engine's shader files have them.
-fn programs_in(data: &[u8], into: &mut BTreeMap<u64, Vec<u8>>) {
+fn programs_in(data: &[u8], into: &mut BTreeMap<u64, Vec<u8>>, keep: Keep) {
     let mut add = |one: &[u8]| {
         if one.len() > 100 && one.starts_with(b"DXBC") {
             let hash = u64::from_be_bytes(blake3::hash(one).as_bytes()[..8].try_into().expect("eight of 32 bytes"));
-            into.entry(hash).or_insert_with(|| one.to_vec());
+            into.entry(hash).or_insert_with(|| match keep {
+                Keep::Hashes => Vec::new(),
+                Keep::Bodies => one.to_vec(),
+            });
         }
     };
+    let mut scratch = Vec::new();
     for record in larp_game::sgd5::records(data) {
-        if let Some(one) = record.unpack() {
+        if matches!(keep, Keep::Hashes) {
+            if let Some(one) = record.unpack_into(&mut scratch) {
+                add(one);
+            }
+            if scratch.capacity() > 1 << 20 {
+                scratch = Vec::new();
+            }
+        } else if let Some(one) = record.unpack() {
             add(&one);
         }
     }
+    drop(scratch);
     for at in memchr::memmem::find_iter(data, b"DXBC") {
         let size = data.get(at + 24..at + 28).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
         if let Some(one) = data.get(at..at.saturating_add(size)) {
@@ -158,18 +176,43 @@ fn programs_in(data: &[u8], into: &mut BTreeMap<u64, Vec<u8>>) {
     }
 }
 
-fn programs(job: &Job) -> Result<BTreeMap<u64, Vec<u8>>> {
+#[test]
+fn discovery_and_translation_agree_on_the_first_copy_of_each_program() {
+    let program = |byte| {
+        let mut one = [byte; 128];
+        one[..4].copy_from_slice(b"DXBC");
+        one[24..28].copy_from_slice(&128u32.to_le_bytes());
+        one
+    };
+    let first = program(1);
+    let second = program(2);
+    let mut keys = BTreeMap::new();
+    let mut bodies = BTreeMap::new();
+    for data in [&first[..], &second[..100], &second[..], &first[..]] {
+        programs_in(data, &mut keys, Keep::Hashes);
+        programs_in(data, &mut bodies, Keep::Bodies);
+    }
+    assert!(keys.keys().eq(bodies.keys()));
+    assert_eq!(keys.len(), 2);
+    assert!(keys.values().all(|one| one.capacity() == 0));
+    for one in [first, second] {
+        let hash = u64::from_be_bytes(blake3::hash(&one).as_bytes()[..8].try_into().unwrap());
+        assert_eq!(bodies[&hash], one);
+    }
+}
+
+fn programs(job: &Job, keep: Keep) -> Result<BTreeMap<u64, Vec<u8>>> {
     let mut all = BTreeMap::new();
     for name in FILES {
         let file = job.game.join(name);
         let before = all.len();
-        programs_in(&std::fs::read(&file).map_err(at(&file))?, &mut all);
+        programs_in(&std::fs::read(&file).map_err(at(&file))?, &mut all, keep);
         if all.len() == before {
             return Err(format!("{}: there are no graphics programs in it. Is this the Xbox Series version of the game, and whole?", file.display()));
         }
     }
     if let Some(data) = job.seen("programs-wanted.bin") {
-        programs_in(&data, &mut all);
+        programs_in(&data, &mut all, keep);
     }
     Ok(all)
 }
@@ -203,10 +246,14 @@ fn pairs(job: &Job, all: &BTreeMap<u64, Vec<u8>>, required: &candidates::Require
     pairs
 }
 
+fn part_name(i: usize) -> String {
+    format!("{i:03}")
+}
+
 /// The parts: what they are called, and the programs of each.
 fn parts(all: &BTreeMap<u64, Vec<u8>>) -> Vec<(String, Vec<(u64, &[u8])>)> {
     let all: Vec<(u64, &[u8])> = all.iter().map(|(&hash, one)| (hash, &one[..])).collect();
-    all.chunks(PART).enumerate().map(|(i, part)| (format!("{i:03}"), part.to_vec())).collect()
+    all.chunks(PART).enumerate().map(|(i, part)| (part_name(i), part.to_vec())).collect()
 }
 
 fn text_of(file: &Path) -> String {
@@ -222,7 +269,7 @@ fn put(file: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
 
 fn make(job: &Job) -> Result<()> {
     println!("Looking for the graphics programs in your copy of the game...");
-    let all = programs(job)?;
+    let all = programs(job, Keep::Hashes)?;
     let required = requirements(job)?;
     let pairs = pairs(job, &all, &required);
     println!("  {} programs found.", all.len());
@@ -249,7 +296,7 @@ fn make(job: &Job) -> Result<()> {
     std::fs::write(work.join("pairs"), &with).map_err(at(&work))?;
     // The joined halves depend on the pairs, all else on `of`; a pack that has all else is only added to.
     let _ = std::fs::remove_file(work.join("halves.pack"));
-    let wanted: Vec<String> = if same { Vec::new() } else { parts(&all).into_iter().map(|p| p.0).collect() };
+    let wanted: Vec<String> = if same { Vec::new() } else { (0..all.len().div_ceil(PART)).map(part_name).collect() };
     std::fs::write(work.join("parts"), wanted.join("\n")).map_err(at(&work))?;
     for name in &wanted {
         let _ = std::fs::remove_file(work.join(format!("{name}.trying")));
@@ -356,7 +403,7 @@ fn say_pairs(job: &Job) -> Result<()> {
         unsafe { std::env::set_var(name, value) }
     });
     packmake::settings()?;
-    let all = programs(job)?;
+    let all = programs(job, Keep::Bodies)?;
     let refs: BTreeMap<u64, &[u8]> = all.iter().map(|(&hash, one)| (hash, &one[..])).collect();
     let required = requirements(job)?;
     let needed = packmake::joined_halves(&refs, &pairs(job, &all, &required), &required, job.threads)?.1;
@@ -390,7 +437,7 @@ fn work(job: &Job) -> Result<()> {
         return Ok(());
     }
     let file = |name: &str| job.work.join(name);
-    let all = programs(job)?;
+    let all = programs(job, Keep::Bodies)?;
     let refs: BTreeMap<u64, &[u8]> = all.iter().map(|(&hash, one)| (hash, &one[..])).collect();
     let pairs: Pairs = text_of(&file("pairs")).lines().filter_map(|l| l.split_once(' ')).filter_map(|(a, b)| Some((u64::from_str_radix(a, 16).ok()?, u64::from_str_radix(b, 16).ok()?))).collect();
     let trying = file("halves.trying");

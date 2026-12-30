@@ -424,7 +424,7 @@ impl Menu {
             return None;
         };
         let view = self.build(limiter);
-        let raster = view.draw_native(theme, fit.scale, (style.menu_opacity.unwrap_or(style.opacity) * 100.0).round() as u32);
+        let raster = view.draw_native_bgra(theme, fit.scale, (style.menu_opacity.unwrap_or(style.opacity) * 100.0).round() as u32);
         self.visual.shown = Some((view, fit, picture));
         Some(Arc::new(pane(raster, [fit.x, fit.y])))
     }

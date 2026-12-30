@@ -26,7 +26,7 @@ mod store;
 mod streamed;
 mod streams;
 mod tasks;
-mod threads;
+pub(crate) mod threads;
 pub(crate) use threads::affinity::decoder_thread;
 mod title;
 mod user;

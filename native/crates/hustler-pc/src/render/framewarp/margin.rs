@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Release incompatible Frame Warp targets before replacement.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 //! Optional mirrored borders for Latewarp. Adapted from tomk134's vodka-fw
 //! patch 1d559c9a (GPL-3.0-or-later), co-authored by Claude Fable 5.2.
@@ -447,6 +448,9 @@ impl Margin {
         }
         let pass = self.pass.as_ref()?;
         if self.targets.as_ref().is_none_or(|t| t.layout != layout) {
+            // This flight has retired. A mismatched set cannot serve as a
+            // fallback, so release its three textures before allocating more.
+            drop(self.targets.take());
             self.targets = Targets::new(device, layout);
             self.failed = self.targets.is_none();
         }

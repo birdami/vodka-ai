@@ -49,7 +49,7 @@ use super::kin;
 use super::pack::Pack;
 use super::pipelines::{Missing, Pipelines, Pressure, headroom, pressure};
 use super::start::{Places, folder, kept, known};
-use super::{card, collect, created, driver, trial};
+use super::{card, collect, created, driver, driver_profile, trial};
 use crate::panels::waiting::{self, Wish};
 use crate::system::{gone, log_beside, roomy};
 
@@ -354,8 +354,8 @@ pub(crate) fn before_the_card(places: &Places) {
     if !looks() || folder(places).is_none() {
         return;
     }
-    let Some((head, card)) = card::amd_before_device() else { return };
-    compiled_for(&head, places, true, true);
+    let Some((head, card, rx_9000)) = card::amd_before_device() else { return };
+    compiled_for(&head, places, true, true, rx_9000);
     let _ = PREPARED.set(card);
 }
 
@@ -365,10 +365,10 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     let Ok(head) = compiled::card(device) else { return };
-    compiled_for(&head, places, card::is_amd(), false);
+    compiled_for(&head, places, card::is_amd(), false, card::is_rx_9000());
 }
 
-fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
+fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: bool) {
     let Some(folder) = folder(places) else { return };
     if !looks() || collect::only_collects() {
         return;
@@ -383,6 +383,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
     }
     let shadows = crate::settings::smooth_shadows();
     let mut ready = Ready::new(&folder, &program, head, &files).with_shadows(shadows);
+    ready.of = super::by_hand::warmup_key(ready.of, rx_9000);
     if std::env::var("VODKA_NATIVE_WARMUP_LEARNED").as_deref() == Ok("1") {
         // The existing worker already processes this list, including quad variants.
         ready = ready.with_learned(&own_list(places));
@@ -538,7 +539,9 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     };
     look(sheet.far());
     let names = sheet.names();
-    let freed = driver::forget(&names);
+    let windows_keeps = driver::windows_keeps_code_of(driver_profile::NVIDIA);
+    let forgets = driver::forgets_what_compiling_left(card::is_nvidia(), windows_keeps, sheet.far().made, driver::kept_bytes(&names));
+    let freed = if forgets { driver::forget(&names) } else { 0 };
     if freed > 0 {
         tracing::info!("PC renderer: {} MiB that the driver had kept of the same are deleted", freed >> 20);
     }
@@ -610,10 +613,10 @@ impl ByGame {
 /// Compiles everything that is missing. This is all such a process does; behind [`super::card`].
 pub fn compile_everything(places: &Places, threads: usize) -> Result<(), String> {
     let card::Card { device, graphics, .. } = card::get().ok_or("PC renderer: there is no device")?;
-    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref());
+    let (compiled, _, drawn) = kept(device, graphics, folder(places).as_deref(), usize::MAX);
     let compiled = compiled.ok_or("PC renderer: pipelines cannot be kept")?;
     let (finished, tracked) = completion_index(device, folder(places).as_deref(), card::is_amd());
-    let pack = Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into));
+    let pack = Pack::for_device(&places.programs, device)?;
     pack.read_ahead();
     let pipelines = Pipelines::with(device, Arc::new(pack), 0, Some(compiled))?.finishing(finished);
     if let Some(over) = trial::asked(&pipelines, &drawn, &known(places), threads) {

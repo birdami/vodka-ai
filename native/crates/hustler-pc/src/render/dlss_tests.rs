@@ -424,7 +424,7 @@ fn rr_keeps_follow_both_queue_fences_and_discarded_lists() {
         if compute {
             list.raw();
         }
-        list.retain_upscale(cached.clone());
+        list.retain(cached.clone());
         // SAFETY: the test owns this open list and records no GPU resources.
         unsafe { list.list.Close() }.unwrap();
         Order::Run(list)

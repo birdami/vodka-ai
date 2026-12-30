@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Check manual FSR context release after switching frame generation off.
 // VODKA Continued, 2026-12-28. Report Sinkleberg's FSR and XeSS generators (#440) alongside DLSS-G in F10.
 // VODKA Continued, 2026-12-28. Allow higher DLSS-G rates only within Streamline's reported limit.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
@@ -373,6 +374,18 @@ fn fsr_framegen_gpu_readback() {
         state.show_with(&planes[..1], Some(Generator::Fsr), Some(scene.next(&gpu, n)), Owner::Plain).unwrap();
         assert_eq!(framegen::shown_for_one(), shown);
     }
+    let retired = Arc::downgrade(state.fsr.context.as_ref().unwrap());
+    state.air.settle(&gpu.queue).unwrap();
+    // Give a newer completed list a reference that reusing the oldest slot cannot release.
+    let older = state.air.all.remove(0);
+    state.air.all.clear();
+    let newer = state.air.open(&gpu.device).unwrap();
+    state.air.all[newer].fsr = state.fsr.context.clone();
+    state.air.fly(newer, &gpu.queue).unwrap();
+    state.air.settle(&gpu.queue).unwrap();
+    state.air.all.insert(0, older);
+    state.show_with(&planes, None, None, Owner::Plain).unwrap();
+    assert!(retired.upgrade().is_none(), "completed lists kept the manual FSR context after switching off");
     drop(state);
     drop(screen);
     unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(HWND(window as _)).unwrap() };

@@ -104,6 +104,14 @@ pub struct Run {
     pub param: u32,
     pub count: u32,
     pub views: Vec<(u32, TableView)>,
+    /// Distinct engine root-table slots referenced by `views` (0xff = unused).
+    pub used_slots: [u8; 4],
+    /// Fallback to all four root tables when `views` is empty or references >4 distinct slots.
+    pub all_slots: bool,
+    /// Bit `i` is set when `views[i]` matches `StagePlan::halves` (indices < 64).
+    pub half_mask: u64,
+    /// True when any `views[i]` with `i >= 64` matches `StagePlan::halves`.
+    pub any_half_high: bool,
 }
 
 /// `count` samplers from entry `first` of a table, in one run of the sampler heap.
@@ -148,4 +156,6 @@ pub struct Plan {
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
+    /// Whether the vertex stage reads IA vertex buffers.
+    pub inputs: bool,
 }

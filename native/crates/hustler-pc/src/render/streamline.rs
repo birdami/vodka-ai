@@ -35,7 +35,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList7, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
 use windows::core::Interface;
 
@@ -1139,6 +1139,8 @@ pub(crate) fn reflex_marker(kind: u32, frame: u64) -> i32 {
 /// vectors (in [`INPUT_STATE`]) and what its upscaler dispatch said.
 #[derive(Clone, Copy)]
 pub(crate) struct Frame<'a> {
+    /// Open after all writes to the tagged textures.
+    pub list: &'a ID3D12GraphicsCommandList7,
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
     pub render: [u32; 2],
@@ -1251,9 +1253,10 @@ fn texture_size(t: &ID3D12Resource) -> (u64, u32) {
     (desc.Width, desc.Height)
 }
 
-// Streamline takes the extent of the active back buffer with a null resource.
-fn backbuffer(size: [u32; 2]) -> abi::ResourceTag {
-    abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_BACKBUFFER, abi::ONLY_VALID_NOW, abi::Extent::sized(size))
+// Streamline copies the inputs on our list before their slots can be reused.
+fn input_tag(kind: u32, resource: Option<&mut abi::Resource>, size: [u32; 2]) -> abi::ResourceTag {
+    let resource = resource.map_or(std::ptr::null_mut(), std::ptr::from_mut);
+    abi::ResourceTag::new(resource, kind, abi::ONLY_VALID_NOW, abi::Extent::sized(size))
 }
 
 /// Whether a frame's numbers are fit to give Streamline: its jitter, motion
@@ -1343,6 +1346,15 @@ fn constants(f: &Frame) -> abi::Constants {
     }
 }
 
+// A discontinuity discards motion from the old view in both directions.
+fn reset_history(c: &mut abi::Constants, sizes_changed: bool) {
+    if c.reset == abi::TRUE || sizes_changed {
+        c.reset = abi::TRUE;
+        c.clip_to_prev_clip = IDENTITY;
+        c.prev_clip_to_clip = IDENTITY;
+    }
+}
+
 /// Before the host presents a title frame of `size` through Streamline's
 /// swap chain: the frame's constants and tags (with `frame`, the inputs of
 /// its upscaler dispatch; without, tags emptied: a menu or a load), and the
@@ -1408,10 +1420,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
         Some((f, token)) => {
             let sizes = [f.render, f.vectors_size, size];
             let mut constants = constants(f);
-            // Other sizes than the last tagged frame's: start anew.
-            if given.sizes != Some(sizes) {
-                constants.reset = abi::TRUE;
-            }
+            reset_history(&mut constants, given.sizes != Some(sizes));
             // SAFETY: constants for this frame and viewport.
             let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
             if code != abi::RESULT_OK {
@@ -1422,25 +1431,20 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             // The colour without the interface where there is one; else the
             // tag emptied, so none of an earlier frame's is taken.
             let mut hudless = f.hudless.map(|(t, state)| abi::Resource::texture(t.as_raw(), state));
-            let hudless_tag = match hudless.as_mut() {
-                Some(r) => abi::ResourceTag::new(r, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
-                None => abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)),
-            };
             let mut distortion = f.distortion.map(|(t, _)| abi::Resource::texture(t.as_raw(), INPUT_STATE));
-            let field = distortion.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut);
             let extent = f.distortion.map_or(size, |(_, extent)| extent);
             let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-                hudless_tag,
-                backbuffer(size),
-                abi::ResourceTag::new(field, abi::BUFFER_DISTORTION, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(extent)),
+                input_tag(abi::BUFFER_DEPTH, Some(&mut depth), f.render),
+                input_tag(abi::BUFFER_MOTION_VECTORS, Some(&mut vectors), f.vectors_size),
+                input_tag(abi::BUFFER_HUDLESS_COLOR, hudless.as_mut(), size),
+                input_tag(abi::BUFFER_BACKBUFFER, None, size),
+                input_tag(abi::BUFFER_DISTORTION, distortion.as_mut(), extent),
             ];
             // Clear a previous field exactly once before presenting an unwarped frame.
             let tags = &tags[..if given.field || distortion.is_some() { 5 } else { 4 }];
-            // SAFETY: tags of live textures in the state they are in at the
-            // present, which follows the lists that wrote them on the queue.
-            let tagged = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+            // SAFETY: the list is open, the textures are in their advertised
+            // states and the flight holds them until the list completes.
+            let tagged = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, f.list.as_raw()) };
             given.tags = true;
             if tagged == abi::RESULT_OK {
                 given.field = distortion.is_some();
@@ -1488,7 +1492,7 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     if !tagged && !size.contains(&0) && let Some(token) = given.release_token(number, frame_token, token) {
         // Release any previously tagged inputs, including a field whose submission failed.
         let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_BACKBUFFER, abi::BUFFER_DISTORTION]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::ONLY_VALID_NOW, abi::Extent::sized([0, 0])));
+            .map(|kind| input_tag(kind, None, [0, 0]));
         let count = if given.field { 5 } else { 4 };
         // SAFETY: null resource tags clear references. No resource is sampled.
         if unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count, std::ptr::null_mut()) } == abi::RESULT_OK {
@@ -2323,8 +2327,19 @@ mod tests {
     }
 
     #[test]
+    fn frame_inputs_request_copies_before_their_slots_are_reused() {
+        let mut resource = abi::Resource::texture(std::ptr::null_mut(), INPUT_STATE);
+        for kind in [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_DISTORTION] {
+            let tag = input_tag(kind, Some(&mut resource), [1920, 1080]);
+            assert_eq!(tag.resource, std::ptr::from_mut(&mut resource));
+            assert_eq!(tag.lifecycle, abi::ONLY_VALID_NOW);
+            assert!(input_tag(kind, None, [0, 0]).resource.is_null());
+        }
+    }
+
+    #[test]
     fn backbuffer_has_only_an_extent_and_optional_inputs_must_fit() {
-        let tag = backbuffer([3840, 1080]);
+        let tag = input_tag(abi::BUFFER_BACKBUFFER, None, [3840, 1080]);
         assert!(tag.resource.is_null());
         assert_eq!(tag.kind, abi::BUFFER_BACKBUFFER);
         assert_eq!(tag.lifecycle, abi::ONLY_VALID_NOW);
@@ -2334,6 +2349,25 @@ mod tests {
         }
         assert!(within([3840, 1080], (3840, 1080)));
         assert!(within([1280, 720], (3840, 1080)));
+    }
+
+    #[test]
+    fn history_reset_keeps_the_current_camera_and_discards_both_transforms() {
+        // SAFETY: the ABI struct contains only numeric fields and a nullable pointer.
+        let mut moving: abi::Constants = unsafe { std::mem::zeroed() };
+        moving.camera_pos = [5.0, 0.0, 0.0];
+        moving.clip_to_prev_clip = IDENTITY;
+        moving.prev_clip_to_clip = IDENTITY;
+        moving.clip_to_prev_clip[2][0] = 8.0;
+        moving.prev_clip_to_clip[2][0] = -8.0;
+        for (requested, resized, reset) in [(true, false, true), (false, true, true), (false, false, false)] {
+            let mut c = abi::Constants { reset: abi::boolean(requested), ..moving };
+            reset_history(&mut c, resized);
+            assert_eq!(c.reset, abi::boolean(reset));
+            assert_eq!(c.camera_pos, moving.camera_pos);
+            assert_eq!(c.clip_to_prev_clip, if reset { IDENTITY } else { moving.clip_to_prev_clip });
+            assert_eq!(c.prev_clip_to_clip, if reset { IDENTITY } else { moving.prev_clip_to_clip });
+        }
     }
 
     #[test]

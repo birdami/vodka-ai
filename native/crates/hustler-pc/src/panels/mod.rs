@@ -48,11 +48,9 @@ enum PanelPosition {
     TopLeft, TopRight, BottomLeft, BottomRight, TopCenter, BottomCenter,
 }
 
-fn pane(picture: larp_overlay::Picture, at: [u32; 2]) -> Pane {
-    let size = [picture.width, picture.height];
-    let texels = picture.pixels.into_iter().zip(picture.alpha)
-        .map(|([r, g, b], a)| u32::from_le_bytes([b, g, r, a])).collect();
-    Pane { at, size, texels }
+fn pane(picture: impl Into<larp_overlay::canvas::BgraPicture>, at: [u32; 2]) -> Pane {
+    let picture = picture.into();
+    Pane { at, size: picture.size, texels: picture.texels }
 }
 
 #[path = "../../../../../crates/larp-hle/src/settings/menu/pointer.rs"]
@@ -424,9 +422,9 @@ fn arrange_with(options: Vec<Item>, pads: Vec<Item>, follow: Option<Item>, plays
             headings.push((catalog::FOR_PLAYSTATION, None, false));
         }
         for group in catalog::groups(tab) {
-            let mut entries = Vec::new();
+            let first_item = items.len();
             for &entry in group.items {
-                entries.push(match entry {
+                items.push(match entry {
                     Entry::Option(key) => {
                         assigned.insert(key);
                         // Keep the requested provider's options editable even when it failed.
@@ -534,13 +532,12 @@ fn arrange_with(options: Vec<Item>, pads: Vec<Item>, follow: Option<Item>, plays
                     }
                 });
             }
-            if !group.title.is_empty() && (group.major || !entries.is_empty()) {
+            if !group.title.is_empty() && (group.major || items.len() > first_item) {
                 headings.push((group.title, group.note, group.major));
             }
-            if let Some(first) = entries.first_mut() {
+            if let Some(first) = items.get_mut(first_item) {
                 first.style.headings = std::mem::take(&mut headings);
             }
-            items.extend(entries);
         }
         match tab {
             Tab::Controls if mnk::enabled() => items.push(controls::walk()),
@@ -934,8 +931,8 @@ impl Panels {
         let theme = theme();
         let fitted = self.hud_fit(view)?;
         let opacity = (self.style.panel_opacity.unwrap_or(self.style.opacity) * 100.0).round() as u32;
-        let picture = view.draw_native(&theme.for_opacity(opacity), fitted.scale, opacity);
-        Some(Arc::new(Pane { at: fitted.at, size: [picture.width, picture.height], texels: figures::texels(&picture) }))
+        let picture = view.draw_native_bgra(&theme.for_opacity(opacity), fitted.scale, opacity);
+        Some(Arc::new(pane(picture, fitted.at)))
     }
 
     fn room(&self) -> fit::Room {

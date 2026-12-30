@@ -404,6 +404,368 @@ impl Buffers {
     }
 }
 
+// A CPU upload shadow cannot tell whether a GPU copy or query has overwritten its destination.
+// Keep this test-only until every destination writer can establish exclusive CPU ownership.
+#[cfg(test)]
+mod unlock_diff {
+    use super::{INSIDE, Seen};
+    use std::collections::VecDeque;
+    use std::ops::Range;
+
+    // Shadow diff adapted from dude-VIctory-lmao, TrustNo1/Darner #1258 (GPL-3.0-or-later).
+    const LINE: usize = 64;
+    const MIN: usize = 256 << 10;
+    const MAX: usize = 8 << 20;
+    const CAP: usize = 32 << 20;
+
+    struct Shadow {
+        object: usize,
+        seen: Seen,
+        bytes: Box<[u8]>,
+    }
+
+    #[derive(Default)]
+    struct Shadows {
+        // Least recently used first. MIN bounds the number of entries as well as their bytes.
+        entries: VecDeque<Shadow>,
+        bytes: usize,
+    }
+
+    impl Shadows {
+        /// Forget an object's previous bytes or any overlapping destination before a remap or other write.
+        fn invalidate(&mut self, object: Option<usize>, range: Range<u64>) {
+            let bytes = &mut self.bytes;
+            self.entries.retain(|entry| {
+                let s = entry.seen;
+                let overlap = !range.is_empty() && s.address < range.end && range.start < s.address + s.len;
+                if object == Some(entry.object) || overlap {
+                    *bytes -= entry.bytes.len();
+                    return false;
+                }
+                true
+            });
+        }
+
+        /// Upload a complete lock. The caller supplies exclusive CPU ownership only when no other writer can modify
+        /// the destination during the shadow's lifetime, including queued GPU writes. Lifecycle changes and ordinary
+        /// writes must invalidate the affected entries under the same lock that protects `write_full`.
+        fn write_full<E>(
+            &mut self,
+            object: usize,
+            s: Seen,
+            source: &[u8],
+            exclusive: bool,
+            mut upload: impl FnMut(u64, &[u8]) -> Result<(), E>,
+        ) -> Result<usize, E> {
+            assert_eq!(s.len, source.len() as u64);
+            let len = source.len();
+            let eligible = exclusive && (MIN..=MAX).contains(&len) && s.flags & INSIDE == 0 && !s.coherent() && !s.texture() && s.bind & !0xf == 0;
+            if eligible && let Some(i) = self.entries.iter().position(|entry| entry.object == object && entry.seen == s) {
+                let mut entry = self.entries.remove(i).expect("just found the entry");
+                self.bytes -= len;
+                // If a span fails after an earlier one succeeded, the next unlock needs a full upload.
+                let written = upload_changes(s.address, source, &mut entry.bytes, upload)?;
+                self.entries.push_back(entry);
+                self.bytes += len;
+                return Ok(written);
+            }
+
+            self.invalidate(Some(object), s.address..s.address.saturating_add(s.len));
+            upload(s.address, source)?;
+            if eligible {
+                while self.bytes > CAP - len {
+                    let evicted = self.entries.pop_front().expect("stored bytes account for the entries");
+                    self.bytes -= evicted.bytes.len();
+                }
+                self.entries.push_back(Shadow { object, seen: s, bytes: source.into() });
+                self.bytes += len;
+            }
+            Ok(len)
+        }
+    }
+
+    fn upload_changes<E>(address: u64, source: &[u8], shadow: &mut [u8], upload: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<usize, E> {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the runtime feature check above.
+            return unsafe { upload_avx2(address, source, shadow, upload) };
+        }
+        upload_spans(address, source, shadow, |a, b| a == b, upload)
+    }
+
+    /// Visit each adjacent run of dirty destination cache lines, including partial head and tail lines.
+    #[inline(always)]
+    fn upload_spans<E>(
+        address: u64,
+        source: &[u8],
+        shadow: &mut [u8],
+        equal: impl Fn(&[u8], &[u8]) -> bool,
+        mut upload: impl FnMut(u64, &[u8]) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut written = 0;
+        let mut at = 0;
+        let mut dirty = None;
+        loop {
+            let line_room = LINE - (address as usize).wrapping_add(at) % LINE;
+            let end = (at + line_room).min(source.len());
+            if at < end && !equal(&source[at..end], &shadow[at..end]) {
+                dirty.get_or_insert(at);
+            } else if let Some(start) = dirty.take() {
+                let bytes = &source[start..at];
+                upload(address + start as u64, bytes)?;
+                shadow[start..at].copy_from_slice(bytes);
+                written += bytes.len();
+            }
+            if at == end {
+                return Ok(written);
+            }
+            at = end;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn upload_avx2<E>(address: u64, source: &[u8], shadow: &mut [u8], upload: impl FnMut(u64, &[u8]) -> Result<(), E>) -> Result<usize, E> {
+        use std::arch::x86_64::{_mm256_loadu_si256, _mm256_or_si256, _mm256_testz_si256, _mm256_xor_si256};
+
+        upload_spans(
+            address,
+            source,
+            shadow,
+            |source, shadow| {
+                if source.len() != LINE {
+                    return source == shadow;
+                }
+                // SAFETY: both slices have 64 bytes and the loads allow unaligned addresses. The caller checked AVX2.
+                unsafe {
+                    let (a, b) = (source.as_ptr(), shadow.as_ptr());
+                    let lo = _mm256_xor_si256(_mm256_loadu_si256(a.cast()), _mm256_loadu_si256(b.cast()));
+                    let hi = _mm256_xor_si256(_mm256_loadu_si256(a.add(32).cast()), _mm256_loadu_si256(b.add(32).cast()));
+                    let difference = _mm256_or_si256(lo, hi);
+                    _mm256_testz_si256(difference, difference) != 0
+                }
+            },
+            upload,
+        )
+    }
+
+    fn read_only_buffer(address: u64, len: usize) -> Seen {
+        Seen { address, len: len as u64, bind: 8, flags: 0 }
+    }
+
+    fn unlock(shadows: &mut Shadows, object: usize, s: Seen, source: &[u8], exclusive: bool) -> usize {
+        let mut uploaded = 0;
+        let written = shadows.write_full(object, s, source, exclusive, |address, bytes| {
+            let at = (address - s.address) as usize;
+            assert_eq!(bytes, &source[at..at + bytes.len()]);
+            uploaded += bytes.len();
+            Ok::<_, ()>(())
+        });
+        assert_eq!(written, Ok(uploaded));
+        uploaded
+    }
+
+    #[test]
+    fn clean_and_sparse_unaligned_lines() {
+        const BASE: u64 = 5;
+        let mut source = [0; 270];
+        let mut shadow = source;
+        let mut uploaded = Vec::new();
+        let mut sink = |address, bytes: &[u8]| {
+            uploaded.push((address, bytes.len()));
+            Ok::<_, ()>(())
+        };
+        assert_eq!(upload_changes(BASE, &source, &mut shadow, &mut sink), Ok(0));
+        for index in [58, 59, 204, 269] {
+            source[index] = 1;
+        }
+        assert_eq!(upload_changes(BASE, &source, &mut shadow, &mut sink), Ok(206));
+        assert_eq!(upload_changes(BASE, &source, &mut shadow, &mut sink), Ok(0));
+        assert_eq!(uploaded, [(BASE, 123), (BASE + 187, 83)]);
+        assert_eq!(shadow, source);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_scalar_across_alignments_and_tails() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for address in 0..LINE as u64 {
+            for len in [0, 1, 31, 32, 63, 64, 65, 127, 128, 255, 265] {
+                let mut source = vec![0; len + 1];
+                let source = &mut source[1..];
+                for i in (7..len).step_by(97) {
+                    source[i] = 1;
+                }
+                let mut scalar = vec![0; len + 3];
+                let mut vector = scalar.clone();
+                let (mut expected, mut observed) = (Vec::new(), Vec::new());
+                let a = upload_spans(
+                    address,
+                    source,
+                    &mut scalar[3..],
+                    |a, b| a == b,
+                    |at, bytes| {
+                        expected.push((at, bytes.to_vec()));
+                        Ok::<_, ()>(())
+                    },
+                );
+                // SAFETY: AVX2 was checked above.
+                let b = unsafe {
+                    upload_avx2(address, source, &mut vector[3..], |at, bytes| {
+                        observed.push((at, bytes.to_vec()));
+                        Ok::<_, ()>(())
+                    })
+                };
+                assert_eq!((a, expected, scalar), (b, observed, vector), "address {address}, len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_obeys_cap_and_reuses_the_least_recent_slot() {
+        let mut shadows = Shadows::default();
+        let source = vec![0; MAX];
+        let entries = CAP / MAX;
+        let seen = |i: usize| read_only_buffer((i * MAX) as u64, MAX);
+        for i in 0..entries {
+            assert_eq!(unlock(&mut shadows, i, seen(i), &source, true), MAX);
+            assert!(shadows.bytes <= CAP);
+        }
+        assert_eq!(unlock(&mut shadows, 0, seen(0), &source, true), 0);
+        assert_eq!(unlock(&mut shadows, entries, seen(entries), &source, true), MAX);
+        assert_eq!(shadows.bytes, CAP);
+        assert_eq!(shadows.entries.len(), entries);
+        assert!(!shadows.entries.iter().any(|entry| entry.object == 1));
+        assert_eq!(unlock(&mut shadows, 0, seen(0), &source, true), 0);
+        assert_eq!(unlock(&mut shadows, 1, seen(1), &source, true), MAX);
+        assert_eq!(shadows.bytes, CAP);
+    }
+
+    #[test]
+    fn gone_streamed_out_and_resize_discard_the_previous_baseline() {
+        let mut shadows = Shadows::default();
+        let source = vec![0; MIN + 1];
+        let s = read_only_buffer(4096, MIN);
+        let other = read_only_buffer(s.address + s.len, MIN);
+        assert_eq!(unlock(&mut shadows, 1, s, &source[..MIN], true), MIN);
+        assert_eq!(unlock(&mut shadows, 2, other, &source[..MIN], true), MIN);
+        // Streaming out an interior byte invalidates the overlapping buffer only.
+        shadows.invalidate(None, s.address + 1..s.address + 2);
+        assert_eq!(unlock(&mut shadows, 2, other, &source[..MIN], true), 0);
+        assert_eq!(unlock(&mut shadows, 1, s, &source[..MIN], true), MIN);
+        // Release removes the old object before it or its address is used again.
+        shadows.invalidate(Some(1), s.address..s.address + s.len);
+        assert_eq!(unlock(&mut shadows, 3, s, &source[..MIN], true), MIN);
+        assert_eq!(unlock(&mut shadows, 3, s, &source[..MIN], true), 0);
+        // A resize invalidates both the previous object and the destination it now overlaps.
+        let resized = Seen { len: s.len + 1, ..s };
+        assert_eq!(unlock(&mut shadows, 3, resized, &source, true), MIN + 1);
+        assert_eq!(shadows.entries.len(), 1);
+        assert_eq!(shadows.bytes, MIN + 1);
+        assert_eq!(unlock(&mut shadows, 3, s, &source[..MIN], true), MIN);
+        // A different object at the same address must upload everything, even with identical data.
+        assert_eq!(unlock(&mut shadows, 4, s, &source[..MIN], true), MIN);
+        assert_eq!(shadows.entries.len(), 1);
+    }
+
+    #[test]
+    fn unproven_ownership_and_other_writes_prevent_a_stale_hit() {
+        let mut shadows = Shadows::default();
+        let source = vec![1; MIN];
+        let s = read_only_buffer(4096, MIN);
+        let mut destination = vec![0; MIN];
+        let upload = |destination: &mut [u8], shadows: &mut Shadows, exclusive| {
+            shadows.write_full(1, s, &source, exclusive, |address, bytes| {
+                let at = (address - s.address) as usize;
+                destination[at..at + bytes.len()].copy_from_slice(bytes);
+                Ok::<_, ()>(())
+            })
+        };
+        assert_eq!(upload(&mut destination, &mut shadows, true), Ok(MIN));
+        assert_eq!(upload(&mut destination, &mut shadows, true), Ok(0));
+
+        // Partial unlocks, fills and other CPU writes must invalidate overlapping destinations.
+        shadows.invalidate(None, s.address..s.address + 1);
+        destination[0] = 2;
+        assert_eq!(upload(&mut destination, &mut shadows, true), Ok(MIN));
+        assert_eq!(destination, source);
+
+        // If queued card-side writes prevent proof, it is unsafe to use or seed a shadow.
+        shadows.invalidate(None, s.address..s.address + 1);
+        assert_eq!(upload(&mut destination, &mut shadows, false), Ok(MIN));
+        destination[0] = 3;
+        assert_eq!(upload(&mut destination, &mut shadows, false), Ok(MIN));
+        assert!(shadows.entries.is_empty());
+        assert_eq!(destination, source);
+
+        let inside = Seen { flags: INSIDE, ..s };
+        assert_eq!(unlock(&mut shadows, 1, s, &source, true), MIN);
+        assert_eq!(unlock(&mut shadows, 2, inside, &source, true), MIN);
+        assert!(shadows.entries.is_empty());
+    }
+
+    #[test]
+    fn exclusive_uploads_match_card_bytes_and_an_external_copy_bypasses_the_stamp() {
+        use super::Space;
+        use crate::render::testgpu::Gpu;
+
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let seen = read_only_buffer(6 << 30, MIN);
+        let mut source = vec![1; MIN];
+        let mut shadows = Shadows::default();
+        // The fixture owns this range. Every readback waits for its list to finish.
+        let mut send = |bytes: &[u8], exclusive| {
+            shadows.write_full(1, seen, bytes, exclusive, |address, span| {
+                // SAFETY: the source slice stays readable throughout the synchronous write.
+                unsafe { space.write(address, span.as_ptr(), span.len() as u64) }
+            }).unwrap()
+        };
+        assert_eq!(send(&source, true), MIN);
+        let (resource, offset) = space.place(seen.address).expect("backed destination");
+        let read = || gpu.read_buffer(resource, offset, seen.len);
+        assert_eq!(read(), source);
+        assert_eq!(send(&source, true), 0);
+        for i in [0, 2 * LINE, MIN - 1] {
+            source[i] = 7;
+        }
+        assert_eq!(send(&source, true), 3 * LINE);
+        assert_eq!(read(), source);
+
+        // A queued GPU write can change the destination while the CPU revision looks current.
+        let revision = space.stamp(seen.address, seen.len).expect("a copied buffer");
+        gpu.write_buffer(resource, offset, &[2; LINE]);
+        assert_eq!(&read()[..LINE], &[2; LINE]);
+        assert_eq!(space.stamp(seen.address, seen.len), Some(revision));
+        assert_eq!(send(&source, false), MIN);
+        assert_eq!(read(), source);
+        assert!(gpu.complaints().is_empty());
+        eprintln!("Verified full, clean, sparse and externally modified buffers by GPU readback");
+    }
+
+    #[test]
+    fn failed_span_upload_discards_the_baseline() {
+        let mut shadows = Shadows::default();
+        let mut source = vec![0; MIN];
+        let s = read_only_buffer(4096, MIN);
+        assert_eq!(unlock(&mut shadows, 1, s, &source, true), MIN);
+        source[0] = 1;
+        source[2 * LINE] = 1;
+        let mut attempted = Vec::new();
+        let result = shadows.write_full(1, s, &source, true, |address, _| {
+            attempted.push(address);
+            if address == s.address { Ok(()) } else { Err("upload failed") }
+        });
+        assert_eq!(result, Err("upload failed"));
+        assert_eq!(attempted, [s.address, s.address + (2 * LINE) as u64]);
+        assert_eq!(shadows.bytes, 0);
+        assert_eq!(unlock(&mut shadows, 1, s, &source, true), MIN);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

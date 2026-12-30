@@ -273,11 +273,12 @@ pub(super) fn classify(
         archive: diagnostics.archive_hint(Kind::Play, code),
         low_memory: diagnostics.low_memory_crash(Kind::Play, code, tail),
         watchdog: matches!(fault, ACCESS | 0x8000_0003)
-            && site.is_some_and(|(name, offset)| {
-                name.starts_with("larp-image-")
-                    && name.ends_with(".dll")
-                    && matches!(offset, 0x2215c35 | 0x23cf683 | 0x29e0880)
-            }),
+            && (stack.title_watchdog()
+                || site.is_some_and(|(name, offset)| {
+                    name.starts_with("larp-image-")
+                        && name.ends_with(".dll")
+                        && matches!(offset, 0x2215c35 | 0x23cf683 | 0x29e0880)
+                })),
     };
     let &Rule(id, _, confidence, likely_cause, steps) = RULES
         .iter()

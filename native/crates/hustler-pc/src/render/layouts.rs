@@ -145,13 +145,81 @@ impl Range {
     }
 }
 
+/// Per-subresource layouts stored compactly as a single `Uniform` layout until a partial-range transition occurs.
+enum SubLayouts {
+    Uniform(Layout),
+    PerSub(Box<[Layout]>),
+}
+
+impl SubLayouts {
+    #[inline]
+    fn all_home(&self) -> bool {
+        match self {
+            SubLayouts::Uniform(l) => *l == Layout::Home,
+            SubLayouts::PerSub(slice) => slice.iter().all(|&l| l == Layout::Home),
+        }
+    }
+
+    #[inline]
+    fn uniform(&self) -> Option<Layout> {
+        match self {
+            SubLayouts::Uniform(l) => Some(*l),
+            SubLayouts::PerSub(_) => None,
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Layout {
+        match self {
+            SubLayouts::Uniform(l) => *l,
+            SubLayouts::PerSub(slice) => slice[i],
+        }
+    }
+
+    fn set_range(&mut self, range: Range, whole: bool, mips: u32, slices: u32, total: usize, to: Layout) {
+        if range.mips[1] == 0 || range.slices[1] == 0 || range.planes[1] == 0 {
+            return;
+        }
+        if whole {
+            *self = SubLayouts::Uniform(to);
+            return;
+        }
+        if let SubLayouts::Uniform(cur) = *self {
+            if cur == to {
+                return;
+            }
+            *self = SubLayouts::PerSub(vec![cur; total].into_boxed_slice());
+        }
+        if let SubLayouts::PerSub(slice) = self {
+            range.each(mips, slices).for_each(|i| slice[i] = to);
+        }
+    }
+
+    fn materialize(&mut self, total: usize) -> &mut [Layout] {
+        if let SubLayouts::Uniform(cur) = *self {
+            *self = SubLayouts::PerSub(vec![cur; total].into_boxed_slice());
+        }
+        match self {
+            SubLayouts::PerSub(slice) => slice,
+            SubLayouts::Uniform(_) => unreachable!(),
+        }
+    }
+}
+
 struct State {
     tex: Arc<Tex>,
     /// Of each subresource: the layout it has, and the one the engine said.
-    now: Box<[Layout]>,
-    want: Box<[Layout]>,
+    now: SubLayouts,
+    want: SubLayouts,
     /// The list being recorded may write it.
     wrote: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoundKey {
+    id: u32,
+    range: Range,
+    layout: Layout,
 }
 
 /// A bound target: the texture, its part and the layout it must have.
@@ -357,7 +425,10 @@ pub(super) fn clear_scratch<T>(items: &mut Vec<T>) {
 #[derive(Default)]
 pub(crate) struct Tracker {
     states: Map<u32, State>,
-    bound: Vec<Bound>,
+    bound: Vec<BoundKey>,
+    prev_bound: Vec<BoundKey>,
+    /// Generation of the last `bind_gen` slice that was settled.
+    bound_gen: u64,
     /// The bound targets are in their layouts.
     settled: bool,
     pending: Pending,
@@ -372,41 +443,80 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
-    /// Changes the layout of a part: one barrier where all of it was in one layout, else one for each subresource.
+    /// Changes the layout of a part to `fixed` (or to `state.want` when `fixed` is `None`).
     /// A single turn visits each subresource at most once.
-    /// Read the engine requests separately from the current layouts being changed.
-    fn turn(pending: &mut Disjoint<'_>, memory: &mut bool, state: &mut State, range: Range, to: impl Fn(&[Layout], usize) -> Layout) {
-        let [mips, slices, _] = shape(&state.tex);
+    fn turn(pending: &mut Disjoint<'_>, memory: &mut bool, state: &mut State, range: Range, fixed: Option<Layout>) {
+        let [mips, slices, planes] = shape(&state.tex);
+        let total = (mips * slices * planes) as usize;
+        let whole = range == Range::whole(&state.tex);
+        let uniform_target = fixed.or_else(|| state.want.uniform());
+
+        // Fast path: both current layout and target layout are uniform across all subresources.
+        if let (Some(from), Some(target)) = (state.now.uniform(), uniform_target) {
+            if !state.wrote && state.tex.in_place.is_some() && target != Layout::Home && range.mips[1] > 0 && range.slices[1] > 0 && range.planes[1] > 0 {
+                state.wrote = true;
+            }
+            if from == target {
+                return;
+            }
+            if range.mips[1] == 0 || range.slices[1] == 0 || range.planes[1] == 0 {
+                return;
+            }
+            let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
+            let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
+            let of = [mips, slices];
+            *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
+            state.now.set_range(range, whole, mips, slices, total, target);
+            return;
+        }
+
         let resource = windows::core::Interface::as_raw(&state.tex.resource) as usize;
         let twins = state.tex.twins.each_ref().map(|t| t.as_ref().map_or(0, |t| windows::core::Interface::as_raw(t) as usize));
         let of = [mips, slices];
         let mut each = range.each(mips, slices);
         let Some(first) = each.next() else { return };
-        state.wrote |= range.each(mips, slices).any(|i| to(&state.want, i) != Layout::Home);
-        let (from, target) = (state.now[first], to(&state.want, first));
-        let alike = each.all(|i| state.now[i] == from && to(&state.want, i) == target);
+        let target_at = |want: &SubLayouts, i: usize| fixed.unwrap_or_else(|| want.get(i));
+        if !state.wrote && state.tex.in_place.is_some() {
+            state.wrote = range.each(mips, slices).any(|i| target_at(&state.want, i) != Layout::Home);
+        }
+        let (from, target) = (state.now.get(first), target_at(&state.want, first));
+        let alike = each.all(|i| state.now.get(i) == from && target_at(&state.want, i) == target);
         if alike {
             if from != target {
-                let whole = range == Range::whole(&state.tex);
                 *memory |= pending.push(Change { resource, twins, of, from, to: target, range: (!whole).then_some(range) });
-                range.each(mips, slices).for_each(|i| state.now[i] = target);
+                state.now.set_range(range, whole, mips, slices, total, target);
+            } else if whole {
+                state.now = SubLayouts::Uniform(target);
             }
             return;
         }
+        let now_slice = state.now.materialize(total);
         for i in range.each(mips, slices) {
-            let (from, to) = (state.now[i], to(&state.want, i));
+            let (from, to) = (now_slice[i], target_at(&state.want, i));
             if from != to {
                 *memory |= pending.push(Change { resource, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
-                state.now[i] = to;
+                now_slice[i] = to;
             }
+        }
+        if whole
+            && let Some(target) = uniform_target
+        {
+            state.now = SubLayouts::Uniform(target);
         }
     }
 
-    fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
-        self.states.entry(tex.id).or_insert_with(|| {
-            let n = shape(tex).iter().product::<u32>() as usize;
-            State { tex: tex.clone(), now: vec![Layout::Home; n].into(), want: vec![Layout::Home; n].into(), wrote: false }
+    #[inline]
+    fn entry_in<'a>(states: &'a mut Map<u32, State>, tex: &Arc<Tex>) -> &'a mut State {
+        states.entry(tex.id).or_insert_with(|| State {
+            tex: tex.clone(),
+            now: SubLayouts::Uniform(Layout::Home),
+            want: SubLayouts::Uniform(Layout::Home),
+            wrote: false,
         })
+    }
+
+    fn entry(&mut self, tex: &Arc<Tex>) -> &mut State {
+        Self::entry_in(&mut self.states, tex)
     }
 
     /// The engine says how a part of a texture is used from here on: shaders write it, or not. `now`: the change is due (a list of ours is
@@ -416,13 +526,15 @@ impl Tracker {
         if to == Layout::Home && !self.states.contains_key(&tex.id) {
             return;
         }
-        let [mips, slices, _] = shape(tex);
-        let state = self.entry(tex);
-        range.each(mips, slices).for_each(|i| state.want[i] = to);
+        let [mips, slices, planes] = shape(tex);
+        let total = (mips * slices * planes) as usize;
+        let whole = range == Range::whole(tex);
+        let state = Self::entry_in(&mut self.states, tex);
+        state.want.set_range(range, whole, mips, slices, total, to);
         if now {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, self.states.get_mut(&tex.id).expect("just there"), range, |_, _| to);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, Some(to));
         }
-        if self.bound.iter().any(|b| b.tex.id == tex.id) {
+        if self.bound.iter().any(|b| b.id == tex.id) {
             self.settled = false;
         }
     }
@@ -442,25 +554,39 @@ impl Tracker {
         self.ran && !self.memory
     }
 
+    /// Fast path when caller tracks a monotonic generation for `targets`.
+    #[inline]
+    pub(crate) fn bind_gen(&mut self, generation: u64, targets: &[Bound]) {
+        if self.settled && generation != 0 && self.bound_gen == generation {
+            return;
+        }
+        self.bind(targets);
+        self.bound_gen = generation;
+    }
+
     /// The next draw's targets. (Told again for every draw: nothing to do as long as they are the same and nothing moved them.)
     pub(crate) fn bind(&mut self, targets: &[Bound]) {
         let same = self.bound.len() == targets.len()
-            && self.bound.iter().zip(targets).all(|(a, b)| a.tex.id == b.tex.id && a.range == b.range && a.layout == b.layout);
+            && self.bound.iter().zip(targets).all(|(a, b)| a.id == b.tex.id && a.range == b.range && a.layout == b.layout);
         if same && self.settled {
             return;
         }
         if !same {
             // What is no target any more goes back; what stays one keeps its layout.
-            let before = std::mem::take(&mut self.bound);
-            for b in before.iter().filter(|b| !targets.iter().any(|t| t.tex.id == b.tex.id && t.range == b.range)) {
-                self.back(b);
+            std::mem::swap(&mut self.bound, &mut self.prev_bound);
+            self.bound.clear();
+            for i in 0..self.prev_bound.len() {
+                let b = self.prev_bound[i];
+                if !targets.iter().any(|t| t.tex.id == b.id && t.range == b.range) {
+                    self.back(b);
+                }
             }
-            self.bound = targets.to_vec();
+            self.bound.extend(targets.iter().map(|t| BoundKey { id: t.tex.id, range: t.range, layout: t.layout }));
+            self.bound_gen = 0;
         }
         for b in targets {
-            self.entry(&b.tex);
-            let state = self.states.get_mut(&b.tex.id).expect("just there");
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, |_, _| b.layout);
+            let state = Self::entry_in(&mut self.states, &b.tex);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, Some(b.layout));
         }
         self.settled = true;
     }
@@ -468,31 +594,35 @@ impl Tracker {
     /// Nothing is drawn into for now: targets go back to what the engine said of them.
     #[cfg(test)]
     pub(crate) fn unbind(&mut self) {
-        for b in std::mem::take(&mut self.bound) {
-            self.back(&b);
+        std::mem::swap(&mut self.bound, &mut self.prev_bound);
+        self.bound.clear();
+        for i in 0..self.prev_bound.len() {
+            let b = self.prev_bound[i];
+            self.back(b);
         }
+        self.bound_gen = 0;
         self.settled = false;
     }
 
-    fn back(&mut self, b: &Bound) {
-        if let Some(state) = self.states.get_mut(&b.tex.id) {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, |want, i| want[i]);
+    fn back(&mut self, b: BoundKey) {
+        if let Some(state) = self.states.get_mut(&b.id) {
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, b.range, None);
         }
     }
 
     /// A command of ours (a copy) takes the part at home; [`Self::after_visit`] says that it is over.
     pub(crate) fn visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, |_, _| Layout::Home);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, Some(Layout::Home));
         }
     }
 
     /// What was at home for a command goes back to what the engine said.
     pub(crate) fn after_visit(&mut self, tex: &Arc<Tex>, range: Range) {
         if let Some(state) = self.states.get_mut(&tex.id) {
-            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, |want, i| want[i]);
+            Self::turn(&mut self.pending.disjoint(), &mut self.memory, state, range, None);
         }
-        if self.bound.iter().any(|b| b.tex.id == tex.id) {
+        if self.bound.iter().any(|b| b.id == tex.id) {
             self.settled = false;
         }
     }
@@ -518,10 +648,10 @@ impl Tracker {
         // Each state owns a distinct live resource (Textures::make), visited once per list boundary.
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
-            if state.want.iter().any(|w| *w != Layout::Home) {
+            if !state.want.all_home() {
                 self.counts.entered += 1;
                 let whole = Range::whole(&state.tex);
-                Self::turn(&mut pending, &mut self.memory, state, whole, |want, i| want[i]);
+                Self::turn(&mut pending, &mut self.memory, state, whole, None);
             }
         }
     }
@@ -530,12 +660,17 @@ impl Tracker {
     pub(crate) fn leave(&mut self) -> Vec<Arc<Tex>> {
         let written = self.written();
         self.bound.clear();
+        self.bound_gen = 0;
         self.settled = false;
         self.memory = true;
         let mut pending = self.pending.disjoint();
         for state in self.states.values_mut() {
-            let whole = Range::whole(&state.tex);
-            Self::turn(&mut pending, &mut self.memory, state, whole, |_, _| Layout::Home);
+            if !state.now.all_home() {
+                let whole = Range::whole(&state.tex);
+                Self::turn(&mut pending, &mut self.memory, state, whole, Some(Layout::Home));
+            } else {
+                state.now = SubLayouts::Uniform(Layout::Home);
+            }
         }
         written
     }
@@ -555,14 +690,14 @@ impl Tracker {
 
     /// A segment of the engine's ended (no list is open): it says anew what it wants of a texture from here on.
     pub(crate) fn segment(&mut self) {
-        debug_assert!(self.states.values().all(|s| s.now.iter().all(|l| *l == Layout::Home)));
+        debug_assert!(self.states.values().all(|s| s.now.all_home()));
         self.states.clear();
     }
 
     /// Whether a texture is written by shaders as far as the engine said (for the log).
     #[cfg(test)]
     fn layout(&self, tex: &Tex, subresource: usize) -> Layout {
-        self.states.get(&tex.id).map_or(Layout::Home, |s| s.now[subresource])
+        self.states.get(&tex.id).map_or(Layout::Home, |s| s.now.get(subresource))
     }
 
     /// Puts the barriers that wait into the list.
@@ -1124,5 +1259,53 @@ mod tests {
         }
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn bind_gen_skips_when_settled_and_rebinds_after_invalidation() {
+        let mut t = Tracker::default();
+        t.enter();
+        // Empty target slice settles and caches generation 7.
+        t.bind_gen(7, &[]);
+        assert!(t.settled);
+        assert_eq!(t.bound_gen, 7);
+        // Same generation hits the fast path without clearing bound_gen.
+        t.bind_gen(7, &[]);
+        assert!(t.settled);
+        assert_eq!(t.bound_gen, 7);
+        // Generation 0 always bypasses the fast path.
+        t.bind_gen(0, &[]);
+        assert_eq!(t.bound_gen, 0);
+        // Enter resets settled so the next bind_gen re-runs bind().
+        t.bind_gen(9, &[]);
+        assert_eq!(t.bound_gen, 9);
+        t.enter();
+        assert!(!t.settled);
+        t.bind_gen(9, &[]);
+        assert!(t.settled);
+        assert_eq!(t.bound_gen, 9);
+        // Leave resets both settled and bound_gen.
+        let _ = t.leave();
+        assert!(!t.settled);
+        assert_eq!(t.bound_gen, 0);
+    }
+
+    #[test]
+    fn sub_layouts_stays_uniform_until_partial_range_and_collapses_on_whole_reset() {
+        let mut s = SubLayouts::Uniform(Layout::Home);
+        assert!(s.all_home());
+        assert_eq!(s.uniform(), Some(Layout::Home));
+        // Whole-range update stays Uniform without heap allocation.
+        s.set_range(Range { mips: [0, 2], slices: [0, 2], planes: [0, 1] }, true, 2, 2, 4, Layout::Written);
+        assert!(!s.all_home());
+        assert_eq!(s.uniform(), Some(Layout::Written));
+        // Partial-range update to a different layout materializes PerSub.
+        s.set_range(Range { mips: [1, 1], slices: [0, 1], planes: [0, 1] }, false, 2, 2, 4, Layout::Home);
+        assert_eq!(s.uniform(), None);
+        assert_eq!((s.get(0), s.get(1), s.get(2), s.get(3)), (Layout::Written, Layout::Home, Layout::Written, Layout::Written));
+        // Whole-range reset collapses back to Uniform(Home).
+        s.set_range(Range { mips: [0, 2], slices: [0, 2], planes: [0, 1] }, true, 2, 2, 4, Layout::Home);
+        assert_eq!(s.uniform(), Some(Layout::Home));
+        assert!(s.all_home());
     }
 }

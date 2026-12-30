@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-29. Release unused destinations when the FSR context cannot be created.
+// VODKA Continued, 2026-12-29. Retry missing destination textures when a single staging picture fits.
 //! AMD's own swap chain, which makes, paces and shows the pictures between two of the title's on threads of its own, so the next frame need not
 //! wait for them. After larp-gpu's fsrfg.rs (GPL-3.0). The present thread owns all SDK calls.
 use std::ffi::c_void;
@@ -95,6 +97,8 @@ pub(in crate::render) struct Running {
     /// Nothing was generated since the last pause, so there is no picture before.
     paused: bool,
     failures: u8,
+    allocation_misses: u8,
+    retry_in: u8,
 }
 
 // SAFETY: used under the screen lock alone.
@@ -142,8 +146,10 @@ pub(in crate::render) fn swap_chain(
     }
     // SAFETY: a reference handed over by the call.
     let proxy = unsafe { IDXGISwapChain4::from_raw(made) };
-    let running =
-        Running { api, handle, swap: made, context: None, hudless: Vec::new(), next: 0, frame: 0, enabled: false, paused: true, failures: 0 };
+    let running = Running {
+        api, handle, swap: made, context: None, hudless: Vec::new(), next: 0, frame: 0,
+        enabled: false, paused: true, failures: 0, allocation_misses: 0, retry_in: 0,
+    };
     let chain = proxy.cast().map_err(|e| format!("AMD's swap chain: {e}"))?;
     PRESENTS.store(true, Release);
     tracing::info!("FSR frame generation: AMD's swap chain presents");
@@ -218,16 +224,17 @@ impl Running {
         &mut self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
-        given: Option<(&Inputs, &ID3D12Resource)>,
+        given: Option<(&Inputs, &ID3D12Resource, bool)>,
         size: [u32; 2],
         format: DXGI_FORMAT,
         pq: bool,
     ) {
-        let Some((input, picture)) = given else { return self.pause() };
+        let Some((input, picture, single)) = given else { return self.pause() };
         let Some(view) = input.view() else { return self.pause() };
         let key = Key { size, format, render: input.said.render, flags: flags(input, format, pq) | ASYNC_WORKLOAD_SUPPORT, pq };
-        match self.prepare(device, list, input, picture, view, key) {
-            Ok(()) => self.failures = 0,
+        match self.prepare(device, list, input, picture, view, key, single) {
+            Ok(true) => self.failures = 0,
+            Ok(false) => self.pause(),
             Err(why) => {
                 self.pause();
                 self.failures = self.failures.saturating_add(1);
@@ -247,8 +254,13 @@ impl Running {
         picture: &ID3D12Resource,
         view: framegen::View,
         key: Key,
-    ) -> Result<(), String> {
+        single: bool,
+    ) -> Result<bool, String> {
         if self.context.as_ref().is_none_or(|c| c.key != key) {
+            if single && self.retry_in != 0 {
+                self.retry_in -= 1;
+                return Ok(false);
+            }
             self.quiet()?;
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -260,8 +272,25 @@ impl Running {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
-            self.hudless = (0..HUDLESS).map(|_| framegen::texture(device, &desc, REST)).collect::<Result<_, _>>()?;
-            self.context = Some(Arc::new(Context::new(device, key)?));
+            let pictures = (0..HUDLESS).map(|_| framegen::texture(device, &desc, REST)).collect::<Result<_, _>>();
+            // One staging picture can fit where the old ring would have paused.
+            // Wait for space without counting or clearing a runtime failure.
+            if single && let Err(why) = &pictures {
+                self.allocation_misses = self.allocation_misses.saturating_add(1);
+                if self.allocation_misses == 9 {
+                    tracing::warn!(why, "FSR frame generation is waiting for memory, retrying every 32 eligible frames");
+                }
+                if self.allocation_misses > 8 {
+                    self.retry_in = 31;
+                }
+                return Ok(false);
+            }
+            self.allocation_misses = 0;
+            self.retry_in = 0;
+            let pictures = pictures?;
+            let context = Arc::new(Context::new(device, key)?);
+            self.hudless = pictures;
+            self.context = Some(context);
         }
         let context = self.context.clone().ok_or("no context")?;
         let reset = self.paused || input.said.reset;
@@ -288,7 +317,7 @@ impl Running {
         let prepare = prepared(list, input, view, self.frame, 0, reset);
         // SAFETY: live context, open list, live textures.
         match unsafe { (self.api.dispatch)(&mut handle, &prepare.header) } {
-            0 => Ok(()),
+            0 => Ok(true),
             code => Err(format!("the preparation returned FidelityFX {code}")),
         }
     }

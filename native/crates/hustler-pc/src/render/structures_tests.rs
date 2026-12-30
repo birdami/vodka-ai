@@ -286,6 +286,55 @@ fn rays_hit_what_the_engine_described() {
 }
 
 #[test]
+#[ignore = "requires a D3D12 ray tracing device and shader compiler"]
+fn a_reused_file_destination_traces_only_its_new_geometry() {
+    use super::super::super::rays::FileOwner;
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let mut s = Scene::new().expect("ray tracing fixture");
+    let list = [HIGH + 0x100, HIGH + 0x200].map(|at| s.geometry([0, 6], [0, 3], 0, 0, at, 12));
+    for (at, z) in [(HIGH + 0x100, 2.0), (HIGH + 0x200, 7.0)] {
+        s.d.write(at, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+    }
+    let (first, _) = s.record(4, &list[..1], 0);
+    let (second, _) = s.record(4, &list[1..], 0);
+    let rays = &s.d.r.rays;
+    // SAFETY: the size words were filled by record().
+    let bytes = unsafe { get::<u64>(second) };
+    let old = rays.take_for(bytes, Some(FileOwner { record: first, source: 1 })).unwrap();
+    assert!(rays.file_back(old, "gone"));
+    (0..8).for_each(|_| rays.frame());
+    let to = rays.take_for(bytes, Some(FileOwner { record: second, source: 2 })).unwrap();
+    assert_eq!(to, old);
+    // SAFETY: live records of the fixture. A late unpack must not even leave an empty build in the new allocation.
+    unsafe { s.d.rec.unpack(&[1], &[old], &[first]) };
+    assert_eq!(rays.at(to), Some((bytes, None)));
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure without memory of ours"), Some(1));
+    // SAFETY: the matching record is still live.
+    unsafe { s.d.rec.unpack(&[2], &[to], &[second]) };
+    s.top(&[(0.0, 7, to)]);
+    assert_eq!(s.hits()[0], hit(70000, 7.0, 1, 0.0));
+    assert!(s.d.r.rays.line().contains("missing ray destinations: 1 file, 0 other"));
+    s.d.quiet();
+}
+
+#[test]
+fn a_failed_top_level_never_becomes_an_instance() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(mut s) = Scene::new() else { return };
+    let (record, _) = s.instance_record(&[(0.0, 1, 0); 256]);
+    let rays = &s.d.r.rays;
+    let short = rays.take(rays.least).unwrap();
+    // SAFETY: a valid instance list with room only for an empty geometry.
+    unsafe { s.d.rec.build(&[record], &[short], &[]) };
+    assert_eq!(rays.at(short), Some((rays.least, None)));
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure that takes more than its memory"), Some(1));
+    s.show(short);
+    assert_eq!(s.hits(), [MISS; 8]);
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure for rays that was not built"), Some(1));
+    s.d.quiet();
+}
+
+#[test]
 fn a_radeon_waits_for_a_structure_to_be_built() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(mut s) = Scene::new() else { return };

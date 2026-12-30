@@ -28,7 +28,7 @@
 //! context it stays with the drawing ([`general_beside`]).
 use std::arch::x86_64::cmpxchg16b;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 use larp_game::mips::CallSite;
@@ -86,6 +86,7 @@ pub(super) struct Beside {
     contexts: u32,
     asked: AtomicU32,
     free: Mutex<Vec<usize>>,
+    free_count: AtomicU32,
     /// The kinds of work that may; with several of these each has its stretch of frames ([`Self::stretch_ends`]).
     may: Vec<u32>,
     turn: AtomicUsize,
@@ -141,7 +142,7 @@ impl Beside {
     }
 
     pub(super) fn free(&self) -> u32 {
-        self.free.lock().unwrap_or_else(PoisonError::into_inner).len() as u32
+        self.free_count.load(Acquire)
     }
 
     /// The engine's own switch for all of it: off if a context could not be made ([`make`]). Then no job needs one.
@@ -215,7 +216,12 @@ impl Beside {
     /// # Safety
     /// `seat` is the calling thread's element of the engine's table of recording threads, which has none now.
     pub(super) unsafe fn lend(&self, seat: usize) -> bool {
-        let Some(second) = self.free.lock().unwrap_or_else(PoisonError::into_inner).pop() else { return false };
+        let second = {
+            let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(second) = free.pop() else { return false };
+            self.free_count.store(free.len() as u32, Release);
+            second
+        };
         let t = self.table;
         // SAFETY: the caller's, and contexts of the engine's: nobody else has the second one now, and the thread is in no job.
         unsafe {
@@ -243,7 +249,9 @@ impl Beside {
             put_at(seat + t.at, 0usize);
             put_at(get_at::<usize>(seat + t.drawn_with) + t.pair, 0usize);
             put_at(second + t.pair, 0usize);
-            self.free.lock().unwrap_or_else(PoisonError::into_inner).push(second);
+            let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+            free.push(second);
+            self.free_count.store(free.len() as u32, Release);
         }
     }
 
@@ -501,7 +509,9 @@ extern "system" fn make(descriptor: usize) -> usize {
             put_at(first + b.table.pair, 0usize);
         }
         put_at(second + b.table.pair, 0usize);
-        b.free.lock().unwrap_or_else(PoisonError::into_inner).push(second);
+        let mut free = b.free.lock().unwrap_or_else(PoisonError::into_inner);
+        free.push(second);
+        b.free_count.store(free.len() as u32, Release);
     }
     0
 }
@@ -560,6 +570,7 @@ pub(super) unsafe fn install(table: &'static subrender::Beside, base: usize, thr
         contexts,
         asked: AtomicU32::new(0),
         free: Mutex::default(),
+        free_count: AtomicU32::new(0),
         may,
         turn: AtomicUsize::new(0),
     });
@@ -612,6 +623,7 @@ pub(super) mod tests {
             places: Box::leak(Box::new(places::<COUNT>())),
             contexts: contexts.len() as u32,
             asked: AtomicU32::new(0),
+            free_count: AtomicU32::new(contexts.len() as u32),
             free: Mutex::new(contexts),
             may: vec![table.all_kinds, 0x40],
             turn: AtomicUsize::new(0),

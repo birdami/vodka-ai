@@ -38,6 +38,7 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     amd: bool,
+    rx_9000: bool,
     pub(super) nvidia: bool,
     pub(super) memory: u64,
     /// (Kept, so that the samplers keep their places.)
@@ -271,6 +272,14 @@ pub(super) fn is_amd() -> bool {
     get().is_some_and(|card| card.amd)
 }
 
+pub(super) fn is_nvidia() -> bool {
+    get().is_some_and(|card| card.nvidia)
+}
+
+pub(super) fn is_rx_9000() -> bool {
+    get().is_some_and(|card| card.rx_9000)
+}
+
 #[cfg(test)]
 pub(super) fn test_card(vendor: u32) -> Option<IDXGIAdapter1> {
     cards().ok()?.into_iter().find(|(_, desc)| desc.VendorId == vendor).map(|(card, _)| card)
@@ -294,13 +303,13 @@ fn pinned_amd<T>(cards: Vec<(T, DXGI_ADAPTER_DESC1)>, requested: &str) -> Option
     })
 }
 
-pub(super) fn amd_before_device() -> Option<(Vec<u8>, LUID)> {
+pub(super) fn amd_before_device() -> Option<(Vec<u8>, LUID, bool)> {
     let requested = std::env::var("VODKA_NATIVE_ADAPTER").ok()?;
     let (card, said) = pinned_amd(cards().ok()?, &requested)?;
     // SAFETY: a DXGI query on the selected adapter. No device has been created.
     let driver = unsafe { card.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()?;
     let words = [said.VendorId, said.DeviceId, said.SubSysId, said.Revision].map(u32::to_le_bytes).concat();
-    Some(([&words[..], &driver.to_le_bytes()].concat(), said.AdapterLuid))
+    Some(([&words[..], &driver.to_le_bytes()].concat(), said.AdapterLuid, is_radeon_rx_9000(said.VendorId, &said.Description)))
 }
 
 /// What is to watch over the device has to be there before it: the debug layer (`LARP_D3D12_DEBUG`) and the record of what the card was at when
@@ -447,7 +456,7 @@ pub(super) fn make() -> Result<(), String> {
         if !super::only_collects() && super::only_compiles().is_none() && std::env::var_os("VODKA_NATIVE_VALIDATE").is_none() {
             observed::adapter(name, said.VendorId, driver);
         }
-        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, rx_9000: is_radeon_rx_9000(said.VendorId, &said.Description), nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

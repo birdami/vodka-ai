@@ -2,15 +2,29 @@
 // (ClemEsBot1, main 0d4c0d1e) and RX family detection (skuzadev, 164d9fa0).
 // Device feature queries can succeed on these cards despite startup crashes.
 pub(super) fn native_startup_limit(vendor: u32, description: &[u16]) -> Option<&'static str> {
+    (radeon_rx(vendor, description) == Some(b'6')).then_some("Native cannot start on Radeon RX 6000 cards yet. Use the Legacy renderer.")
+}
+
+/// The first of the four digits behind "RX" in a Radeon card's name.
+fn radeon_rx(vendor: u32, description: &[u16]) -> Option<u8> {
     if vendor != 0x1002 {
         return None;
     }
-    let name = String::from_utf16_lossy(description.split(|&c| c == 0).next()?);
-    let lower = name.to_ascii_lowercase();
-    let (_, suffix) = lower.split_once("rx")?;
-    let model = suffix.trim_start().as_bytes();
-    (model.starts_with(b"6") && model.iter().take_while(|b| b.is_ascii_digit()).count() == 4)
-        .then_some("Native cannot start on Radeon RX 6000 cards yet. Use the Legacy renderer.")
+    let name = String::from_utf16_lossy(description.split(|&c| c == 0).next()?).to_ascii_lowercase();
+    let model = name.split_once("rx")?.1.trim_start().as_bytes();
+    (model.iter().take_while(|b| b.is_ascii_digit()).count() == 4).then(|| model[0])
+}
+
+/// Radeon RX 9000 (RDNA 4).
+pub(super) fn is_radeon_rx_9000(vendor: u32, description: &[u16]) -> bool {
+    radeon_rx(vendor, description) == Some(b'9')
+}
+
+#[test]
+fn radeon_rx_9000_cards_are_known_by_name() {
+    let is = |vendor, name: &str| is_radeon_rx_9000(vendor, &name.encode_utf16().collect::<Vec<_>>());
+    assert!(is(0x1002, "AMD Radeon RX 9060 XT\0") && is(0x1002, "AMD Radeon RX 9070"));
+    assert!(!is(0x10de, "RX 9070") && !is(0x1002, "AMD Radeon RX 7900 XTX") && !is(0x1002, "AMD Radeon RX 900") && !is(0x1002, "AMD Radeon Graphics"));
 }
 
 #[test]
@@ -46,6 +60,12 @@ unsafe fn asked<T: Default>(device: &ID3D12Device, group: D3D12_FEATURE) -> T {
     // SAFETY: the caller's: a structure of the size the query writes.
     let known = unsafe { device.CheckFeatureSupport(group, (&raw mut said).cast(), size_of::<T>() as u32) }.is_ok();
     if known { said } else { T::default() }
+}
+
+pub(super) fn wave_limits(device: &ID3D12Device) -> [u32; 2] {
+    // SAFETY: OPTIONS1 writes the matching D3D12 feature structure.
+    let limits = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(device, D3D12_FEATURE_D3D12_OPTIONS1) };
+    if limits.WaveOps.as_bool() { [limits.WaveLaneCountMin, limits.WaveLaneCountMax] } else { [0, 0] }
 }
 
 impl Can {

@@ -5,6 +5,7 @@
 //! Square / X, Triangle / Y, L1, R1, L2, R2, L3, R3, the D-pad's up, down, left
 //! and right, Options / Menu and the touchpad click / View.
 
+use crate::canvas::Pixels;
 use crate::text::{baseline, measure, Face, TextStyle};
 use crate::{Canvas, Point, Rect, Rgb};
 
@@ -96,19 +97,19 @@ pub fn row_width(buttons: &[u8], look: PadLook, size: f32, gap: f32) -> f32 {
 
 /// Draws `button` `size` high with its left end at `x`, its middle at `mid`;
 /// returns its width.
-pub fn draw(c: &mut Canvas, x: f32, mid: f32, size: f32, button: u8, look: PadLook) -> f32 {
+pub fn draw<P: Pixels>(c: &mut Canvas<P>, x: f32, mid: f32, size: f32, button: u8, look: PadLook) -> f32 {
     let w = width(button, look, size);
     let centre = Point::new(x + w / 2.0, mid);
     let r = size / 2.0;
     let stroke = (size * 0.11).max(1.2);
-    let badge = |c: &mut Canvas, rect: Rect, radius: f32| {
+    let badge = |c: &mut Canvas<P>, rect: Rect, radius: f32| {
         c.rounded(rect, radius, RIM);
         let inset = (size * 0.06).max(1.0);
         let inner = Rect::new(rect.x + inset, rect.y + inset, rect.width - inset * 2.0, rect.height - inset * 2.0);
         c.rounded(inner, (radius - inset).max(0.0), DARK);
     };
     let round = Rect::new(centre.x - r, mid - r, size, size);
-    let label = |c: &mut Canvas, text: &str, height: f32, colour: Rgb| {
+    let label = |c: &mut Canvas<P>, text: &str, height: f32, colour: Rgb| {
         let style = TextStyle::new(Face::Bold, height);
         let left = centre.x - measure(text, style) / 2.0;
         c.text(Point::new(left, baseline(mid, style)), text, style, colour);
@@ -210,7 +211,7 @@ pub fn draw(c: &mut Canvas, x: f32, mid: f32, size: f32, button: u8, look: PadLo
 }
 
 /// Draws `buttons` side by side, `gap` apart, from `x`; their whole width.
-pub fn draw_row(c: &mut Canvas, x: f32, mid: f32, size: f32, gap: f32, buttons: &[u8], look: PadLook) -> f32 {
+pub fn draw_row<P: Pixels>(c: &mut Canvas<P>, x: f32, mid: f32, size: f32, gap: f32, buttons: &[u8], look: PadLook) -> f32 {
     let mut at = x;
     for (n, &button) in buttons.iter().enumerate() {
         if n > 0 {

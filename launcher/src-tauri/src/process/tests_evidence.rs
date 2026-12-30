@@ -1484,6 +1484,45 @@ fn a_loaded_mod_on_the_crash_stack_is_named_as_a_possible_cause() {
 }
 
 #[test]
+fn a_fault_called_from_the_titles_watchdog_is_a_hang() {
+    // #851. The write itself was in another function than in earlier reports.
+    const HANG: &[&str] = &[
+        "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x390e0c0 (write 0x0: nothing mapped there)",
+        "  rax 0x7ff85ad0e0c0 rbx 0x0 rcx 0x4189374bc6a7f0 rdx 0x968960a7",
+        "  #0  larp-image-b99f876b74d4a77f.dll+0x390e0c0",
+        "  #1  larp-image-b99f876b74d4a77f.dll+0x2215c35",
+        "  #2  larp-image-b99f876b74d4a77f.dll+0x2215eca",
+        "  #3  vodka-continued.exe+0x27e39e",
+    ];
+    let card = |lines: &[&str]| {
+        let d = diagnostics(lines);
+        crash::classify(Some(ACCESS_EXIT), &d, &d.fault.join("\n"), &d.stack, None, None)
+    };
+    const ACCESS_EXIT: i32 = 0xc000_0005_u32 as i32;
+    assert_eq!(card(HANG).id, "watchdog");
+    // A wait for the card that the log had keeps its own advice.
+    let waited = [&["2026-12-20T10:00:00.000000Z  WARN larp_gpu::host::cardwait: card wait 1: the relay not finished after 20 s; it waits for the graphics queue to reach 7"], HANG].concat();
+    assert_eq!(card(&waited).id, "gpu-waited");
+    // Only the direct caller counts, and only of a fault in the title.
+    let other_caller = HANG[3].replace("2215c35", "2215c36");
+    assert_eq!(card(&[HANG[0], HANG[1], HANG[2], &other_caller, HANG[4]]).id, "access");
+    let deeper = HANG[3].replace("#1", "#2");
+    assert_eq!(card(&[HANG[0], HANG[2], "  #1  larp-image-b99f876b74d4a77f.dll+0x1", &deeper]).id, "access");
+    assert_eq!(card(&[HANG[0], HANG[2], "  #1  other.dll+0x2215c35"]).id, "access");
+    let elsewhere = [HANG[0], HANG[2]].map(|line| line.replace("larp-image-b99f876b74d4a77f.dll", "other.dll"));
+    assert_eq!(card(&[&elsewhere[0], &elsewhere[1], HANG[3]]).id, "access");
+    // A short stack proves nothing.
+    assert_eq!(card(&HANG[..3]).id, "access");
+
+    // The exit notice follows the card, instead of blaming the pagefile and game files.
+    #[cfg(windows)]
+    {
+        let (message, _, _, _) = diagnose_exit(Kind::Play, &rtss_report(ACCESS_EXIT as u32, HANG), Path::new(""), Path::new(""), None);
+        assert_eq!(message, card(HANG).message());
+    }
+}
+
+#[test]
 fn a_crash_inside_a_mod_names_it_also_when_natives_starter_ends_with_1() {
     // As a player had it on 2026-12-28, with a mod that took a library for the title.
     let lines = [
@@ -1507,6 +1546,36 @@ fn a_crash_inside_a_mod_names_it_also_when_natives_starter_ends_with_1() {
     let without = diagnostics(&lines[1..]);
     let card = serde_json::to_value(crash::classify(code, &without, &tail, &without.stack, None, None)).unwrap();
     assert_eq!(card["id"], "access");
+}
+
+#[test]
+fn a_crash_while_native_collects_its_pipelines_keeps_the_games_code() {
+    // The log of issue 1016: the collecting process crashes, the one that waits for it ends with 1.
+    let refused = "2026-12-30T14:42:12.923487Z ERROR hustler_pc::start: the game cannot start: pipeline collection ended with exit code: ";
+    let run = |ended: &str| {
+        let ended = format!("{refused}{ended}. Check the log and retry.");
+        let d = diagnostics(&[
+            "larp: unhandled exception 0x80000003 at larp.exe+0x1ce6e13",
+            "  #0  larp.exe+0x1ce6e13",
+            "  #1  larp.exe+0x293ef38",
+            &ended,
+            "Native game exited with exit code: 1",
+            "Native launch stopped. For the other renderer, select Legacy under Settings > Graphics > Renderer in the desktop launcher.",
+        ]);
+        let tail = d.fault.join("\n");
+        // What `diagnose_exit` takes for the starter's own 1.
+        let code = d.native_exit.or(Some(1)).map(|code| code as i32);
+        let card = crash::classify(code, &d, &tail, &d.stack, None, None);
+        (d.native_exit, serde_json::to_value(card).unwrap())
+    };
+    let (exit, card) = run("0x80000003");
+    assert_eq!(exit, Some(0x8000_0003));
+    assert_eq!(card["id"], "breakpoint");
+    assert_eq!(card["exitCode"], 0x8000_0003u32);
+    assert_eq!((card["faultingModule"].as_str(), card["faultingOffset"].as_u64()), (Some("larp.exe"), Some(0x1ce6e13)));
+    // An end without an exception code says no more than before.
+    let (exit, card) = run("1");
+    assert_eq!((exit, card["id"].as_str()), (None, Some("unknown")));
 }
 
 #[test]

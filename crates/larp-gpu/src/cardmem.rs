@@ -43,7 +43,7 @@
 //! line ([`line`]).
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -99,15 +99,73 @@ pub(crate) fn class(pool: Pool) -> Class {
 
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
+const SOURCE_NONE: u8 = 0;
+const SOURCE_CLI: u8 = 1;
+const SOURCE_CARD_ENV: u8 = 2;
+const SOURCE_PRETEND_ENV: u8 = 3;
+static ASKED_SOURCE: AtomicU8 = AtomicU8::new(SOURCE_NONE);
+
+fn source_code(source: &str) -> u8 {
+    match source {
+        "LARP_CARD_BUDGET_MB" => SOURCE_CARD_ENV,
+        "LARP_PRETEND_BUDGET_MB" => SOURCE_PRETEND_ENV,
+        _ => SOURCE_CLI,
+    }
+}
+
+fn asked_source_tag() -> &'static str {
+    match ASKED_SOURCE.load(Relaxed) {
+        SOURCE_CARD_ENV => " (LARP_CARD_BUDGET_MB)",
+        SOURCE_PRETEND_ENV => " (LARP_PRETEND_BUDGET_MB)",
+        _ => " (--card-budget)",
+    }
+}
+
+/// Parse a positive MiB budget value whose byte count fits in `u64`.
+/// Rejects empty, whitespace-only, non-numeric, zero, and overflowing values.
+fn parse_budget_mb(raw: &str) -> Option<u64> {
+    let mb = raw.trim().parse::<u64>().ok()?;
+    (mb != 0 && mb.checked_mul(1 << 20).is_some()).then_some(mb)
+}
+
+/// Resolve the launch VRAM budget cap (in MiB) and its source from the CLI
+/// `--card-budget` flag, `LARP_CARD_BUDGET_MB`, and `LARP_PRETEND_BUDGET_MB`.
+/// Ignores zero/invalid/overflowing values and picks the smallest valid cap.
+pub fn resolve_card_budget_mb(
+    cli: Option<u64>,
+    card_env: Option<&str>,
+    pretend_env: Option<&str>,
+) -> Option<(u64, &'static str)> {
+    let cli = cli.filter(|&mb| mb != 0 && mb.checked_mul(1 << 20).is_some());
+    let card = card_env.and_then(parse_budget_mb);
+    let pretend = pretend_env.and_then(parse_budget_mb);
+    [
+        cli.map(|mb| (mb, "--card-budget")),
+        card.map(|mb| (mb, "LARP_CARD_BUDGET_MB")),
+        pretend.map(|mb| (mb, "LARP_PRETEND_BUDGET_MB")),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(mb, _)| mb)
+}
+
+/// Set the card memory budget cap in bytes with its source label for logging.
+/// Call before device creation or the first `figures()` sample so
+/// `share_pool()` and `tight_budget()` latch on the capped budget.
+pub fn ask_with_source(budget: Option<u64>, source: &'static str) {
+    let bytes = budget.unwrap_or(0);
+    ASKED.store(bytes, Relaxed);
+    ASKED_SOURCE.store(if bytes == 0 { SOURCE_NONE } else { source_code(source) }, Relaxed);
+    if bytes != 0 {
+        tracing::info!("card memory: budget {} MB ({source}); the lower of it and the system's holds", bytes >> 20);
+    }
+}
 
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
 pub fn ask(budget: Option<u64>) {
-    ASKED.store(budget.unwrap_or(0), Relaxed);
-    if let Some(b) = budget {
-        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
-    }
+    ask_with_source(budget, "--card-budget");
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -1114,7 +1172,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.budget < f.system { asked_source_tag() } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],
@@ -1161,6 +1219,75 @@ mod tests {
         assert_eq!(capped_budget(14 * GIB, 0), 14 * GIB);
         assert_eq!(capped_budget(14 * GIB, 7 * GIB), 7 * GIB);
         assert_eq!(capped_budget(7 * GIB, 14 * GIB), 7 * GIB);
+    }
+
+    #[test]
+    fn resolve_card_budget_mb_handles_cli_and_env_precedence() {
+        assert_eq!(resolve_card_budget_mb(None, None, None), None);
+        // CLI-only
+        assert_eq!(resolve_card_budget_mb(Some(6144), None, None), Some((6144, "--card-budget")));
+        // Env-only (with whitespace trimming)
+        assert_eq!(
+            resolve_card_budget_mb(None, Some(" 7168 "), None),
+            Some((7168, "LARP_CARD_BUDGET_MB"))
+        );
+        assert_eq!(
+            resolve_card_budget_mb(None, None, Some("6144\n")),
+            Some((6144, "LARP_PRETEND_BUDGET_MB"))
+        );
+        // Multiple set: smallest valid non-zero wins; ties keep CLI first
+        assert_eq!(
+            resolve_card_budget_mb(Some(6144), Some("8192"), Some("10240")),
+            Some((6144, "--card-budget"))
+        );
+        assert_eq!(
+            resolve_card_budget_mb(Some(8192), Some("6144"), Some("10240")),
+            Some((6144, "LARP_CARD_BUDGET_MB"))
+        );
+        assert_eq!(
+            resolve_card_budget_mb(Some(8192), Some("7168"), Some("6144")),
+            Some((6144, "LARP_PRETEND_BUDGET_MB"))
+        );
+        assert_eq!(
+            resolve_card_budget_mb(Some(6144), Some("6144"), Some("6144")),
+            Some((6144, "--card-budget"))
+        );
+        assert_eq!(
+            resolve_card_budget_mb(None, Some("7168"), Some("5120")),
+            Some((5120, "LARP_PRETEND_BUDGET_MB"))
+        );
+        // Invalid, zero, whitespace, negative, and overflowing values are ignored
+        assert_eq!(resolve_card_budget_mb(Some(0), Some("0"), Some("   ")), None);
+        assert_eq!(resolve_card_budget_mb(None, Some(""), Some("abc")), None);
+        assert_eq!(resolve_card_budget_mb(None, Some("-1"), Some("17592186044416")), None);
+        assert_eq!(resolve_card_budget_mb(Some(u64::MAX), Some(" \t "), Some("0")), None);
+        assert_eq!(
+            resolve_card_budget_mb(Some(0), Some("bad"), Some(" 7168 ")),
+            Some((7168, "LARP_PRETEND_BUDGET_MB"))
+        );
+    }
+
+    #[test]
+    fn resolved_budget_under_7168_triggers_share_pool_and_tight_budget() {
+        let system = 16 * GIB;
+        for (card_env, pretend_env, expected_mb, expected_source) in [
+            (Some("7168"), None, 7168, "LARP_CARD_BUDGET_MB"),
+            (None, Some("7168"), 7168, "LARP_PRETEND_BUDGET_MB"),
+            (Some("8192"), Some("7167"), 7167, "LARP_PRETEND_BUDGET_MB"),
+        ] {
+            let (mb, source) = resolve_card_budget_mb(None, card_env, pretend_env).unwrap();
+            assert_eq!((mb, source), (expected_mb, expected_source));
+            let f = Figures {
+                budget: capped_budget(system, mb << 20),
+                system,
+                used: GIB,
+            };
+            assert!(cached_budget_under(&OnceLock::new(), SHARE_POOL_UNDER, || Some(f)));
+            assert!(cached_budget_under(&OnceLock::new(), SHARE_UNDER, || Some(f)));
+        }
+        let uncapped = Figures { budget: system, system, used: GIB };
+        assert!(!cached_budget_under(&OnceLock::new(), SHARE_POOL_UNDER, || Some(uncapped)));
+        assert!(!cached_budget_under(&OnceLock::new(), SHARE_UNDER, || Some(uncapped)));
     }
 
     #[test]

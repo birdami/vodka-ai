@@ -2,6 +2,7 @@
 //! Native G-buffer capture and DLSS Ray Reconstruction guide conversion.
 //! The graphics queue executes conversion and evaluation together in one aside list.
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
@@ -168,6 +169,7 @@ pub(super) struct State {
     captures: Mutex<Cache>,
     pipeline: OnceLock<Result<Pipeline, String>>,
     outputs: Mutex<Outputs>,
+    retained: AtomicU64,
 }
 
 impl State {
@@ -243,7 +245,12 @@ impl State {
     ) -> Result<Arc<Guides>, String> {
         let pipeline = self.pipeline.get_or_init(|| Pipeline::new(&r.device)).as_ref().map_err(Clone::clone)?;
         let [w, h, ..] = sources.constants;
-        let guides = self.outputs.lock().unwrap_or_else(PoisonError::into_inner).get(&r.device, [w, h])?;
+        let guides = {
+            let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
+            let guides = outputs.get(&r.device, [w, h])?;
+            outputs.conversions = outputs.conversions.saturating_add(1);
+            guides
+        };
         let inputs = sources.textures.iter().map(Arc::as_ref).chain([color]);
         for (i, (tex, view)) in inputs.zip(&sources.views).enumerate() {
             r.views.texture(first + i as u32, &tex.resource, Some(view), false);
@@ -266,6 +273,10 @@ impl State {
         Ok(guides)
     }
 
+    pub fn guides_retained(&self) {
+        self.retained.fetch_add(1, Release);
+    }
+
     pub fn frame(&self, r: &Renderer) {
         self.raw.advance(r.ends.all());
         let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
@@ -273,7 +284,36 @@ impl State {
             outputs.retire();
             self.captures.lock().unwrap_or_else(PoisonError::into_inner).entries.clear();
         }
-        outputs.old.retain(|(when, _)| !r.lists.through(*when));
+        if outputs.old.is_empty() {
+            return;
+        }
+        // A recording interrupted before its list took ownership leaves the counts
+        // unequal. Keep the original all-lists check in that case.
+        let covered = outputs.covered(self.retained.load(Acquire));
+        collect(&mut outputs.old, covered, |when| r.lists.through(when), || {
+            // SAFETY: the renderer owns the device throughout this check.
+            unsafe { r.device.GetDeviceRemovedReason() }.is_ok()
+        });
+    }
+}
+
+fn collect<T>(old: &mut Vec<(Instant, Arc<T>)>, covered: bool, through: impl Fn(Instant) -> bool, healthy: impl FnOnce() -> bool) {
+    old.retain(|(when, _)| !through(*when));
+    if !covered {
+        return;
+    }
+    // Only unrelated lists may still be open once the cache is the sole
+    // owner. Move those sets to the end before checking the device once.
+    let mut held = 0;
+    for i in 0..old.len() {
+        let guides = &mut old[i].1;
+        if Arc::strong_count(guides) != 1 || Arc::get_mut(guides).is_none() {
+            old.swap(held, i);
+            held += 1;
+        }
+    }
+    if held < old.len() && healthy() {
+        old.truncate(held);
     }
 }
 
@@ -311,11 +351,16 @@ pub(super) struct Guides {
 
 #[derive(Default)]
 struct Outputs {
+    conversions: u64,
     current: Option<Arc<Guides>>,
     old: Vec<(Instant, Arc<Guides>)>,
 }
 
 impl Outputs {
+    fn covered(&self, retained: u64) -> bool {
+        self.conversions != u64::MAX && self.conversions == retained
+    }
+
     fn retire(&mut self) {
         if let Some(old) = self.current.take() {
             self.old.push((Instant::now(), old));
@@ -357,6 +402,57 @@ impl Outputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_guides_wait_for_their_own_list_and_a_healthy_device() {
+        let current = Arc::new(());
+        let mut old = vec![(Instant::now(), current.clone()), (Instant::now(), Arc::new(()))];
+        collect(&mut old, true, |_| false, || true);
+        assert_eq!(old.len(), 1);
+        assert!(Arc::ptr_eq(&old[0].1, &current));
+        let weak = Arc::downgrade(&current);
+        drop(current);
+        collect(&mut old, true, |_| false, || panic!("still observed"));
+        assert_eq!(old.len(), 1);
+        drop(weak);
+        collect(&mut old, true, |_| false, || false);
+        assert_eq!(old.len(), 1);
+        collect(&mut old, true, |_| false, || true);
+        assert!(old.is_empty());
+    }
+
+    #[test]
+    fn a_group_of_retired_guides_leaves_together() {
+        let held = Arc::new(2);
+        let now = Instant::now();
+        let mut old = vec![(now, Arc::new(1)), (now, held.clone()), (now, Arc::new(3))];
+        collect(&mut old, true, |_| false, || false);
+        assert_eq!(old.len(), 3);
+        collect(&mut old, true, |_| false, || true);
+        assert_eq!(old.len(), 1);
+        assert!(Arc::ptr_eq(&old[0].1, &held));
+        drop(held);
+        collect(&mut old, true, |_| true, || panic!("already through"));
+        assert!(old.is_empty());
+    }
+
+    #[test]
+    fn interrupted_conversions_still_need_every_older_list() {
+        let state = State::default();
+        let mut outputs = Outputs { conversions: 2, ..Default::default() };
+        state.guides_retained();
+        let covered = outputs.covered(state.retained.load(Acquire));
+        assert!(!covered);
+        let mut old = vec![(Instant::now(), Arc::new(()))];
+        collect(&mut old, covered, |_| false, || panic!("handoff incomplete"));
+        assert_eq!(old.len(), 1);
+        collect(&mut old, covered, |_| true, || panic!("already through"));
+        assert!(old.is_empty());
+        state.guides_retained();
+        assert!(outputs.covered(state.retained.load(Acquire)));
+        outputs.conversions = u64::MAX;
+        assert!(!outputs.covered(u64::MAX));
+    }
 
     #[test]
     fn material_layout_validates_formats_slots_and_encodings() {

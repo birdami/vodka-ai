@@ -96,6 +96,8 @@ struct History {
     generation: u64,
     number: u64,
     queued: Shown,
+    next_opaque_check: usize,
+    opaque_ran: bool,
     shown: VecDeque<Shown>,
     cleaned: bool,
     unfiltered: u32,
@@ -118,6 +120,38 @@ fn history<T>(run: impl FnOnce(&mut History) -> T) -> T {
 }
 
 impl History {
+    fn needs_opaque(&mut self) -> bool {
+        let queued = &mut self.queued.opaque;
+        if self.opaque_ran {
+            return false;
+        }
+        if queued.len() < self.next_opaque_check.max(16) {
+            return true;
+        }
+        // A display can be skipped while more lists land. A completed ticket
+        // is final, so one positive answers the opaque test for this display.
+        let mut ran = None;
+        queued.retain(|ticket| match ticket.ran() {
+            None => true,
+            Some(false) => false,
+            Some(true) => {
+                ran.get_or_insert_with(|| ticket.clone());
+                false
+            }
+        });
+        if let Some(ticket) = ran {
+            *queued = vec![ticket];
+            self.opaque_ran = true;
+            return false;
+        }
+        // Space out scans when fences are late. Keep room for the next batch.
+        self.next_opaque_check = queued.len().saturating_mul(3);
+        if queued.capacity() > self.next_opaque_check.max(64).saturating_mul(2) {
+            queued.shrink_to(self.next_opaque_check.max(16));
+        }
+        true
+    }
+
     fn judge(&mut self, outcome: Outcome) -> Option<&'static str> {
         self.unfiltered = if outcome == Outcome::Unfiltered {
             self.unfiltered + 1
@@ -140,6 +174,8 @@ impl History {
     }
 
     fn show(&mut self, ok: bool, menu: bool) -> Option<&'static str> {
+        self.next_opaque_check = 0;
+        self.opaque_ran = false;
         let mut current = std::mem::take(&mut self.queued);
         if !ok {
             return None;
@@ -187,9 +223,11 @@ impl Flight {
             return;
         }
         history(|state| {
-            for (frame, ticket) in &self.opaque {
-                if frame.current() {
-                    state.queued.opaque.push(ticket.clone());
+            if !self.opaque.is_empty() && state.needs_opaque() {
+                for (frame, ticket) in &self.opaque {
+                    if frame.current() {
+                        state.queued.opaque.push(ticket.clone());
+                    }
                 }
             }
             if let Some(picture) = &self.picture
@@ -253,6 +291,62 @@ mod tests {
             assert_eq!(history.judge(Outcome::Unfiltered), None);
         }
         assert!(history.judge(Outcome::Unfiltered).is_some());
+    }
+
+    #[test]
+    fn skipped_displays_keep_one_proven_opaque_dispatch() {
+        let mut history = History::default();
+        for ok in [false, true] {
+            assert!(history.needs_opaque());
+            for i in 0..1024 {
+                if history.needs_opaque() {
+                    let ticket = Arc::new(Ticket::default());
+                    history.queued.opaque.push(ticket.clone());
+                    ticket.finish_predicate(i == 7);
+                }
+            }
+            assert_eq!(history.queued.opaque.len(), 1);
+            assert_eq!(history.queued.opaque[0].ran(), Some(true));
+            assert!(!history.needs_opaque());
+            assert_eq!(history.show(ok, false), None);
+            assert!(history.queued.opaque.is_empty());
+            assert!(history.needs_opaque());
+        }
+    }
+
+    #[test]
+    fn skipped_displays_keep_pending_dispatches_in_order() {
+        let mut history = History::default();
+        let pending: Vec<_> = (0..512).map(|_| Arc::new(Ticket::default())).collect();
+        for ticket in &pending {
+            assert!(history.needs_opaque());
+            history.queued.opaque.push(ticket.clone());
+        }
+        assert_eq!(history.queued.opaque.len(), pending.len());
+        for (i, ticket) in pending.iter().enumerate() {
+            if i != 5 && i != 300 {
+                ticket.finish_predicate(false);
+            }
+        }
+        for _ in 0..2048 {
+            assert!(history.needs_opaque());
+            let ticket = Arc::new(Ticket::default());
+            history.queued.opaque.push(ticket.clone());
+            ticket.finish_predicate(false);
+        }
+        assert!(history.queued.opaque.len() <= 16);
+        assert!(Arc::ptr_eq(&history.queued.opaque[0], &pending[5]));
+        assert!(Arc::ptr_eq(&history.queued.opaque[1], &pending[300]));
+        pending[300].finish_predicate(true);
+        for _ in 0..16 {
+            if !history.needs_opaque() {
+                break;
+            }
+            history.queued.opaque.push(Arc::new(Ticket::default()));
+        }
+        assert!(!history.needs_opaque());
+        assert_eq!(history.queued.opaque.len(), 1);
+        assert!(Arc::ptr_eq(&history.queued.opaque[0], &pending[300]));
     }
 
     #[test]

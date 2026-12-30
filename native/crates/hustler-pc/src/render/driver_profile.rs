@@ -3,18 +3,26 @@
 //!
 //! The driver keeps settings by program ("profiles", which its control panel shows too). One of them has no name in NVIDIA's own list, [`SETTING`]:
 //! the bytes the driver keeps programs in, 512 MiB if nothing is set. It has been seen to crash with that when a program has as many of them as this
-//! game. It is read here once at the start, and written if it is less than [`ENOUGH`]. The driver lets only an administrator write it, so the line in
-//! the log says what to do if it is too little; it stays when this program is gone.
+//! game. At startup the minimum is chosen from the adapter's dedicated video memory or set through `LARP_PC_NVIDIA_SHADER_HEAP_MB` (512, 768 or
+//! 1024 MiB). An invalid override or an unknown automatic tier leaves the profile alone. Only an administrator can write the setting, which persists
+//! after this program exits.
+use std::env::VarError;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::core::{s, w};
 
 pub(super) const NVIDIA: u32 = 0x10de;
 
 const SETTING: u32 = 0x001a_bc0f;
-const ENOUGH: u32 = 1 << 30;
+const MIB: u32 = 1 << 20;
+const DEFAULT_HEAP_MB: u32 = 512;
+const LARGE_HEAP_MB: u32 = 1024;
+const SMALL_VRAM_MAX: u64 = 4608 * MIB as u64;
+const MEDIUM_VRAM_MAX: u64 = 6656 * MIB as u64;
+const HEAP_OVERRIDE: &str = "LARP_PC_NVIDIA_SHADER_HEAP_MB";
 /// The profile a program without one gets.
 const PROFILE: &str = "Hustler";
 
@@ -166,8 +174,92 @@ pub(super) fn busy() -> Option<f32> {
     (answer == 0 && states.parts[0][0] & 1 != 0).then_some(states.parts[0][1] as f32)
 }
 
-/// Sees to it that this program's profile has [`ENOUGH`]. The value there was, and the one there is now.
-fn set() -> Result<(u32, u32), Refused> {
+// Smaller heap choices and implicit default handling adapted from trustno1-coder,
+// TrustNo1/Darner commit 45745073cf0a, GPL-3.0-or-later.
+#[derive(Clone, Copy)]
+enum HeapTarget {
+    Automatic(u32),
+    Override(u32),
+}
+
+impl HeapTarget {
+    fn minimum_bytes(self) -> u32 {
+        match self {
+            Self::Automatic(mb) | Self::Override(mb) => mb * MIB,
+        }
+    }
+
+    fn after(self, before: u32, user_setting: bool) -> u32 {
+        let minimum = self.minimum_bytes();
+        // On the 768 MiB tier a user-set 512 MiB still counts as a choice. The driver's implicit 512 MiB does not.
+        let keep_smaller_choice = matches!(self, Self::Automatic(768)) && user_setting && before == DEFAULT_HEAP_MB * MIB;
+        if effective_heap(before) >= minimum || keep_smaller_choice { before } else { minimum }
+    }
+}
+
+fn effective_heap(bytes: u32) -> u32 {
+    if bytes == 0 { DEFAULT_HEAP_MB * MIB } else { bytes }
+}
+
+fn heap_override(value: &str) -> Option<u32> {
+    match value.trim() {
+        "512" => Some(DEFAULT_HEAP_MB),
+        "768" => Some(768),
+        "1024" => Some(LARGE_HEAP_MB),
+        _ => None,
+    }
+}
+
+fn automatic_heap_mb(memory: u64) -> Option<u32> {
+    match memory {
+        0 => None,
+        ..=SMALL_VRAM_MAX => Some(DEFAULT_HEAP_MB),
+        ..=MEDIUM_VRAM_MAX => Some(768),
+        _ => Some(LARGE_HEAP_MB),
+    }
+}
+
+/// A missing description skips one adapter. A broken enumeration leaves the full set of candidates unknown.
+fn adapter_heap_mb(mut describe: impl FnMut(u32) -> windows::core::Result<Option<DXGI_ADAPTER_DESC1>>, pinned: Option<&str>) -> Option<u32> {
+    let mut tier = None;
+    for index in 0.. {
+        let desc = match describe(index) {
+            Ok(Some(desc)) => desc,
+            Ok(None) => continue,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => return tier,
+            Err(_) => return None,
+        };
+        if desc.VendorId != NVIDIA || desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            continue;
+        }
+        let Some(candidate) = automatic_heap_mb(desc.DedicatedVideoMemory as u64) else { continue };
+        if let Some(pinned) = pinned {
+            let luid = desc.AdapterLuid;
+            if format!("{:08x}{:08x}", luid.HighPart as u32, luid.LowPart) == pinned {
+                return Some(candidate);
+            }
+            continue;
+        }
+        // Without a pin, device creation can fall back to another adapter. Only use a tier if all NVIDIA candidates agree.
+        if tier.is_some_and(|prior| prior != candidate) {
+            return None;
+        }
+        tier = Some(candidate);
+    }
+    None
+}
+
+fn automatic() -> Option<u32> {
+    let pinned = std::env::var("VODKA_NATIVE_ADAPTER").ok();
+    // SAFETY: these DXGI calls enumerate adapters and read their descriptions before D3D12 device creation.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        adapter_heap_mb(|index| factory.EnumAdapters1(index).map(|adapter| adapter.GetDesc1().ok()), pinned.as_deref())
+    }
+}
+
+/// Applies a minimum heap size.
+fn set(target: HeapTarget) -> Result<(), Refused> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut whole = path.to_str().and_then(text).ok_or("the program's path is too long for the driver")?;
     let name = path.file_name().and_then(|n| n.to_str()).and_then(text).ok_or("the program's name is too long for the driver")?;
@@ -178,7 +270,7 @@ fn set() -> Result<(u32, u32), Refused> {
         let close: unsafe extern "C" fn(Handle) -> i32 = driver.get(0xdad9_cff8)?;
         let mut all: Handle = std::ptr::null_mut();
         good(open(&mut all), "NvAPI_DRS_CreateSession")?;
-        let done = in_session(&driver, all, &mut whole, name);
+        let done = in_session(&driver, all, &mut whole, name, target);
         close(all);
         done
     }
@@ -186,7 +278,7 @@ fn set() -> Result<(u32, u32), Refused> {
 
 /// # Safety
 /// `all` is an open session.
-unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text) -> Result<(u32, u32), Refused> {
+unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text, target: HeapTarget) -> Result<(), Refused> {
     // SAFETY: as in `set`.
     unsafe {
         let load: unsafe extern "C" fn(Handle) -> i32 = driver.get(0x375d_bd6b)?;
@@ -201,6 +293,10 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text)
         let mut profile: Handle = std::ptr::null_mut();
         let found = find(all, whole.as_mut_ptr(), &mut profile, &mut *empty::<Program>());
         let new = found == NO_SUCH_PROGRAM;
+        if new && target.after(0, false) == 0 {
+            tracing::info!("PC renderer: NVIDIA shader heap, NO_SUCH_PROGRAM, assuming the {DEFAULT_HEAP_MB} MiB default. No profile queried or saved");
+            return Ok(());
+        }
         if new {
             let mut ours = text(PROFILE).ok_or("a name")?;
             let there = by_name(all, ours.as_mut_ptr(), &mut profile);
@@ -218,24 +314,40 @@ unsafe fn in_session(driver: &Driver, all: Handle, whole: &mut Text, name: Text)
             good(found, "NvAPI_DRS_FindApplicationByName")?;
         }
         let mut setting = empty::<Setting>();
-        let before = match read(all, profile, SETTING, &mut *setting) {
-            NO_SUCH_SETTING => 0,
+        let (before, user_setting) = match read(all, profile, SETTING, &mut *setting) {
+            NO_SUCH_SETTING => {
+                tracing::info!("PC renderer: NVIDIA shader heap was unset in the queried profile, default {DEFAULT_HEAP_MB} MiB");
+                (0, false)
+            }
             answer => {
                 good(answer, "NvAPI_DRS_GetSetting")?;
-                setting.value[0]
+                tracing::info!("PC renderer: NVIDIA shader heap queried before the request: {} bytes ({} MiB effective)", setting.value[0], effective_heap(setting.value[0]) / MIB);
+                (setting.value[0], setting.predefined_now == 0)
             }
         };
-        let now = before.max(ENOUGH);
-        if now != before {
+        crate::session::room_for_programs(before);
+        persist_heap(before, target.after(before, user_setting), new, |now| {
             let mut setting = empty::<Setting>();
             (setting.id, setting.value[0]) = (SETTING, now);
-            good(write(all, profile, &mut *setting), "NvAPI_DRS_SetSetting")?;
-        }
-        if new || now != before {
-            good(save(all), "NvAPI_DRS_SaveSettings")?;
-        }
-        Ok((before, now))
+            good(write(all, profile, &mut *setting), "NvAPI_DRS_SetSetting")
+        }, || good(save(all), "NvAPI_DRS_SaveSettings"))
     }
+}
+
+fn persist_heap(
+    before: u32, now: u32, new_program: bool,
+    write: impl FnOnce(u32) -> Result<(), Refused>, save: impl FnOnce() -> Result<(), Refused>,
+) -> Result<(), Refused> {
+    if now != before {
+        write(now)?;
+    }
+    if new_program || now != before {
+        save()?;
+        tracing::info!("PC renderer: saved NVIDIA shader heap {} MiB, effective by the next start", effective_heap(now) / MIB);
+    } else {
+        tracing::info!("PC renderer: NVIDIA shader heap unchanged at {} MiB, nothing saved", effective_heap(now) / MIB);
+    }
+    Ok(())
 }
 
 /// Before the device is made: the setting is there from here on. If it cannot be, the game runs all the same, and the log says what to do. (Test
@@ -244,18 +356,45 @@ pub(super) fn ask_for_room() {
     if cfg!(test) {
         return;
     }
-    let there = set();
-    if let Ok((before, _)) = &there {
-        crate::session::room_for_programs(*before);
-    }
-    match there {
-        Ok((before, now)) if before == now => tracing::info!("PC renderer: the driver keeps {} MiB for this program's programs", now >> 20),
-        Ok((before, now)) => {
-            tracing::info!("PC renderer: the driver is to keep {} MiB for this program's programs ({} MiB before); from the next start on for certain", now >> 20, before >> 20);
+    request_heap(std::env::var(HEAP_OVERRIDE), automatic, apply_heap);
+}
+
+fn request_heap(value: Result<String, VarError>, automatic: impl FnOnce() -> Option<u32>, apply: impl FnOnce(HeapTarget)) {
+    let target = match value {
+        Err(VarError::NotPresent) => {
+            let Some(mb) = automatic() else {
+                tracing::warn!("PC renderer: NVIDIA shader heap tier unknown or ambiguous. Leaving the NVIDIA profile unchanged");
+                return;
+            };
+            tracing::info!("PC renderer: detected NVIDIA shader heap tier {mb} MiB");
+            HeapTarget::Automatic(mb)
         }
+        Ok(raw) => {
+            let Some(mb) = heap_override(&raw) else {
+                tracing::warn!("PC renderer: invalid {HEAP_OVERRIDE}, expected 512, 768 or 1024. Leaving the NVIDIA profile unchanged");
+                return;
+            };
+            HeapTarget::Override(mb)
+        }
+        Err(VarError::NotUnicode(_)) => {
+            tracing::warn!("PC renderer: {HEAP_OVERRIDE} is not Unicode. Leaving the NVIDIA profile unchanged");
+            return;
+        }
+    };
+    apply(target);
+}
+
+fn apply_heap(target: HeapTarget) {
+    let source = match target {
+        HeapTarget::Automatic(_) => "automatic",
+        HeapTarget::Override(_) => HEAP_OVERRIDE,
+    };
+    tracing::info!("PC renderer: requested NVIDIA shader heap minimum {} MiB ({source})", target.minimum_bytes() / MIB);
+    match set(target) {
+        Ok(()) => {}
         Err(Refused(why, ADMINISTRATORS_ONLY)) => tracing::warn!(
             "PC renderer: the driver should keep more room for this program's programs, and only an administrator may say so ({why}): start it as administrator once, or put \
-             {ENOUGH:#010x} into setting {SETTING:#010x} of its profile"
+             {:#010x} into setting {SETTING:#010x} of its profile", target.minimum_bytes()
         ),
         Err(Refused(why, _)) => tracing::warn!("PC renderer: the driver could not be asked to keep more room for this program's programs: {why}"),
     }
@@ -264,6 +403,152 @@ pub(super) fn ask_for_room() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::LUID;
+
+    #[test]
+    fn the_automatic_heap_uses_the_exact_dedicated_memory_boundaries() {
+        let mib = u64::from(MIB);
+        assert_eq!(automatic_heap_mb(0), None);
+        assert_eq!(automatic_heap_mb(4608 * mib), Some(512));
+        assert_eq!(automatic_heap_mb(4608 * mib + 1), Some(768));
+        assert_eq!(automatic_heap_mb(6656 * mib), Some(768));
+        assert_eq!(automatic_heap_mb(6656 * mib + 1), Some(1024));
+    }
+
+    fn adapter(id: u32, memory_mb: usize) -> DXGI_ADAPTER_DESC1 {
+        DXGI_ADAPTER_DESC1 {
+            VendorId: NVIDIA, AdapterLuid: LUID { HighPart: 0, LowPart: id }, DedicatedVideoMemory: memory_mb * MIB as usize,
+            ..Default::default()
+        }
+    }
+
+    // None stands for a failed GetDesc1. Only the end of the list yields DXGI_ERROR_NOT_FOUND.
+    fn mock_dxgi(adapters: &[Option<DXGI_ADAPTER_DESC1>], pinned: Option<&str>) -> Option<u32> {
+        adapter_heap_mb(|index| adapters.get(index as usize).copied().ok_or_else(|| DXGI_ERROR_NOT_FOUND.into()), pinned)
+    }
+
+    #[test]
+    fn the_adapter_tier_follows_the_pin_or_a_common_nvidia_tier() {
+        let small = Some(adapter(1, 4096));
+        let medium = Some(adapter(2, 6144));
+        let other = Some(DXGI_ADAPTER_DESC1 { VendorId: 0x1002, ..adapter(3, 8192) });
+        let software = Some(DXGI_ADAPTER_DESC1 { Flags: DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, ..adapter(4, 8192) });
+        assert_eq!(mock_dxgi(&[other, small, software], None), Some(512));
+        assert_eq!(mock_dxgi(&[small, Some(adapter(5, 4096))], None), Some(512));
+        assert_eq!(mock_dxgi(&[small, medium], None), None);
+        assert_eq!(mock_dxgi(&[medium, small], None), None);
+        assert_eq!(mock_dxgi(&[small, medium], Some("0000000000000001")), Some(512));
+        assert_eq!(mock_dxgi(&[small, medium], Some("0000000000000002")), Some(768));
+        assert_eq!(mock_dxgi(&[small, other], Some("0000000000000003")), None);
+        assert_eq!(mock_dxgi(&[small], Some("0000000000000004")), None);
+    }
+
+    #[test]
+    fn an_unreadable_description_does_not_discard_a_known_tier() {
+        let medium = Some(adapter(2, 6144));
+        assert_eq!(mock_dxgi(&[None, medium, None], None), Some(768));
+        assert_eq!(mock_dxgi(&[None, medium], Some("0000000000000002")), Some(768));
+        assert_eq!(mock_dxgi(&[Some(adapter(1, 0)), medium], Some("0000000000000001")), None);
+        assert_eq!(mock_dxgi(&[Some(adapter(1, 4096)), None, medium], None), None);
+        let incomplete = adapter_heap_mb(|index| {
+            if index == 0 { Ok(medium) } else { Err(windows::Win32::Foundation::E_FAIL.into()) }
+        }, None);
+        assert_eq!(incomplete, None);
+    }
+
+    #[derive(Default)]
+    struct MockProfile {
+        bytes: u32,
+        set_calls: usize,
+        save_calls: usize,
+    }
+
+    impl MockProfile {
+        fn launch(&mut self, adapters: &[Option<DXGI_ADAPTER_DESC1>], pinned: Option<&str>) -> Option<u32> {
+            let mut requested = None;
+            request_heap(Err(VarError::NotPresent), || mock_dxgi(adapters, pinned), |target| {
+                requested = Some(target.minimum_bytes() / MIB);
+                let now = target.after(self.bytes, self.bytes != 0);
+                let result = persist_heap(self.bytes, now, false, |bytes| {
+                    self.set_calls += 1;
+                    self.bytes = bytes;
+                    Ok(())
+                }, || {
+                    self.save_calls += 1;
+                    Ok(())
+                });
+                assert!(result.is_ok());
+            });
+            requested
+        }
+    }
+
+    #[test]
+    fn unknown_or_ambiguous_memory_never_writes_the_profile() {
+        let mut profile = MockProfile::default();
+        let small = Some(adapter(1, 4096));
+        let medium = Some(adapter(2, 6144));
+        assert_eq!(profile.launch(&[], None), None);
+        assert_eq!(profile.launch(&[None], None), None);
+        assert_eq!(profile.launch(&[Some(adapter(1, 0))], None), None);
+        assert_eq!(profile.launch(&[small, medium], None), None);
+        assert_eq!((profile.bytes, profile.set_calls, profile.save_calls), (0, 0, 0));
+        assert_eq!(profile.launch(&[small, medium], Some("0000000000000002")), Some(768));
+        assert_eq!((profile.bytes, profile.set_calls, profile.save_calls), (768 * MIB, 1, 1));
+    }
+
+    #[test]
+    fn a_missing_reading_between_launches_does_not_raise_the_saved_minimum() {
+        let mut profile = MockProfile::default();
+        let medium = Some(adapter(2, 6144));
+        for (description, expected) in [(medium, Some(768)), (None, None), (medium, Some(768))] {
+            assert_eq!(profile.launch(&[description], None), expected);
+            assert_eq!((profile.bytes, profile.set_calls, profile.save_calls), (768 * MIB, 1, 1));
+        }
+    }
+
+    #[test]
+    fn the_override_accepts_only_supported_heap_sizes() {
+        assert_eq!(["512", " 768 ", "1024"].map(heap_override), [Some(512), Some(768), Some(1024)]);
+        for invalid in ["", "0", "auto", "511", "513", "2048", "512 MiB", "-512"] {
+            assert_eq!(heap_override(invalid), None, "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_override_skips_adapter_selection_and_profile_writes() {
+        use std::os::windows::ffi::OsStringExt;
+        let non_unicode = std::ffi::OsString::from_wide(&[0xd800]);
+        for value in [Ok("768 MiB".into()), Ok(String::new()), Err(VarError::NotUnicode(non_unicode))] {
+            request_heap(value, || panic!("selected an automatic tier"), |_| panic!("attempted to update the profile"));
+        }
+    }
+
+    #[test]
+    fn only_an_absent_override_selects_the_automatic_tier() {
+        let mut applied = None;
+        request_heap(Err(VarError::NotPresent), || Some(768), |target| applied = Some(target));
+        assert!(matches!(applied, Some(HeapTarget::Automatic(768))));
+        request_heap(Ok("512".into()), || panic!("ignored the override"), |target| applied = Some(target));
+        assert!(matches!(applied, Some(HeapTarget::Override(512))));
+    }
+
+    #[test]
+    fn the_heap_minimum_preserves_defaults_and_user_choices_when_sufficient() {
+        let mib = |mb| mb * MIB;
+        assert_eq!(HeapTarget::Automatic(512).after(0, false), 0);
+        assert_eq!(HeapTarget::Override(512).after(0, false), 0);
+        assert_eq!(effective_heap(0), mib(512));
+        assert_eq!(HeapTarget::Automatic(768).after(0, false), mib(768));
+        assert_eq!(HeapTarget::Automatic(768).after(mib(512), false), mib(768));
+        assert_eq!(HeapTarget::Automatic(768).after(mib(512), true), mib(512));
+        assert_eq!(HeapTarget::Automatic(768).after(mib(768), true), mib(768));
+        assert_eq!(HeapTarget::Override(768).after(mib(512), true), mib(768));
+        assert_eq!(HeapTarget::Automatic(1024).after(mib(768), true), mib(1024));
+        assert_eq!(HeapTarget::Override(1024).after(mib(768), true), mib(1024));
+        assert_eq!(HeapTarget::Override(512).after(mib(768), true), mib(768));
+        assert_eq!(HeapTarget::Automatic(1024).after(mib(2048), false), mib(2048));
+    }
 
     #[test]
     fn the_drivers_structures_say_their_size_and_names_end() {

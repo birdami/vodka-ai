@@ -52,6 +52,30 @@ impl Shots for Never {
     }
 }
 
+#[test]
+fn scene_rows_skip_padding_and_keep_the_colour_order() {
+    let mut shot = Shot {
+        size: [1, 2],
+        pitch: 8,
+        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        rows: vec![1, 2, 3, 90, 77, 77, 77, 77, 4, 5, 6, 0],
+        white: 0.0,
+    };
+    assert_eq!(scene_rgb(&shot).unwrap(), [3, 2, 1, 6, 5, 4]);
+    shot.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    assert_eq!(scene_rgb(&shot).unwrap(), [1, 2, 3, 4, 5, 6]);
+    shot.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    shot.rows[..4].copy_from_slice(&1023_u32.to_le_bytes());
+    shot.rows[8..].copy_from_slice(&(1023_u32 << 20).to_le_bytes());
+    assert_eq!(scene_rgb(&shot).unwrap(), [255, 0, 0, 0, 0, 255]);
+    shot.white = 203.0;
+    let rows = plain(&shot).unwrap();
+    assert_eq!(scene_rgb(&shot).unwrap(), [&rows[..3], &rows[8..11]].concat());
+    shot.format = DXGI_FORMAT_UNKNOWN;
+    shot.pitch = 0;
+    assert!(scene_rgb(&shot).is_err());
+}
+
 fn hidden([width, height]: [u32; 2]) -> Option<usize> {
     // SAFETY: a plain creation, with a class of the system's.
     unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, width as i32, height as i32, None, None, None, None) }
@@ -207,6 +231,55 @@ fn the_window_shows_the_picture_and_the_interface_over_it() {
     assert!(line.contains("nothing was drawn into its picture\": 1"), "{line}");
     let said = gpu.complaints();
     assert!(said.is_empty(), "{}", said.join(" | "));
+}
+
+#[test]
+fn panel_recording_can_be_abandoned_without_losing_an_older_reader() {
+    let mut usage = SheetUse::default();
+    for _ in 0..100 {
+        usage.record(1);
+        assert_eq!(usage.until, 1);
+        usage.cancel_after(0);
+        assert_eq!(usage.until, 0);
+    }
+    usage.record(5);
+    usage.record(7);
+    usage.record(7);
+    usage.cancel_after(6);
+    assert_eq!(usage.until, 5);
+}
+
+#[test]
+fn panel_submission_survives_a_later_error_without_holding_unused_sheets() {
+    let mut current = SheetUse::default();
+    let mut idle = SheetUse::default();
+    current.record(1);
+    idle.record(1);
+    current.record(7);
+    for usage in [&mut current, &mut idle] {
+        usage.cancel_after(7);
+    }
+    assert_eq!(current.until, 7);
+    assert_eq!(idle.until, 1);
+}
+
+#[test]
+fn panel_uploads_release_the_source_and_wait_for_the_fence_before_reuse() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(gpu) = Gpu::get() else { return };
+    let mut sheets = Vec::new();
+    let first = Arc::new(panel([0, 0], [8, 8], 1));
+    let source = Arc::downgrade(&first);
+    let address = Sheet::of(&mut sheets, &gpu.device, &first, 0, 5).unwrap();
+    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &first, 0, 5).unwrap(), address);
+    drop(first);
+    assert!(source.upgrade().is_none());
+
+    let second = Arc::new(panel([0, 0], [8, 8], 2));
+    assert_ne!(Sheet::of(&mut sheets, &gpu.device, &second, 4, 6).unwrap(), address);
+    let third = Arc::new(panel([0, 0], [8, 8], 3));
+    assert_eq!(Sheet::of(&mut sheets, &gpu.device, &third, 5, 6).unwrap(), address);
+    assert_eq!(sheets.len(), 2);
 }
 
 #[test]

@@ -106,6 +106,40 @@ const SHADERS: &[(&str, &str, &str)] = &[
     ("wake.hlsl", "wake.dxil", "-T cs_6_0 -E main"),
 ];
 
+/// The programs of `render/by_hand.rs`: the name, its folder in `native/shaders/by_hand`, and what it needs besides [`BY_HAND`].
+const PROGRAMS: &[(&str, &str, &str)] = &[
+    ("2da4beb386509b77.compute", "compute", ""),
+    ("2dc364df5d3278b8.compute", "compute", ""),
+    ("2f03a2df10503cef.compute", "compute", ""),
+    ("34fb51b8a0312e82.compute", "compute", ""),
+    ("39f0e9aeb156a61c.compute", "compute", ""),
+    ("488b12f581b37bfc.compute", "compute", ""),
+    ("4ee6e34d8e008c63.mesh", "mesh", "-Gis"),
+    ("71883e40620a567a.compute", "compute", ""),
+    ("792314eae4f7da77.mesh", "mesh_counted", ""),
+    ("84cab312955c0693.compute", "compute", ""),
+    ("8cb27ccf2d50c606.compute", "compute", ""),
+    ("8f9eb68d0c6dd5cf.compute", "compute", ""),
+    ("93cbd0fbe56c13e3.compute", "compute", ""),
+    ("940c2635dc1312f4.compute", "compute", "-enable-16bit-types"),
+    ("b7a81f5b96f4ca93.mesh", "mesh", ""),
+    ("bad01f53f53248e5.compute", "compute", ""),
+    ("ea2eadde55090b27.mesh", "mesh", ""),
+    ("f0c91b4d2578f5bf.compute", "compute", "-enable-16bit-types"),
+];
+const BY_HAND: &str = "-E main -HV 2021 -O3 -Qstrip_reflect";
+
+fn compile(dxc: &std::ffi::OsStr, options: &str, input: PathBuf, output: PathBuf) {
+    let status = Command::new(dxc)
+        .args(options.split_ascii_whitespace())
+        .arg("-Fo")
+        .arg(&output)
+        .arg(&input)
+        .status()
+        .expect("Install the DirectX Shader Compiler or set DXC to its executable");
+    assert!(status.success(), "DXC failed to compile {} from {}", output.display(), input.display());
+}
+
 fn main() {
     let manifest = "../../../apps/larp/Cargo.toml";
     println!("cargo:rerun-if-changed={manifest}");
@@ -117,6 +151,7 @@ fn main() {
     let dxc = env::var_os("DXC").unwrap_or_else(|| "dxc".into());
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-changed=../../shaders/by_hand");
     println!("cargo:rerun-if-changed=../../../shaders/smooth/b1eb5db361c10621.compute.hlsl");
     println!("cargo:rerun-if-changed=../../../crates/larp-gpu/src/nis");
     println!("cargo:rerun-if-changed=../../../crates/larp-gpu/src/transfer.hlsl");
@@ -129,16 +164,11 @@ fn main() {
         println!("cargo:rerun-if-env-changed=PATH");
     }
     for &(input, output, options) in SHADERS {
-        let status = Command::new(&dxc)
-            .args(options.split_ascii_whitespace())
-            .arg("-Fo")
-            .arg(out.join(output))
-            .arg(PathBuf::from("shaders").join(input))
-            .status()
-            .expect("Install the DirectX Shader Compiler or set DXC to its executable");
-        assert!(
-            status.success(),
-            "DXC failed to compile {output} from {input}"
-        );
+        compile(&dxc, options, PathBuf::from("shaders").join(input), out.join(output));
+    }
+    for &(name, folder, also) in PROGRAMS {
+        let profile = if name.ends_with(".mesh") { "ms_6_6" } else { "cs_6_6" };
+        let input = PathBuf::from("../../shaders/by_hand").join(folder).join(format!("{name}.hlsl"));
+        compile(&dxc, &format!("-T {profile} {BY_HAND} {also}"), input, out.join(format!("{name}.dxil")));
     }
 }

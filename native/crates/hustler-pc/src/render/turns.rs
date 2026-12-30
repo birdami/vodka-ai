@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Or
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::engine::rva;
+use super::{cached::with_lasting_copy, engine::rva};
 
 /// The heaps the processor reads too are the second to the fourth of the engine's six.
 const FIRST: usize = 1;
@@ -24,6 +24,7 @@ const HEAPS: usize = 3;
 type Heaps = [(usize, usize); HEAPS];
 
 /// A frame whose data the card is to have.
+#[derive(Clone, Copy)]
 struct Frame {
     count: u64,
     heaps: Heaps,
@@ -45,6 +46,7 @@ impl Frame {
 
 /// Who copies a stretch of memory (address, bytes), and who tells the card's queue of a count.
 pub(super) trait Card {
+    /// Complete the copy, including any contended blocks, before returning. Called outside the queue lock.
     fn copy(&self, at: usize, bytes: usize);
     fn told(&self, count: u64);
 }
@@ -134,25 +136,44 @@ impl Turns {
     /// # Safety
     /// As [`Self::now`].
     unsafe fn next(&self, card: &impl Card) -> bool {
-        // SAFETY: the caller's; two more variables of the engine's, set once: the pools of lasting data and their bytes.
-        let (now, lasting) = unsafe { (self.now(), crate::title::get::<[usize; 2]>(self.base + rva::LASTING)) };
-        let (count, heaps, since) = {
+        // SAFETY: the caller's.
+        let now = unsafe { self.now() };
+        let frame = {
             let mut frames = self.frames();
-            let Some(f) = frames.iter_mut().find(|f| !f.taken) else { return false };
-            f.taken = true;
-            f.grows(&now);
-            (f.count, f.heaps, f.since)
+            Self::take_frame(&mut frames, &now)
         };
+        let Some(frame) = frame else { return false };
+        // SAFETY: the caller's.
+        unsafe { self.copy_frame(card, frame) };
+        true
+    }
+
+    fn take_frame(frames: &mut VecDeque<Frame>, now: &Heaps) -> Option<Frame> {
+        let frame = frames.iter_mut().find(|f| !f.taken)?;
+        frame.taken = true;
+        frame.grows(now);
+        Some(*frame)
+    }
+
+    /// # Safety
+    /// As [`Self::now`], with a frame claimed under the queue lock.
+    unsafe fn copy_frame(&self, card: &impl Card, frame: Frame) {
+        let Frame { count, heaps, since, .. } = frame;
+        // SAFETY: the caller's; the engine sets the lasting pool's address and length once.
+        let [lasting, len] = unsafe { crate::title::get::<[usize; 2]>(self.base + rva::LASTING) };
         let began = Instant::now();
-        for (at, bytes) in heaps.into_iter().chain([(lasting[0], lasting[1])]) {
+        for (at, bytes) in heaps {
             card.copy(at, bytes);
         }
+        with_lasting_copy(lasting, len, || card.copy(lasting, len));
         self.went.fetch_add(1, Relaxed);
         self.before.fetch_add((began - since).as_nanos() as u64, Relaxed);
         self.copying.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
         self.longest.fetch_max(since.elapsed().as_nanos() as u64, Relaxed);
         let mut frames = self.frames();
-        frames.iter_mut().filter(|f| f.count == count).for_each(|f| f.over = true);
+        if let Some(frame) = frames.iter_mut().find(|f| f.count == count) {
+            frame.over = true;
+        }
         let mut last = None;
         while frames.front().is_some_and(|f| f.over) {
             last = frames.pop_front().map(|f| f.count);
@@ -163,7 +184,6 @@ impl Turns {
         }
         drop(frames);
         self.ended.notify_all();
-        true
     }
 
     /// The heaps are about to turn: no more is added to what they have.
@@ -174,8 +194,15 @@ impl Turns {
         // SAFETY: the caller's.
         let now = unsafe { self.now() };
         let mut frames = self.frames();
-        self.late.fetch_add(frames.iter().filter(|f| !f.over).count() as u64, Relaxed);
-        frames.iter_mut().filter(|f| !f.taken).for_each(|f| f.grows(&now));
+        let mut late = 0;
+        for frame in frames.iter_mut() {
+            late += u64::from(!frame.over);
+            if !frame.taken {
+                frame.grows(&now);
+            }
+        }
+        drop(frames);
+        self.late.fetch_add(late, Relaxed);
     }
 
     /// The heaps have turned, and nobody writes to them yet: whatever is still to be copied from there is, before this returns.
@@ -188,15 +215,15 @@ impl Turns {
         let there = |f: &Frame| !f.over && f.heaps.iter().zip(&now).any(|(mine, now)| mine.0 == now.0);
         let mut since = None;
         loop {
-            let frames = self.frames();
+            let mut frames = self.frames();
             if !frames.iter().any(there) {
                 break;
             }
             since.get_or_insert_with(Instant::now);
-            if frames.iter().any(|f| !f.taken) {
+            if let Some(frame) = Self::take_frame(&mut frames, &now) {
                 drop(frames);
                 // SAFETY: the caller's.
-                unsafe { self.next(card) };
+                unsafe { self.copy_frame(card, frame) };
             } else {
                 // (The time is only for a thread that was lost on the way: it is looked again.)
                 drop(self.ended.wait_timeout(frames, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()));
@@ -224,7 +251,7 @@ impl Turns {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::mpsc;
 
@@ -244,6 +271,8 @@ mod tests {
 
     impl Card for Seen {
         fn copy(&self, at: usize, bytes: usize) {
+            // Both normal jobs and turns that claim a late frame must mark only the lasting pool.
+            assert_eq!(super::super::cached::is_lasting_copy(at, bytes), (at, bytes) == LASTING);
             let wait = self.wait.lock().unwrap().take_if(|w| w.0 == at);
             if let Some((_, wait)) = wait {
                 wait.recv().unwrap();
@@ -267,6 +296,37 @@ mod tests {
     }
 
     const LASTING: (usize, usize) = (0x9000, 0x999);
+
+    /// Exercise the real publication boundary with a synthetic lasting pool.
+    pub(in super::super) fn publish_once(copy: impl Fn(), told: impl Fn()) {
+        struct Probe<'a> {
+            turns: &'a Turns,
+            copy: &'a dyn Fn(),
+            told: &'a dyn Fn(),
+        }
+
+        impl Card for Probe<'_> {
+            fn copy(&self, at: usize, bytes: usize) {
+                if (at, bytes) == LASTING {
+                    assert!(self.turns.frames.try_lock().is_ok(), "the frame queue must be free while copying");
+                    (self.copy)();
+                }
+            }
+
+            fn told(&self, count: u64) {
+                assert_eq!(count, 1);
+                (self.told)();
+            }
+        }
+
+        let e = Engine::new();
+        let probe = Probe { turns: &e.turns, copy: &copy, told: &told };
+        // SAFETY: the synthetic engine owns all the variables read by this job.
+        unsafe {
+            e.turns.counts();
+            assert!(e.turns.job(&probe));
+        }
+    }
 
     impl Engine {
         /// All the variables lie within what is between the count and the heaps.

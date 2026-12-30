@@ -34,14 +34,156 @@ impl Picture {
     }
 }
 
+/// A panel in upload order, with premultiplied blue, green, red and alpha bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BgraPicture {
+    pub size: [u32; 2],
+    pub texels: Vec<u32>,
+}
+
+impl From<Picture> for BgraPicture {
+    fn from(picture: Picture) -> Self {
+        let size = [picture.width, picture.height];
+        let texels = picture.pixels.into_iter().zip(picture.alpha).map(|(rgb, a)| bgra(rgb, a)).collect();
+        Self { size, texels }
+    }
+}
+
+/// Separate premultiplied RGB and alpha planes, the default canvas storage.
+pub struct Planes {
+    rgb: Vec<[u8; 3]>,
+    alpha: Vec<u8>,
+}
+
+pub(crate) struct Bgra(Vec<u32>);
+
+#[inline]
+fn mix(pixel: &mut [u8; 3], alpha: &mut u8, colour: Rgb, target: u8, cover: f32) {
+    *pixel = Rgb(*pixel).mix(colour, cover).0;
+    *alpha = (f32::from(*alpha) + (f32::from(target) - f32::from(*alpha)) * cover).round() as u8;
+}
+
+fn bgra([r, g, b]: [u8; 3], a: u8) -> u32 {
+    u32::from_le_bytes([b, g, r, a])
+}
+
+mod sealed {
+    use super::*;
+
+    pub trait Pixels {
+        fn new(n: usize, colour: [u8; 3], alpha: u8) -> Self;
+        fn fill(&mut self, span: Range<usize>, colour: Rgb, alpha: u8);
+        fn set(&mut self, i: usize, colour: Rgb, alpha: u8);
+        fn blend_span(&mut self, span: Range<usize>, colour: Rgb, alpha: u8, cover: f32) {
+            for i in span {
+                self.paint(i, colour, alpha, cover);
+            }
+        }
+        fn apply(&mut self, i: usize, f: impl FnOnce(&mut [u8; 3], &mut u8));
+        fn back(&mut self, i: usize, target: u8);
+
+        // Coverage interpolates between two premultiplied pixels. A surface
+        // replaces the background at the same opacity, so cards never stack up
+        // to an opaque fill. Ink and controls use a target alpha of 255.
+        #[inline]
+        fn paint(&mut self, i: usize, colour: Rgb, target: u8, cover: f32) {
+            if cover >= 1.0 {
+                self.set(i, colour, target);
+            } else if cover > 0.0 {
+                self.apply(i, |p, a| mix(p, a, colour, target, cover));
+            }
+        }
+    }
+}
+
+pub(crate) use sealed::Pixels;
+
+#[inline]
+fn raised(rgb: [u8; 3], alpha: u8, target: u8) -> [u8; 3] {
+    let old = u16::from(alpha);
+    rgb.map(|v| ((u16::from(v) * u16::from(target) + old / 2) / old) as u8)
+}
+
+impl Pixels for Planes {
+    fn new(n: usize, colour: [u8; 3], alpha: u8) -> Self {
+        Self { rgb: vec![colour; n], alpha: vec![alpha; n] }
+    }
+
+    #[inline]
+    fn fill(&mut self, span: Range<usize>, colour: Rgb, alpha: u8) {
+        let (blocks, rest) = self.rgb[span.clone()].as_chunks_mut::<16>();
+        blocks.fill([colour.0; 16]);
+        rest.fill(colour.0);
+        self.alpha[span].fill(alpha);
+    }
+
+    fn blend_span(&mut self, span: Range<usize>, colour: Rgb, alpha: u8, cover: f32) {
+        for (p, a) in self.rgb[span.clone()].iter_mut().zip(&mut self.alpha[span]) {
+            mix(p, a, colour, alpha, cover);
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, colour: Rgb, alpha: u8) {
+        self.rgb[i] = colour.0;
+        self.alpha[i] = alpha;
+    }
+
+    #[inline]
+    fn apply(&mut self, i: usize, f: impl FnOnce(&mut [u8; 3], &mut u8)) {
+        f(&mut self.rgb[i], &mut self.alpha[i]);
+    }
+
+    #[inline]
+    fn back(&mut self, i: usize, target: u8) {
+        if self.alpha[i] < target {
+            self.rgb[i] = raised(self.rgb[i], self.alpha[i], target);
+            self.alpha[i] = target;
+        }
+    }
+}
+
+impl Pixels for Bgra {
+    fn new(n: usize, colour: [u8; 3], alpha: u8) -> Self {
+        Self(vec![bgra(colour, alpha); n])
+    }
+
+    #[inline]
+    fn fill(&mut self, span: Range<usize>, colour: Rgb, alpha: u8) {
+        self.0[span].fill(bgra(colour.0, alpha));
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, colour: Rgb, alpha: u8) {
+        self.0[i] = bgra(colour.0, alpha);
+    }
+
+    #[inline]
+    fn apply(&mut self, i: usize, f: impl FnOnce(&mut [u8; 3], &mut u8)) {
+        let p = &mut self.0[i];
+        let [b, g, r, mut a] = p.to_le_bytes();
+        let mut rgb = [r, g, b];
+        f(&mut rgb, &mut a);
+        *p = bgra(rgb, a);
+    }
+
+    #[inline]
+    fn back(&mut self, i: usize, target: u8) {
+        let p = &mut self.0[i];
+        let [b, g, r, a] = p.to_le_bytes();
+        if a < target {
+            *p = bgra(raised([r, g, b], a, target), target);
+        }
+    }
+}
+
 /// Draws in design units onto pixels `scale` times as fine. Edges are
 /// smoothed by how much of a pixel they cover.
-pub struct Canvas {
+pub struct Canvas<P = Planes> {
     scale: f32,
     width: u32,
     height: u32,
-    pixels: Vec<[u8; 3]>,
-    alpha: Vec<u8>,
+    pixels: P,
     opacity: u8,
     columns: Range<i32>,
     rows: Range<i32>,
@@ -51,35 +193,23 @@ fn premultiply(colour: Rgb, alpha: u8) -> [u8; 3] {
     colour.0.map(|v| ((u16::from(v) * u16::from(alpha) + 127) / 255) as u8)
 }
 
-// Coverage interpolates between two premultiplied pixels. A surface
-// replaces the background at the same opacity, so cards never stack up
-// to an opaque fill. Ink and controls use a target alpha of 255.
-fn paint(pixel: &mut [u8; 3], alpha: &mut u8, colour: Rgb, target: u8, cover: f32) {
-    if cover >= 1.0 {
-        *pixel = colour.0;
-        *alpha = target;
-    } else if cover > 0.0 {
-        *pixel = Rgb(*pixel).mix(colour, cover).0;
-        *alpha = (f32::from(*alpha) + (f32::from(target) - f32::from(*alpha)) * cover).round() as u8;
-    }
-}
-
 fn overlap(start: f32, end: f32, pixel: f32) -> f32 {
     (end.min(pixel + 1.0) - start.max(pixel)).max(0.0)
 }
 
-fn paint_row(pixels: &mut [[u8; 3]], alpha: &mut [u8], colour: Rgb, coverage: &[f32]) {
+fn paint_row(pixels: &mut impl Pixels, offset: usize, colour: Rgb, coverage: &[f32]) {
     let mut x = 0;
-    while x < pixels.len() {
+    while x < coverage.len() {
         if coverage[x] >= 1.0 {
             let start = x;
-            while x < pixels.len() && coverage[x] >= 1.0 {
+            while x < coverage.len() && coverage[x] >= 1.0 {
                 x += 1;
             }
-            pixels[start..x].fill(colour.0);
-            alpha[start..x].fill(255);
+            pixels.fill(offset + start..offset + x, colour, 255);
         } else {
-            paint(&mut pixels[x], &mut alpha[x], colour, 255, coverage[x]);
+            if coverage[x] > 0.0 {
+                pixels.paint(offset + x, colour, 255, coverage[x]);
+            }
             x += 1;
         }
     }
@@ -91,6 +221,24 @@ impl Canvas {
     }
 
     pub fn panel(size: Size, scale: f32, background: Rgb, percent: u32) -> Self {
+        Self::raster(size, scale, background, percent)
+    }
+
+    pub fn finish(mut self, corner: f32) -> Picture {
+        let corner = self.mask_corners(corner);
+        Picture { width: self.width, height: self.height, pixels: self.pixels.rgb, alpha: self.pixels.alpha, corner }
+    }
+}
+
+impl Canvas<Bgra> {
+    pub(crate) fn finish_bgra(mut self, corner: f32) -> BgraPicture {
+        self.mask_corners(corner);
+        BgraPicture { size: [self.width, self.height], texels: self.pixels.0 }
+    }
+}
+
+impl<P: Pixels> Canvas<P> {
+    pub(crate) fn raster(size: Size, scale: f32, background: Rgb, percent: u32) -> Self {
         let opacity = ((percent.clamp(40, 100) * 255 + 50) / 100) as u8;
         let valid = scale.is_finite() && scale > 0.0 && size.width > 0.0 && size.height > 0.0;
         let width = (size.width * scale).round().max(1.0) as u32;
@@ -102,8 +250,7 @@ impl Canvas {
             scale: if valid { scale } else { 1.0 },
             width,
             height,
-            pixels: vec![premultiply(background, opacity); width as usize * height as usize],
-            alpha: vec![opacity; width as usize * height as usize],
+            pixels: P::new(width as usize * height as usize, premultiply(background, opacity), opacity),
             opacity,
             columns: 0..if valid { width as i32 } else { 0 },
             rows: 0..if valid { height as i32 } else { 0 },
@@ -121,10 +268,15 @@ impl Canvas {
     }
 
     /// Lays `colour` over a pixel by `cover` (0 to 1), inside the clip.
+    #[inline]
     pub(crate) fn blend(&mut self, x: i32, y: i32, colour: Rgb, cover: f32) {
         if self.columns.contains(&x) && self.rows.contains(&y) && cover.is_finite() {
             let i = y as usize * self.width as usize + x as usize;
-            paint(&mut self.pixels[i], &mut self.alpha[i], colour, 255, cover);
+            if self.opacity == 255 && cover > 0.0 && cover < 1.0 {
+                self.pixels.apply(i, |pixel, _| *pixel = Rgb(*pixel).mix(colour, cover).0);
+            } else {
+                self.pixels.paint(i, colour, 255, cover);
+            }
         }
     }
 
@@ -132,6 +284,7 @@ impl Canvas {
     /// behind glyph edges. A fractional outer ring follows panel zoom.
     /// Raising alpha without changing straight RGB protects both dark ink
     /// on Paper and light ink on dark panels over a contrasting scene.
+    #[inline]
     pub(crate) fn back_glyph(&mut self, x: i32, y: i32, coverage: u8) {
         let radius = self.scale.clamp(1.0, 4.0);
         let reach = radius.ceil() as i32;
@@ -147,14 +300,7 @@ impl Canvas {
                 let edge = row.abs_diff(y) == reach as u32 || col.abs_diff(x) == reach as u32;
                 let target = if edge { outer } else { inner };
                 let i = row as usize * self.width as usize + col as usize;
-                let old = self.alpha[i];
-                if old < target {
-                    let old = u16::from(old);
-                    self.pixels[i] = self.pixels[i].map(|v| {
-                        ((u16::from(v) * u16::from(target) + old / 2) / old) as u8
-                    });
-                    self.alpha[i] = target;
-                }
+                self.pixels.back(i, target);
             }
         }
     }
@@ -253,8 +399,6 @@ impl Canvas {
                 top.mix(bottom, ((py + 0.5 - t) / (b - t)).clamp(0.0, 1.0))
             };
             let row = y as usize * self.width as usize;
-            let pixels = &mut self.pixels[row..row + self.width as usize];
-            let alphas = &mut self.alpha[row..row + self.width as usize];
             let outer = overlap(t, b, py);
             let inner = if hollow { overlap(t + stroke, b - stroke, py) } else { 0.0 };
             let dy = (t + radius - py - 0.5).max(py + 0.5 - (b - radius));
@@ -272,14 +416,13 @@ impl Canvas {
             };
             let a = ((left + side).ceil() as i32).clamp(start, end);
             let z = ((right - side).floor() as i32).clamp(a, end);
-            let middle = &mut pixels[a as usize..z as usize];
-            if outer - inner >= 1.0 {
-                middle.fill(colour.0);
-                alphas[a as usize..z as usize].fill(alpha);
+            let middle = row + a as usize..row + z as usize;
+            if middle.len() == 1 {
+                self.pixels.paint(middle.start, colour, alpha, outer - inner);
+            } else if outer - inner >= 1.0 {
+                self.pixels.fill(middle, colour, alpha);
             } else if outer > inner {
-                for (pixel, a) in middle.iter_mut().zip(&mut alphas[a as usize..z as usize]) {
-                    paint(pixel, a, colour, alpha, outer - inner);
-                }
+                self.pixels.blend_span(middle, colour, alpha, outer - inner);
             }
             for x in (start..a).chain(z..end) {
                 let px = x as f32;
@@ -294,7 +437,7 @@ impl Canvas {
                 let hole = if hollow { coverage(stroke, inner) } else { 0.0 };
                 // finish applies the outer coverage exactly once.
                 let edge = if panel { 1.0 } else { coverage(0.0, outer) };
-                paint(&mut pixels[x as usize], &mut alphas[x as usize], colour, alpha, edge - hole);
+                self.pixels.paint(row + x as usize, colour, alpha, edge - hole);
             }
         }
     }
@@ -414,8 +557,7 @@ impl Canvas {
             row.fill(0.0);
             raster(&path, y as f32, &mut row);
             let offset = y as usize * self.width as usize + left as usize;
-            let span = offset..offset + row.len();
-            paint_row(&mut self.pixels[span.clone()], &mut self.alpha[span], colour, &row);
+            paint_row(&mut self.pixels, offset, colour, &row);
         }
     }
 
@@ -432,7 +574,7 @@ impl Canvas {
         }
     }
 
-    pub fn finish(mut self, corner: f32) -> Picture {
+    fn mask_corners(&mut self, corner: f32) -> u32 {
         let corner = self.corner(corner);
         for y in 0..corner {
             for x in 0..corner {
@@ -446,19 +588,15 @@ impl Canvas {
                     for col in [x, self.width - 1 - x] {
                         let i = (row * self.width + col) as usize;
                         let mask = |v| (f32::from(v) * cover.max(0.0)).round() as u8;
-                        self.pixels[i] = self.pixels[i].map(mask);
-                        self.alpha[i] = mask(self.alpha[i]);
+                        self.pixels.apply(i, |p, a| {
+                            *p = p.map(mask);
+                            *a = mask(*a);
+                        });
                     }
                 }
             }
         }
-        Picture {
-            corner,
-            alpha: self.alpha,
-            width: self.width,
-            height: self.height,
-            pixels: self.pixels,
-        }
+        corner
     }
 }
 
@@ -481,6 +619,7 @@ mod tests {
                 let mut c = Canvas::panel(Size::new(20.0, 20.0), scale, bg, 40);
                 c.back_glyph(8, 8, 255);
                 c.back_glyph(8, 8, 128);
+                let c = c.finish(0.0);
                 let at = |x, y| y * c.width as usize + x;
                 for (dx, alpha) in [(0, 255), (1, 255), (2, second), (3, 102)] {
                     for i in [at(8 + dx, 8), at(8, 8 - dx)] {
@@ -497,7 +636,7 @@ mod tests {
         let check = |area: f32, draw: fn(&mut Canvas)| {
             let mut c = canvas(1.0);
             draw(&mut c);
-            let sum = c.pixels.iter().map(|p| p[0] as f32).sum::<f32>() / 255.0;
+            let sum = c.finish(0.0).pixels.iter().map(|p| p[0] as f32).sum::<f32>() / 255.0;
             assert!((sum - area).abs() < 1.0, "covered {sum}, expected {area}");
         };
         let rounded = |w: f32, h: f32, r: f32| w * h - (4.0 - PI) * r * r;
@@ -533,7 +672,7 @@ mod tests {
             c.blend(9, 3, red, 1.0);
         });
         c.blend(0, 0, red, 1.0);
-        for (i, pixel) in c.pixels.iter().enumerate() {
+        for (i, pixel) in c.finish(0.0).pixels.iter().enumerate() {
             let (x, y) = (i % 96, i / 96);
             let expected = match (x, y) {
                 (0, 0) | (9, 3) => red,
@@ -573,7 +712,8 @@ mod tests {
         let mut twice = canvas(0.5);
         once.line(&[a, b, d], 1.0, WHITE);
         twice.line(&[a, b, b, d, b, a], 1.0, WHITE);
-        assert_eq!(once.pixels, twice.pixels);
+        let once = once.finish(0.0);
+        assert_eq!(once.pixels, twice.finish(0.0).pixels);
         assert_eq!(once.pixels[5 * 32 + 6][0], 128);
     }
 
@@ -594,6 +734,6 @@ mod tests {
             empty.line(&[p, p], v, WHITE);
             assert_eq!(empty.finish(v).span(u32::MAX), 0..0);
         }
-        assert!(c.pixels.iter().all(|p| *p == BLACK.0));
+        assert!(c.finish(0.0).pixels.iter().all(|p| *p == BLACK.0));
     }
 }

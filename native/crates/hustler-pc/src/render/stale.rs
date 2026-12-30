@@ -303,7 +303,10 @@ impl Textures {
                     state.promote.store(true, Release);
                 }
             } else {
-                tex.idle.last.fetch_max(self.frame.load(Relaxed), Relaxed);
+                let now = self.frame.load(Relaxed);
+                if tex.idle.last.load(Relaxed) < now {
+                    tex.idle.last.fetch_max(now, Relaxed);
+                }
             }
         }
         tex.clone()

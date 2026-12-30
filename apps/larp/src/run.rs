@@ -184,7 +184,16 @@ pub fn run(
         Console::SeriesS => larp_hle::console::Console::SeriesS,
     });
     println!("console        {}", larp_hle::console::current().name());
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    let card_env = std::env::var("LARP_CARD_BUDGET_MB").ok();
+    let pretend_env = std::env::var("LARP_PRETEND_BUDGET_MB").ok();
+    match larp_hle::cardmem::resolve_card_budget_mb(
+        card_budget,
+        card_env.as_deref(),
+        pretend_env.as_deref(),
+    ) {
+        Some((mb, source)) => larp_hle::cardmem::ask_with_source(mb.checked_mul(1 << 20), source),
+        None => larp_hle::cardmem::ask(None),
+    }
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());

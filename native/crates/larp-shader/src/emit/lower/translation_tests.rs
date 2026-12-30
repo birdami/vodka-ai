@@ -4,6 +4,7 @@ use super::int_image_load_tests::{
     dxil_names, dxil_records, emit_image_load_cs, emit_program, image_program, s_mov_b32, vop1,
     vop2, vop3,
 };
+use crate::emit::by_hash::Lowering;
 use crate::emit::validator::Validator;
 use crate::ir;
 use crate::native::{HwStage, StageIo};
@@ -293,6 +294,41 @@ fn cube_gradient_sampling_clamps_the_level_only_for_image_sample_d_cl() {
         assert_eq!(level, Some(expected), "a16={a16}, clamp={clamp}");
         if let Some(v) = &mut validator {
             v.validate(&mut dxil).expect("cube gradient DXIL");
+        }
+    }
+}
+
+/// A sample `by_hash::CUBE_ARRAYS` names reads a cube array: its third coordinate, face + 8 * slice, is taken apart. The same sample at
+/// another offset, or in another program, stays one of a 2D array, whose layer is that number as it is.
+#[test]
+fn a_named_sample_of_an_array_reads_a_cube_array() {
+    let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+    body.extend((0..3).map(|i| vop1(1, 5 + i, u16::from(i))));
+    let sample = 0x3c << 26 | 0x27 << 18 | 1 << 8 | 5 << 3; // image_sample_lz, 2D array
+    body.extend([sample, 3 << 21 | 4 << 16 | 5]);
+    let mut native = image_program(&body);
+    native.vgprs = 12;
+    let p = ir::build(&native.code, false, native.vgprs).unwrap();
+    let at = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name() == "image_sample_lz").expect("the sample").machine.offset;
+    let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+    let mut plain = None;
+    for (named, cube) in [(None, false), (Some(at + 8), false), (Some(at), true)] {
+        let _rule = crate::emit::by_hash::enter_lowering(Lowering { cube_array_sample: named, ..Lowering::default() });
+        let mut dxil = emit_program(&native, &p);
+        // The slice (a shift by 3) and the face (the low three bits) of the third coordinate.
+        let mut parts = [0; 2];
+        dxil_records(&dxil, |block, code, ops| {
+            if (block, code) == (12, 2) {
+                parts[0] += usize::from(ops[2] == super::Bin::LShr as u64);
+                parts[1] += usize::from(ops[2] == super::Bin::And as u64);
+            }
+        });
+        let [shifts, masks] = *plain.get_or_insert(parts);
+        assert_eq!(parts, [shifts + usize::from(cube), masks + usize::from(cube)], "{named:?}");
+        let is = |shape: &str| dxil_names(&dxil).iter().any(|n| n.starts_with(shape));
+        assert_eq!((is("class.TextureCubeArray<"), is("class.Texture2DArray<")), (cube, !cube), "{named:?}");
+        if let Some(v) = &mut validator {
+            v.validate(&mut dxil).expect("cube array DXIL");
         }
     }
 }

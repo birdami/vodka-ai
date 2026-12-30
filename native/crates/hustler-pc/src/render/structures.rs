@@ -2,6 +2,7 @@
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1192, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
+// VODKA Continued, 2026-12-30. Retain ray build scratch through the lists that use it.
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
 use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
@@ -15,11 +16,53 @@ const TRIANGLES_A_THREAD: u32 = 2;
 
 /// Memory of the card's for what lies between the engine's data and a structure: unpacked triangles and corners, the builder's own notes, and
 /// the sizes structures can be made smaller to. What one build wrote there is of no use to the next.
-pub(super) struct Bench {
-    buffer: ID3D12Resource,
+pub(super) struct Bench<T = ID3D12Resource> {
+    buffer: T,
     va: u64,
     bytes: u64,
     used: u64,
+    // Only buffers used by this list. A later batch can outgrow the first one.
+    recorded: bool,
+    earlier: Vec<T>,
+}
+
+impl<T: Clone> Bench<T> {
+    fn new(buffer: T, va: u64, bytes: u64, before: Option<Self>) -> Self {
+        let mut earlier = Vec::new();
+        if let Some(old) = before {
+            earlier = old.earlier;
+            if old.recorded {
+                earlier.push(old.buffer);
+            }
+        }
+        Self { buffer, va, bytes, used: 0, recorded: false, earlier }
+    }
+
+    fn take_recorded(&mut self) -> Option<(T, Vec<T>)> {
+        let last = if std::mem::take(&mut self.recorded) { self.buffer.clone() } else { self.earlier.pop()? };
+        Some((last, std::mem::take(&mut self.earlier)))
+    }
+}
+
+impl Bench {
+    pub(super) fn retain(&mut self, open: &mut Open) {
+        let Some((last, mut earlier)) = self.take_recorded() else { return };
+        if !earlier.is_empty() {
+            earlier.push(last);
+            if open.assets.is_none() {
+                open.assets = Some(Assets::Benches(earlier));
+            } else {
+                open.retain(earlier);
+            }
+        } else if open.assets.is_none() {
+            // The common single buffer needs no allocation on the list.
+            open.assets = Some(Assets::Bench(last));
+        } else if let Some(Assets::Raw(_, scratch @ None)) = &mut open.assets {
+            *scratch = Some(last);
+        } else {
+            open.retain(last);
+        }
+    }
 }
 
 /// A structure the engine wants built.
@@ -30,7 +73,8 @@ struct Job {
     again: bool,
     /// The engine's buffer that takes the size it can be made smaller to (0: none).
     size_to: usize,
-    of_file: bool,
+    /// Geometry record of a file being unpacked, used only as an identity.
+    file: Option<rays::FileOwner>,
 }
 
 /// One of our programs, with what it reads and writes.
@@ -74,6 +118,34 @@ impl Batch {
 }
 
 #[test]
+fn build_lists_hold_each_scratch_buffer_until_release() {
+    let buffers = [Arc::new(32), Arc::new(64), Arc::new(128)];
+    let owners = || buffers.each_ref().map(Arc::strong_count);
+    let mut bench = Bench::new(buffers[0].clone(), 0, 32, None);
+    assert!(bench.take_recorded().is_none());
+    bench.recorded = true;
+    let first = bench.take_recorded().unwrap();
+    assert!(first.1.is_empty());
+    assert!(bench.take_recorded().is_none());
+    bench.recorded = true;
+    for buffer in &buffers[1..] {
+        bench = Bench::new(buffer.clone(), 0, **buffer, Some(bench));
+        bench.recorded = true;
+    }
+    let second = bench.take_recorded().unwrap();
+    assert_eq!(second.1.len(), 2);
+    assert!(bench.take_recorded().is_none());
+    assert_eq!(owners(), [3, 2, 3]);
+    drop(second);
+    assert_eq!(owners(), [2, 1, 2]);
+    drop(first);
+    assert_eq!(owners(), [1, 1, 2]);
+    bench = Bench::new(Arc::new(256), 0, 256, Some(bench));
+    assert!(bench.take_recorded().is_none());
+    assert_eq!(owners(), [1, 1, 1]);
+}
+
+#[test]
 fn dependent_levels_need_separate_batches() {
     for top in [false, true] {
         let mut batch = Batch::default();
@@ -110,7 +182,7 @@ impl Recorder {
             // SAFETY: the caller's.
             let (of, size_to) = unsafe { (get::<Inputs>(record + 0x28), get::<usize>(record + 0x20)) };
             let small = !again && of.kind != TOP && of.flags & ALLOW_COMPACTION != 0;
-            Job { of, to, again, size_to: if small { size_to } else { 0 }, of_file: false }
+            Job { of, to, again, size_to: if small { size_to } else { 0 }, file: None }
         };
         let jobs: Vec<Job> = records.iter().zip(to).enumerate().map(job).collect();
         // SAFETY: the caller's.
@@ -121,11 +193,15 @@ impl Recorder {
     ///
     /// # Safety
     /// As [`Self::build`].
-    pub(crate) unsafe fn unpack(&mut self, to: &[u64], records: &[usize]) {
-        let known = records.iter().zip(to).filter(|(record, to)| **record != 0 && **to != 0);
-        // SAFETY: the caller's.
-        let jobs: Vec<Job> =
-            known.map(|(&record, &to)| Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, of_file: true }).collect();
+    pub(crate) unsafe fn unpack(&mut self, from: &[u64], to: &[u64], records: &[usize]) {
+        let jobs: Vec<_> = records.iter().zip(to).enumerate().filter_map(|(i, (&record, &to))| {
+            if record == 0 || to == 0 {
+                return None;
+            }
+            let file = rays::FileOwner { record, source: from.get(i).copied().unwrap_or(0) };
+            // SAFETY: the caller's.
+            Some(Job { of: unsafe { get(record + 0x28) }, to, again: false, size_to: 0, file: Some(file) })
+        }).collect();
         // SAFETY: the caller's.
         unsafe { self.structures(&jobs) };
     }
@@ -153,7 +229,9 @@ impl Recorder {
                 };
                 if source.flags & ALLOW_COMPACTION == 0 || source.small {
                     r.why("a structure to be made smaller that was not built for it");
-                    self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, of_file: false }]);
+                    if !source.top {
+                        self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
+                    }
                     continue;
                 }
                 debug_assert!(room != 0);
@@ -167,28 +245,28 @@ impl Recorder {
         }
     }
 
-    /// The structure an entry of a table names. One that was never built is one with nothing in it, or `None` where the card may hang in that
-    /// ([`Rays::waits_for_built`](super::super::rays::Rays)).
+    /// The structure an entry of a table names, together with its `beside` pool offset. One that was never built is one with nothing in it,
+    /// or `None` where the card may hang in that ([`Rays::waits_for_built`](super::super::rays::Rays)).
     ///
     /// # Safety
     /// As [`Recorder::begin`].
-    pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
+    pub(super) unsafe fn structure_and_beside(&mut self, n: usize, i: usize, entry: u32) -> Option<(u64, Option<u64>)> {
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => Some(at),
-            // (Nothing is shown there, or nobody built it.)
-            other => {
-                if let Some(at) = other
-                    && r.rays.on()
-                {
-                    r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
-                    if r.rays.waits_for_built && r.rays.holds(at) {
-                        return None;
+            Some(at) => match self.ray_bound(at) {
+                Some((true, beside)) => Some((at, beside)),
+                _ => {
+                    if r.rays.on() {
+                        r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
+                        if r.rays.waits_for_built && r.rays.holds(at) {
+                            return None;
+                        }
                     }
+                    Some((r.rays.nothing, None))
                 }
-                Some(r.rays.nothing)
-            }
+            },
+            None => Some((r.rays.nothing, None)),
         }
     }
 
@@ -215,14 +293,17 @@ impl Recorder {
             let r = self.shared();
             let mut batch = Batch::default();
             for job in jobs {
-                if let Err(why) = self.prepare(&mut batch, job) {
+                let Some(target) = r.rays.at_for(job.to, job.file) else {
+                    r.rays.missing(job.to, job.file, job.of.kind == TOP, job.again);
+                    r.why("a structure without memory of ours");
+                    continue;
+                };
+                if let Err(why) = self.prepare(&mut batch, job, &target) {
                     r.why(&why);
-                    // Rays may come to it nevertheless: then there is nothing in it.
-                    if let Some((room, None)) = r.rays.at(job.to)
-                        && room >= r.rays.least
-                        && job.of.count != 0
-                    {
-                        let _ = self.prepare(&mut batch, &Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, of_file: false });
+                    // Only geometry can stand in for an instance. Trace targets already have a safe empty top level.
+                    if job.of.kind != TOP && target.built.is_none() && target.len >= r.rays.least && job.of.count != 0 {
+                        let empty = Job { of: Inputs::of_nothing(), to: job.to, again: false, size_to: 0, file: job.file };
+                        let _ = self.prepare(&mut batch, &empty, &target);
                     }
                 }
             }
@@ -288,11 +369,11 @@ impl Recorder {
     }
 
     /// Adds a job to those that can run beside each other. What is in the way of it runs first.
-    unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job) -> Result<(), String> {
+    unsafe fn prepare(&mut self, batch: &mut Batch, job: &Job, target: &rays::Taken) -> Result<(), String> {
         let r = self.shared();
         let all = &r.rays;
-        let (room, before) = all.at(job.to).ok_or("a structure without memory of ours")?;
         let top = job.of.kind == TOP;
+        let (room, before) = (target.len, target.built);
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
@@ -337,7 +418,7 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, top, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept);
+        let place = all.built(job.to, target, is, kept).ok_or("a ray destination changed during its build")?;
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -409,7 +490,7 @@ impl Recorder {
         } else {
             if again { &c.updated } else { &c.built }.fetch_add(1, Relaxed);
             c.anew.fetch_add(u64::from(job.again && !again), Relaxed);
-            c.of_files.fetch_add(u64::from(job.of_file), Relaxed);
+            c.of_files.fetch_add(u64::from(job.file.is_some() && job.of.count != 0), Relaxed);
             c.triangles.fetch_add(triangles.into(), Relaxed);
         }
         Ok(())
@@ -464,9 +545,7 @@ impl Recorder {
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
-                r.rays.no_longer(old.buffer);
-            }
+            self.bench = Some(Bench::new(buffer, va, bytes, self.bench.take()));
         }
         Ok(())
     }
@@ -475,6 +554,7 @@ impl Recorder {
     unsafe fn finish(&mut self, batch: &mut Batch) {
         let batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
+            b.recorded |= !batch.builds.is_empty();
             b.used = 0;
         }
         if batch.builds.is_empty() {

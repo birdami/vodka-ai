@@ -2,6 +2,7 @@
 // VODKA Continued, 2026-12-28. Match skuza-oss's XeSS startup overrides (8c65543e) in Native.
 // VODKA Continued, 2026-12-28. Pass skuzadev's separate SR and RR choices (01a10509) to both Native play commands.
 // VODKA Continued, 2026-12-28. Forward the controller output choices to separate Native play.
+// VODKA Continued, 2026-12-29. Let hosted Native prepare its own render.pack without Legacy replacements.
 use super::*;
 
 pub(super) const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
@@ -313,6 +314,32 @@ pub(super) fn traces_paths(launch: &config::LaunchOptions) -> bool {
     cfg!(windows) && launch.path_tracing && launch.renderer != "native"
 }
 
+#[cfg(windows)]
+fn missing_shader_pack(config: &Config, root: &Path, kind: Kind) -> Result<()> {
+    ensure!(
+        native::chosen(config, kind),
+        "Missing 'shader-replace' folder next to vodka-continued.exe ({}). Extract the full vodka-continued-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
+        root.join("shader-replace").display()
+    );
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn only_hosted_native_can_play_or_prepare_without_the_legacy_shader_pack() {
+    // A development launcher would fall back to shaders/replace in the checkout.
+    let root = Path::new("fixture");
+    let mut config = Config::default();
+    for kind in [Kind::Play, Kind::Shaders] {
+        config.launch.renderer = "native".into();
+        missing_shader_pack(&config, root, kind).unwrap();
+        config.launch.renderer = "normal".into();
+        let error = missing_shader_pack(&config, root, kind).unwrap_err().to_string();
+        assert!(error.contains("Missing 'shader-replace'"));
+        assert!(error.contains(&root.join("shader-replace").display().to_string()));
+    }
+}
+
 fn build_for_adapter(
     ctx: &LaunchContext,
     config: &Config,
@@ -361,19 +388,16 @@ fn build_for_adapter(
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
-    let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
-    let Some(dir) = shader_replace else {
+    if let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) {
+        child.env("LARP_SHADER_REPLACE", dir);
+    } else {
         #[cfg(target_os = "linux")]
         anyhow::bail!(
             "Missing shader-replace folder. Extract the complete Linux archive or fix Settings → Advanced → Overrides → Shader replacements folder."
         );
         #[cfg(windows)]
-        anyhow::bail!(
-            "Missing 'shader-replace' folder next to vodka-continued.exe ({}). Extract the full vodka-continued-win64.zip archive (including the shader-replace folder) into one folder, not just the .exe files.",
-            root.join("shader-replace").display()
-        );
-    };
-    child.env("LARP_SHADER_REPLACE", dir);
+        missing_shader_pack(config, root, kind)?;
+    }
     let launch = &config.launch;
     // Here for the shaders, as some of these change how they are prepared. Again
     // after the launcher's own switches, which these outrank.

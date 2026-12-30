@@ -37,8 +37,9 @@
 //!
 //! For async compute each recording thread would have a second context, and
 //! the title can number twelve in all: the three that are left with eight
-//! threads are lent (`super::beside`; `LARP_PC_BESIDE=0` turns async compute
-//! off instead, by the title's own switch).
+//! threads are lent (`super::beside`; `LARP_PC_BESIDE=0`, or the launcher's
+//! `LARP_ASYNC_COMPUTE=0`, turns async compute off instead, by the title's own
+//! switch).
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -241,6 +242,28 @@ extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_launchers_async_compute_switch_turns_dispatches_beside_the_drawing_off() {
+        let wanted = |own, launchers| super::super::beside::asked(&beside_kinds(own, launchers, 0x5c43), 0xffff);
+        for off in ["0", " 0 ", "off", "OFF", "false", "FALSE", "no", " NO "] {
+            assert_eq!(wanted(None, Some(off)), None, "{off:?}");
+        }
+        for on in [None, Some("1"), Some("")] {
+            assert_eq!(wanted(None, on), Some(vec![0x5c43]), "{on:?}");
+        }
+        // The renderer's own switch says more, so it wins.
+        assert_eq!(wanted(Some("on"), Some("0")), Some(vec![0xffff]));
+        assert_eq!(wanted(Some("0"), None), None);
+    }
+
+    #[test]
+    fn async_compute_is_turned_off_in_the_titles_own_instruction() {
+        let s = larp_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender).expect("the table");
+        let (old, new) = (s.async_compute.old, async_compute_as_off(s));
+        assert_eq!((old[..2].to_vec(), old.len(), old[6]), (vec![0xC6, 0x05], 7, 1), "mov byte [rip + ..], 1");
+        assert_eq!((&new[..6], new[6], new.len()), (&old[..6], 0, 7));
+    }
 
     #[test]
     fn clearing_reused_record_preserves_cached_cells() {
@@ -849,7 +872,7 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
 /// `LARP_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
 /// effective title/frame processor pool.
 fn asked(most: usize) -> Option<usize> {
-    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let logical = crate::system::threads::effective_engine_threads();
     resolve_workers(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
@@ -864,7 +887,12 @@ pub fn recording_threads(base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        if beside_wanted(s).is_none() {
+            async_compute_off(s, base);
+        }
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -902,6 +930,37 @@ pub fn recording_threads(base: usize) {
             "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; dispatches beside the drawing: {beside}"
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+    }
+}
+
+/// Which work goes beside the drawing: what `LARP_PC_BESIDE` says, else none if the launcher's
+/// Async compute is off (`LARP_ASYNC_COMPUTE=0`), else the kinds that made frames shorter.
+fn beside_kinds(own: Option<&str>, launchers: Option<&str>, good: u32) -> String {
+    match own {
+        Some(own) => own.to_owned(),
+        None if crate::render::submit::async_compute_off(launchers) => "0".to_owned(),
+        None => format!("{good:x}"),
+    }
+}
+
+/// The kinds of work that may go beside the drawing. `None`: async compute is to be off.
+fn beside_wanted(s: &Subrender) -> Option<Vec<u32>> {
+    let [own, launchers] = ["LARP_PC_BESIDE", "LARP_ASYNC_COMPUTE"].map(|name| std::env::var(name).ok());
+    super::beside::asked(&beside_kinds(own.as_deref(), launchers.as_deref(), s.beside.good_kinds), s.beside.all_kinds)
+}
+
+/// The title's instruction that turns its async compute on, with "off" in it.
+fn async_compute_as_off(s: &Subrender) -> Vec<u8> {
+    let (_, instruction) = s.async_compute.old.split_last().expect("an instruction");
+    [instruction, &[0]].concat()
+}
+
+/// Turns async compute off by the title's own switch, for a title that keeps its five threads.
+fn async_compute_off(s: &Subrender, base: usize) {
+    // SAFETY: the table is for this exact image, mapped at `base`; the bytes replaced are compared, and no title code runs yet.
+    match unsafe { larp_loader::patch(base + s.async_compute.rva, s.async_compute.old, &async_compute_as_off(s)) } {
+        Ok(()) => tracing::info!("recording threads: the title's {BUILT}; dispatches beside the drawing: off (not wanted)"),
+        Err(e) => tracing::warn!("recording threads: async compute's switch at title+{:#x} not patched: {e}", s.async_compute.rva),
     }
 }
 
@@ -1009,15 +1068,14 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    let kinds = std::env::var("LARP_PC_BESIDE").unwrap_or_else(|_| format!("{:x}", s.beside.good_kinds));
-    let beside = match super::beside::asked(&kinds, s.beside.all_kinds) {
+    let beside = match beside_wanted(s) {
         None => Err("not wanted".to_string()),
         Some(may) => unsafe { super::beside::install(&s.beside, base, threads, may) },
     };
     let beside = match beside {
         Ok(contexts) => format!("{contexts} contexts to lend"),
         Err(why) => {
-            patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+            patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &async_compute_as_off(s))?;
             format!("off ({why})")
         }
     };

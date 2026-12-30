@@ -54,28 +54,51 @@ impl Uploads {
 
     /// Room for bytes of one list: the buffer and the place in it.
     fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
-        let now = self.frame.load(Relaxed);
-        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > CHUNK {
             let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
-            c.used.push_back((now, m.clone()));
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
+        {
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((m, used)) = &mut c.open {
+                let at = used.next_multiple_of(align);
+                if at + bytes <= CHUNK {
+                    *used = at + bytes;
+                    return Ok((m.clone(), at));
+                }
+            }
+            if let Some(next) = c.free.pop() {
+                if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
+                    c.used.push_back((self.frame.load(Relaxed), full));
+                }
+                return Ok((next, 0));
+            }
+        }
+        // Create the D3D12 upload buffer outside `self.chunks` so other recording threads stay unblocked.
+        let fresh = Arc::new(Mapped::new(&self.device, CHUNK)?);
+        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((m, used)) = &mut c.open {
             let at = used.next_multiple_of(align);
             if at + bytes <= CHUNK {
                 *used = at + bytes;
-                return Ok((m.clone(), at));
+                let taken = m.clone();
+                let spare = if c.free.len() < KEPT {
+                    c.free.push(fresh);
+                    None
+                } else {
+                    Some(fresh)
+                };
+                drop(c);
+                drop(spare);
+                return Ok((taken, at));
             }
         }
-        let next = match c.free.pop() {
-            Some(m) => m,
-            None => Arc::new(Mapped::new(&self.device, CHUNK)?),
-        };
-        if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-            c.used.push_back((now, full));
+        if let Some((full, _)) = c.open.replace((fresh.clone(), bytes)) {
+            c.used.push_back((self.frame.load(Relaxed), full));
         }
-        Ok((next, 0))
+        Ok((fresh, 0))
     }
 
     pub(super) fn frame(&self) {
@@ -242,9 +265,18 @@ impl Recorder {
             let stencil = stencil && of_depth != 0 && matches!(get::<u8>(get::<usize>(of_depth + 8) + 0x3f), 0x14 | 0x76);
             let depth = depth && of_depth != 0;
             let count = ctx!(self, at::TARGET_COUNT, u32).min(8);
-            let targets: Vec<usize> =
-                (0..count).filter(|i| targets_of >> i & 1 != 0).map(|i| ctx!(self, at::TARGETS + 8 * i as usize)).filter(|&v| v != 0).collect();
-            if targets.is_empty() && !depth && !stencil || !self.begin() {
+            let mut targets = [0usize; 8];
+            let mut target_count = 0usize;
+            for i in 0..count {
+                if targets_of >> i & 1 != 0 {
+                    let v = ctx!(self, at::TARGETS + 8 * i as usize, usize);
+                    if v != 0 {
+                        targets[target_count] = v;
+                        target_count += 1;
+                    }
+                }
+            }
+            if target_count == 0 && !depth && !stencil || !self.begin() {
                 return;
             }
             self.put(at::WORKED, 1u8);
@@ -262,7 +294,7 @@ impl Recorder {
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
                 tracker + 0x84 + 0x60 * usize::from(get::<u16>(tracker + 0x80))
             };
-            for view in targets {
+            for &view in &targets[..target_count] {
                 match self.targets.get(&r.textures, view, false) {
                     Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None),
                     Err(why) => r.why(&format!("a clear: {why}")),
@@ -288,9 +320,11 @@ impl Recorder {
                 }
             }
             self.worked = true;
-            r.counts.clears.fetch_add(1, Relaxed);
-            let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
-            self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
+            self.tally.clears += 1;
+            if listing::on() {
+                let to: Vec<String> = self.bound.iter().map(|b| b.says()).collect();
+                self.note(|| format!("clear targets {targets_of:b} depth {depth} stencil {stencil} TO [{}]", to.join(" ")));
+            }
         }
     }
 
@@ -318,7 +352,7 @@ impl Recorder {
                 self.bytes(to, from)
             };
             match done {
-                Ok(()) => r.counts.copies.fetch_add(1, Relaxed),
+                Ok(()) => self.tally.copies += 1,
                 Err(why) => return r.why(&format!("a copy: {why}")),
             };
             if listing::watches()
@@ -486,7 +520,7 @@ impl Recorder {
                 None => self.copy_bytes(to, (self.r.engine.address_of)(object), u64::from(get::<u32>(item + 0x24))),
             };
             match done {
-                Ok(()) => _ = self.r.counts.copies.fetch_add(1, Relaxed),
+                Ok(()) => self.tally.copies += 1,
                 Err(why) => self.r.why(&format!("a copy: {why}")),
             }
         }

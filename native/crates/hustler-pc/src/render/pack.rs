@@ -28,6 +28,7 @@ use windows::Win32::System::Memory::{
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 use super::bindings::Bindings;
+use super::by_hand::{self, Instead};
 use super::desc::Stage;
 
 mod index;
@@ -85,19 +86,24 @@ impl Drop for Map {
     }
 }
 
-/// The code of a program: a DXIL container in the mapped file.
+/// The code of a program: a DXIL container in the mapped file, or one that stays in memory.
 #[derive(Clone)]
-pub struct Code {
-    map: Arc<Map>,
-    at: usize,
-    len: usize,
+pub struct Code(Held);
+
+#[derive(Clone)]
+enum Held {
+    Mapped { map: Arc<Map>, at: usize, len: usize },
+    Own(&'static [u8]),
 }
 
 impl Deref for Code {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.map.bytes()[self.at..self.at + self.len]
+        match &self.0 {
+            Held::Mapped { map, at, len } => &map.bytes()[*at..*at + *len],
+            Held::Own(code) => code,
+        }
     }
 }
 
@@ -114,6 +120,8 @@ pub struct Pack {
     programs: Vec<Entry>,
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
+    /// See [`Self::with_by_hand`].
+    by_hand: [u32; 2],
 }
 
 impl Pack {
@@ -134,7 +142,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None })
+        Ok(Self { map: Arc::new(map), programs, others: None, by_hand: [0, 0] })
     }
 
     /// Programs of a folder run in the place of the pack's, for tests: the code of `<hash>.<stage>.dxil`, with the bindings of the one it
@@ -143,11 +151,22 @@ impl Pack {
         Self { others: folder, ..self }
     }
 
+    /// The programs of [`by_hand`] run in the place of the pack's, where the pack binds what they were written for.
+    pub(super) fn with_by_hand(self, waves: [u32; 2]) -> Self {
+        Self { by_hand: waves, ..self }
+    }
+
+    /// The compiler process and the renderer must choose the same code and cache keys.
+    pub(super) fn for_device(path: &Path, device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Result<Self, String> {
+        Ok(Self::open(path)?.with_by_hand(by_hand::supported(device))
+            .with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)))
+    }
+
     fn other(&self, hash: u64, stage: Stage) -> Option<Code> {
         let file = self.others.as_ref()?.join(format!("{hash:016x}.{}.dxil", name(stage).replace(' ', "-")));
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
-        Some(Code { at: 0, len: map.len, map: Arc::new(map) })
+        Some(Code(Held::Mapped { at: 0, len: map.len, map: Arc::new(map) }))
     }
 
     /// A custom set of programs is authoritative, including the bindings it expects.
@@ -178,7 +197,8 @@ impl Pack {
             if read.stage == of { Ok(Arc::new(read)) } else { Err(format!("its binding data is that of a {} program", name(read.stage))) }
         });
         let bindings = bindings.clone().map_err(|e| format!("{} program {hash:016x}: {e}", name(stage)))?;
-        Ok(Program { code: self.other(hash, stage).unwrap_or_else(|| self.code(entry)), bindings })
+        let code = self.other(hash, stage).or_else(|| self.by_hand(hash, stage, entry)).unwrap_or_else(|| self.code(entry));
+        Ok(Program { code, bindings })
     }
 
     /// The code of a joined program: of `stage` `Mesh` under a key of [`super::joined`], of `Pixel` or `Quad` under the program's hash.
@@ -188,13 +208,40 @@ impl Pack {
     }
 
     fn code(&self, entry: &Entry) -> Code {
-        Code { map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code }
+        Code(Held::Mapped { map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code })
     }
 
     /// The keys of its joined programs of `stage`, rising.
     #[cfg(test)]
     pub(crate) fn joined_keys(&self, stage: Stage) -> impl Iterator<Item = u64> + '_ {
         self.programs.iter().filter(move |e| e.form == JOINED && e.stage == stage).map(|e| e.hash)
+    }
+
+    fn by_hand(&self, hash: u64, stage: Stage, entry: &Entry) -> Option<Code> {
+        if self.by_hand == [0, 0] {
+            return None;
+        }
+        match by_hand::instead(hash, stage, &self.map.bytes()[entry.at..entry.at + entry.bindings], self.by_hand) {
+            Instead::Nothing => None,
+            Instead::This(code) => Some(Code(Held::Own(code))),
+            Instead::OtherBindings => {
+                tracing::debug!("PC renderer: {} program {hash:016x} by hand was written for other bindings: the pack's own runs", name(stage));
+                None
+            }
+        }
+    }
+
+    /// Only embedded replacements use Held::Own. A custom shader refusal must stay visible.
+    pub(super) fn with_fallback<T, E>(&self, hash: u64, stage: Stage, code: &Code,
+        mut make: impl FnMut(&[u8]) -> Result<T, E>) -> Result<T, E>
+    {
+        make(code).or_else(|why| {
+            if matches!(code.0, Held::Own(_)) && let Some(entry) = self.entry((hash, stage, USUAL)) {
+                tracing::warn!("PC renderer: retrying {hash:016x} with the original pack program");
+                return make(&self.code(entry));
+            }
+            Err(why)
+        })
     }
 
     /// The programs it has as they are.
@@ -257,6 +304,18 @@ pub(crate) mod tests {
         // (Mapped, it cannot go: the next run of the test writes over it.)
         let _ = std::fs::remove_file(&path);
         pack
+    }
+
+    #[test]
+    fn by_hand_retries_the_original_only_for_embedded_code() {
+        let pack = pack("fallback", &[(7, 3, 0, Data::of(super::super::bindings::tests::COMPUTE).written(), b"original".to_vec())]);
+        let accept = |code: &[u8]| if code == b"original" { Ok(()) } else { Err("refused") };
+        assert_eq!(pack.with_fallback(7, Stage::Compute, &Code(Held::Own(b"replacement")), accept), Ok(()));
+        let original = pack.program(7, Stage::Compute).unwrap().code;
+        let mut calls = 0;
+        let result = pack.with_fallback(7, Stage::Compute, &original, |_| { calls += 1; Err::<(), _>("refused") });
+        assert_eq!(result, Err("refused"));
+        assert_eq!(calls, 1);
     }
 
     #[test]

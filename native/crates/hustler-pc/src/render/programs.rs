@@ -217,15 +217,15 @@ impl Programs {
         publish(&mut self.by_object.write().unwrap_or_else(|e| e.into_inner()), object, words, program)
     }
 
-    /// The pipeline to draw with now. `None`: not yet, or never (counted).
-    pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
+    /// The pipeline to draw with now, along with its loaded [`super::pipelines::State`]. `None`: not yet, or never (counted).
+    pub(crate) fn ready_state<'a>(&self, p: &'a Program, quad: bool) -> Option<(&'a Arc<Made>, &'a super::pipelines::State)> {
         let with_mask = || {
             self.note(&p.of, true, &p.words);
             self.pipelines.get(&p.of, true)
         };
         let made = if quad { p.quad.get_or_init(with_mask) } else { &p.whole };
-        if self.pipelines.want(made) {
-            return Some(made);
+        if let Some(state) = self.pipelines.want_state(made) {
+            return Some((made, state));
         }
         if let Some(why) = made.failed() {
             self.counts.without.fetch_add(1, Relaxed);
@@ -248,8 +248,15 @@ impl Programs {
         }
         if !there {
             self.counts.late.fetch_add(1, Relaxed);
+            return None;
         }
-        there.then_some(made)
+        self.pipelines.want_state(made).map(|state| (made, state))
+    }
+
+    /// The pipeline to draw with now. `None`: not yet, or never (counted).
+    #[cfg(test)]
+    pub(crate) fn ready<'a>(&self, p: &'a Program, quad: bool) -> Option<&'a Arc<Made>> {
+        self.ready_state(p, quad).map(|(made, _)| made)
     }
 
     /// Whether it is there within the time a draw waits. The engine takes a frame of half a minute for the end of all things, and the first one of the world
@@ -290,7 +297,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again and {} of those wanted once more ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} created during play and made at once, {} draws waited for one of them; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} early requests ({} resident hits), {} draws waited for one of them; {} compiler starts across all worker queues; {} root signatures; {}; {} drawn with so far, in all runs",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -307,7 +314,9 @@ impl Programs {
             n(&c.without),
             n(&c.waited_us) / 1000,
             n(&c.soon),
+            s.soon_resident,
             n(&c.soon_late),
+            s.compile_starts,
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len)

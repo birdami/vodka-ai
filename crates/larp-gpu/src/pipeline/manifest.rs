@@ -365,6 +365,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "LARP_HIDE_PAD_CURSOR",
+    "LARP_WEAPON_WHEEL_CURSOR",
     "LARP_MOUSE_RAW_BATCH",
     "LARP_MOUSE_RAW_THREAD",
     "LARP_INPUT_SCRIPT",
@@ -1461,6 +1462,21 @@ mod tests {
             for value in ["0", "1"] {
                 assert!(blob_env([(OsString::from(name), OsString::from(value))].into_iter()).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn weapon_wheel_cursor_preserves_the_warm_manifest() {
+        let key = "LARP_WEAPON_WHEEL_CURSOR";
+        assert!(!affects_blobs(OsStr::new(key)));
+        assert!(affects_blobs(OsStr::new("LARP_WEAPON_WHEEL_CURSOR_EXTRA")));
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["0", "1"] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(base.identity(), changed.identity(), "{key}={value}");
+            assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
         }
     }
 

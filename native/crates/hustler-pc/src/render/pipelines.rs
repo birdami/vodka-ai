@@ -141,9 +141,13 @@ pub struct Made {
     went: AtomicBool,
 }
 
+/// Cache-line-padded atomic so hot read-mostly counters never false-share worker-written atomics.
+#[repr(align(64))]
+struct PaddedTurn(AtomicU32);
+
 /// A pipeline state, and whether some list had it set before ([`Made::set`]).
-struct State {
-    state: ID3D12PipelineState,
+pub(crate) struct State {
+    pub(crate) state: ID3D12PipelineState,
     used: OnceLock<()>,
     born: Instant,
     /// How often lists had it set, while somebody wants to know ([`slow::begins`]).
@@ -201,7 +205,7 @@ impl Made {
     }
 
     // Adapted from TrustNo1/Darner b34f30b1 (GPL-3.0-or-later).
-    fn there(&self) -> Option<&State> {
+    pub(crate) fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
         let now = || unsafe { self.state.load(Ordering::SeqCst).as_ref() };
         // A draw can see null while take checks for recent use. Wait for it to restore or retire the state.
@@ -217,7 +221,15 @@ impl Made {
     /// threads that set the same new state at the same moment have brought NVIDIA's driver down; it seems to finish a state when it is
     /// first set, and not to guard that.
     pub fn set(&self, list: &ID3D12GraphicsCommandList) -> bool {
-        let Some(State { state, used, sets, .. }) = self.there() else { return false };
+        let Some(state) = self.there() else { return false };
+        self.set_state(state, list);
+        true
+    }
+
+    /// Sets an already-loaded [`State`] without re-loading `self.state` (`SeqCst`).
+    #[inline]
+    pub(crate) fn set_state(&self, s: &State, list: &ID3D12GraphicsCommandList) {
+        let State { state, used, sets, .. } = s;
         let began = slow::begins();
         // SAFETY: a live list. (It does not hold on to the state: that stays until the card is through with every list that may have it.)
         let set = || unsafe { list.SetPipelineState(state) };
@@ -233,7 +245,6 @@ impl Made {
             slow::is_over(began, || format!("to set {}", self.past()));
             sets.fetch_add(1, Ordering::Relaxed);
         }
-        true
     }
 
     /// The programs, and what became of the state so far.
@@ -340,11 +351,17 @@ impl Made {
 
     /// A draw will use the state, if there is one: from here on it stays for [`STAYS`] turns. (A draw writes here first and looks for the state
     /// then; [`Self::take`] takes the state first and looks here then. So one of them sees the other.)
-    fn want(&self, turn: u32) -> bool {
+    #[inline]
+    fn want_state(&self, turn: u32) -> Option<&State> {
         if self.last.load(Ordering::Relaxed) != turn {
             self.last.swap(turn, Ordering::SeqCst);
         }
-        self.there().is_some()
+        self.there()
+    }
+
+    #[cfg(test)]
+    fn want(&self, turn: u32) -> bool {
+        self.want_state(turn).is_some()
     }
 
     /// Takes the state away, unless a draw wanted it after turn `until`. It can be asked for again then.
@@ -370,7 +387,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -405,6 +422,8 @@ fn meanwhile(_place: usize) {
 /// How far the pipelines asked for are.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {
+    pub soon_resident: u64,
+    pub compile_starts: u64,
     /// Of those made, the ones the driver had only to be given back, and the time those took.
     pub from_disk: u64,
     pub from_disk_milliseconds: f64,
@@ -493,6 +512,8 @@ struct Shared {
     queues: Mutex<Queues>,
     /// Something is in the queues, or it is over.
     work: Condvar,
+    soon_resident: AtomicU64,
+    compile_starts: AtomicU64,
     asked: AtomicU64,
     /// Workers actually making a state. Counting both queues would count promoted jobs twice.
     making: AtomicU64,
@@ -510,7 +531,7 @@ struct Shared {
     /// Those a draw waited [`LONG`] for.
     long: AtomicU64,
     /// Goes up with [`Pipelines::turn`]. Begins with 1.
-    turn: AtomicU32,
+    turn: PaddedTurn,
     /// Those that have a state.
     there: Mutex<Vec<Arc<Made>>>,
     /// States taken away, and when: lists begun before that may still have them.
@@ -630,6 +651,8 @@ impl Pipelines {
             signatures: Mutex::default(),
             queues: Mutex::default(),
             work: Condvar::new(),
+            soon_resident: AtomicU64::new(0),
+            compile_starts: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             making: AtomicU64::new(0),
             made: AtomicU64::new(0),
@@ -642,7 +665,7 @@ impl Pipelines {
             activity: Activity::default(),
             said: AtomicBool::new(false),
             long: AtomicU64::new(0),
-            turn: AtomicU32::new(1),
+            turn: PaddedTurn(AtomicU32::new(1)),
             there: Mutex::default(),
             going: Mutex::default(),
             gone: AtomicU64::new(0),
@@ -725,6 +748,8 @@ impl Pipelines {
         let [made, failed, asked, micros, longest] = [&s.made, &s.failed, &s.asked, &s.micros, &s.longest_micros].map(|n| n.load(Ordering::Acquire));
         let signatures = lock(&s.signatures);
         Stats {
+            soon_resident: s.soon_resident.load(Ordering::Relaxed),
+            compile_starts: s.compile_starts.load(Ordering::Relaxed),
             from_disk: s.from_disk.load(Ordering::Acquire),
             from_disk_milliseconds: s.from_disk_micros.load(Ordering::Acquire) as f64 / 1000.0,
             made,
@@ -813,8 +838,15 @@ impl Pipelines {
     }
 
     /// A draw is about to use the state of `made`: true if there is one, and then it stays for [`STAYS`] turns. If not, [`Self::get`] asks for it.
+    #[cfg(test)]
     pub(crate) fn want(&self, made: &Made) -> bool {
-        made.want(self.shared.turn.load(Ordering::Relaxed))
+        made.want(self.shared.turn.0.load(Ordering::Relaxed))
+    }
+
+    /// Like [`Self::want`], returning the loaded [`State`] so callers avoid extra `SeqCst` loads.
+    #[inline]
+    pub(crate) fn want_state<'a>(&self, made: &'a Made) -> Option<&'a State> {
+        made.want_state(self.shared.turn.0.load(Ordering::Relaxed))
     }
 
     /// A turn is over (a second or so). When there are too many states, those nobody wanted for longest are taken away; and those taken away
@@ -826,7 +858,7 @@ impl Pipelines {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
-        let now = s.turn.fetch_add(1, Ordering::SeqCst) + 1;
+        let now = s.turn.0.fetch_add(1, Ordering::SeqCst) + 1;
         let free: Vec<_> = {
             let mut going = lock(&s.going);
             let count = going.iter().take_while(|(when, _)| through(*when)).count();
@@ -914,6 +946,9 @@ impl Shared {
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
             lock(&self.all).entry(key).or_insert(fresh).clone()
         });
+        if urgency == SOON && !made.state.load(Ordering::SeqCst).is_null() {
+            self.soon_resident.fetch_add(1, Ordering::Relaxed);
+        }
         if made.request(urgency, &self.asked, &self.failed) && made.failed().is_none() {
             // One less urgent so far stands in that queue too: whoever comes to it second finds it begun.
             let mut q = lock(&self.queues);
@@ -991,7 +1026,7 @@ impl Shared {
             topology: if matches!(g.topology, TOPOLOGY_RECTANGLES | TOPOLOGY_QUADS) { D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0 } else { g.topology },
             targets,
             depth_format: plain(g.depth_format),
-            ..g.clone()
+            ..*g
         }
     }
 
@@ -1040,7 +1075,9 @@ impl Shared {
             }
             // A prevalidated smooth state above was made before this batch.
             // A rejected cache blob that had to be rebuilt counts as a build.
-            recipe.make(&self.device, &self.pack, self.compiled.as_ref())
+            recipe.make_counted(&self.device, &self.pack, self.compiled.as_ref(), || {
+                self.compile_starts.fetch_add(1, Ordering::Relaxed);
+            })
                 .inspect(|(_, from_disk)| {
                     self.activity.record(*from_disk);
                     if !from_disk {
@@ -1073,10 +1110,11 @@ impl Shared {
         if made.went.swap(false, Ordering::AcqRel) {
             self.again.fetch_add(1, Ordering::AcqRel);
         }
-        made.finish(result);
+        // (Before whoever waits for it is woken: they may count on it being there.)
         if there {
             lock(&self.there).push(made.clone());
         }
+        made.finish(result);
     }
 }
 
@@ -1220,6 +1258,16 @@ impl Programs {
         Ok(Self { smooth: false, first: shader(stage, hash)?, pixel })
     }
 
+    /// Both startup compilation and live creation retry with the original code
+    /// and recompute its cache key if an embedded replacement is rejected.
+    fn with_code<T, E: From<String>>(&self, pack: &Pack, mut build: impl FnMut(&[u8], Option<&[u8]>) -> Result<T, E>) -> Result<T, E> {
+        let (first, pixel) = self.code(pack)?;
+        match &first {
+            Taken::Of(code) => pack.with_fallback(self.first.hash, self.first.stage, code, |bytes| build(bytes, pixel.as_deref())),
+            _ => build(&first, pixel.as_deref()),
+        }
+    }
+
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
     fn code(&self, pack: &Pack) -> Result<(Taken, Option<Taken>), String> {
         let first = &self.first;
@@ -1289,18 +1337,28 @@ struct Recipe {
 impl Recipe {
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
-        let make = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
-            let name = self.name_with(&first, pixel.as_deref());
+        self.make_counted(device, pack, compiled, || {})
+    }
+
+    fn make_counted(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>, start: impl FnOnce()) -> Result<(ID3D12PipelineState, bool), String> {
+        // Counted once, also when the code of the pack has to stand in for a program written by hand.
+        let start = std::cell::Cell::new(Some(start));
+        let count = || if let Some(start) = start.take() { start() };
+        let make = || self.programs.with_code(pack, |first, pixel| {
+            let Some(compiled) = compiled.filter(|_| self.lasting) else {
+                count();
+                return Ok((self.make_of(device, first, pixel, None)?, false));
+            };
+            let name = self.name_with(first, pixel);
             if let Some(blob) = compiled.get(name) {
-                if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
+                if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
                     return Ok((state, true));
                 }
                 compiled.refused();
             }
-            Ok((self.compile(device, &first, pixel.as_deref(), compiled, name)?, false))
-        };
+            count();
+            Ok((self.compile(device, first, pixel, compiled, name)?, false))
+        });
         make().map_err(|why: String| format!("{}: {why}", self.programs))
     }
 
@@ -1316,21 +1374,20 @@ impl Recipe {
 
     /// Has the driver do what is missing. `Ok(false)`: nothing was.
     fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, Refused> {
-        let keep = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let name = self.name_with(&first, pixel.as_deref());
+        let keep = || self.programs.with_code(pack, |first, pixel| {
+            let name = self.name_with(first, pixel);
             let missing = self.missing(name, compiled, finished);
             if missing == Missing::Nothing {
                 return Ok(false);
             }
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
-            if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
-                self.compile(device, &first, pixel.as_deref(), compiled, name)?;
+            if half.is_none_or(|half| self.make_of(device, first, pixel, Some(&half)).is_err()) {
+                self.compile(device, first, pixel, compiled, name)?;
             }
             finished.inspect(|f| f.add(name));
             Ok(true)
-        };
+        });
         keep().map_err(|refused: Refused| Refused { why: format!("{}: {}", self.programs, refused.why), ..refused })
     }
 
@@ -1490,16 +1547,18 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
         out.RenderTarget = [engine.RenderTarget[0]; 8];
     }
     let used = targets.NumRenderTargets.min(8) as usize;
-    let whole = |i: &usize| whole_numbers(targets.RTFormats[*i]) && out.RenderTarget[*i].BlendEnable.as_bool();
-    let unblended: Vec<usize> = (0..used).filter(whole).collect();
+    let mut unblended = false;
+    for (target, &format) in out.RenderTarget[..used].iter_mut().zip(&targets.RTFormats) {
+        if target.BlendEnable.as_bool() && whole_numbers(format) {
+            target.BlendEnable = false.into();
+            unblended = true;
+        }
+    }
     let first = &out.RenderTarget[0];
     let second_output = |f| matches!(f, D3D12_BLEND_SRC1_COLOR | D3D12_BLEND_INV_SRC1_COLOR | D3D12_BLEND_SRC1_ALPHA | D3D12_BLEND_INV_SRC1_ALPHA);
     let two_outputs = first.BlendEnable.as_bool() && [first.SrcBlend, first.DestBlend, first.SrcBlendAlpha, first.DestBlendAlpha].into_iter().any(second_output);
-    if !unblended.is_empty() {
+    if unblended {
         out.IndependentBlendEnable = true.into();
-        for i in unblended {
-            out.RenderTarget[i].BlendEnable = false.into();
-        }
     } else if !engine.IndependentBlendEnable.as_bool() {
         return *engine;
     } else if used == 1 && two_outputs {
@@ -1576,7 +1635,7 @@ pub(crate) mod tests {
     #[test]
     fn background_promotion_counts_a_worker_failure_once_before_another_request() {
         let new = || {
-            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false });
             Made::new(plan, None, Rectangles::No, None, NAMELESS)
         };
         let (asked, failed) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -1749,6 +1808,9 @@ pub(crate) mod tests {
         each.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC1_ALPHA;
         assert_eq!(enabled(&blend(&each, &drawing_to(&[COLOUR]))), [true, false, false, false, false, false, false, false]);
         assert_eq!(blend(&each, &drawing_to(&[COLOUR, COLOUR])), each);
+        let integer = DXGI_FORMAT_R32_UINT;
+        assert_eq!(enabled(&blend(&each, &drawing_to(&[integer]))), [false, true, true, true, true, true, true, true]);
+        assert_eq!(enabled(&blend(&each, &drawing_to(&[integer; 8]))), [false; 8]);
     }
 
     /// Whatever is changed in a description, another pipeline comes of it.
@@ -2006,7 +2068,10 @@ pub(crate) mod tests {
         assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
         assert!(soon.iter().all(|m| m.state().is_some() && m.asked_soon().is_some()) && ahead[0].asked_soon().is_none());
         // Asked for once more it is not made again.
+        assert_eq!((stats.compile_starts, stats.soon_resident), (4, 0));
         pipelines.soon(&with_mask(1), false);
+        assert_eq!(pipelines.stats().soon_resident, 1);
+        assert_eq!(pipelines.stats().compile_starts, 4);
         let q = lock(&pipelines.shared.queues);
         assert!(q.now.is_empty() && q.soon.is_empty() && q.ahead.is_empty());
     }
@@ -2031,7 +2096,7 @@ pub(crate) mod tests {
     /// Without a card: only who makes it, and how.
     #[test]
     fn a_draw_that_waits_hurries_the_thread_that_makes_it() {
-        let plan = || Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+        let plan = || Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false });
         let made = || Arc::new(Made::new(plan(), None, Rectangles::No, None, NAMELESS));
         // SAFETY: this thread's own.
         let mine = || unsafe { GetThreadPriority(GetCurrentThread()) };
@@ -2090,7 +2155,7 @@ pub(crate) mod tests {
         let mut took = [Vec::new(), Vec::new()];
         for n in 0..20 {
             let hurried = n % 2 == 1;
-            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false });
             let made = Arc::new(Made::new(plan, None, Rectangles::No, None, NAMELESS));
             made.asked.store(AHEAD, Ordering::Release);
             let (begun, is_begun) = std::sync::mpsc::channel();
@@ -2140,6 +2205,26 @@ pub(crate) mod tests {
         assert!(pipelines.get(&with_mask(1000), false).wait(Duration::from_secs(20)).is_some());
         assert!(all.iter().all(|m| m.wait(Duration::from_secs(20)).is_some()));
         assert_eq!(pipelines.stats().made, 201);
+    }
+
+    #[test]
+    fn whoever_waits_is_woken_only_once_it_is_listed() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let (Some(device), Some(pack)) = (device(), small_pack("listed")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
+        let long = Duration::from_secs(20);
+        // The thread that makes it cannot list it as long as this is held.
+        let there = lock(&pipelines.shared.there);
+        let made = pipelines.prepare(&described(V_TRIANGLE, None, depth_alone()), false);
+        let began = Instant::now();
+        while pipelines.stats().made == 0 && began.elapsed() < long {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(pipelines.stats().made, 1);
+        assert!(made.wait(Duration::from_millis(200)).is_none());
+        drop(there);
+        assert!(made.wait(long).is_some());
+        assert_eq!(lock(&pipelines.shared.there).len(), 1);
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub(crate) struct Drawn {
 #[derive(Default)]
 struct Said<'a> {
     met: Vec<(Wanted, &'a [u8])>,
-    lists: Vec<(usize, Vec<usize>)>,
+    lists: Vec<(usize, &'a [[u8; 16]])>,
     names: HashMap<Name, usize>,
     whole: usize,
 }
@@ -54,8 +54,7 @@ impl<'a> Said<'a> {
         while let Some((words, kind)) = one(rest) {
             rest = &rest[BEFORE + words.len()..];
             if let Some(names) = words.strip_prefix(&NAMES).filter(|_| kind == USED) {
-                let known = |n: &[u8]| said.names.get(&Name::from_le_bytes(n.try_into().expect("sixteen bytes"))).copied();
-                said.lists.push((said.met.len(), names.as_chunks::<16>().0.iter().filter_map(|n| known(n)).collect()));
+                said.lists.push((said.met.len(), names.as_chunks::<16>().0));
             } else if let Ok(of) = created::pipeline(words) {
                 let quad = kind != 0;
                 said.names.entry(name_of(&of, quad)).or_insert_with(|| {
@@ -70,12 +69,30 @@ impl<'a> Said<'a> {
 
     /// The numbers of the pipelines, first what the next run is likely to want: what was drawn with last, which the last list says, and what was met
     /// after it; then what the lists before that say, the later first; and the rest as it was met.
-    fn by_use(&self) -> Vec<usize> {
+    /// Count every name known when its list was written, including repeats, towards the size limit.
+    fn by_use(&self) -> (Vec<usize>, usize) {
         let all = self.met.len();
+        let mut order = Vec::with_capacity(all);
         let mut seen = vec![false; all];
-        let after = self.lists.last().map_or(all, |l| l.0);
-        let listed = self.lists.iter().rev().enumerate().flat_map(|(i, l)| l.1.iter().copied().chain(if i == 0 { after..all } else { 0..0 }));
-        listed.chain(0..all).filter(|&i| !std::mem::replace(&mut seen[i], true)).collect()
+        let mut add = |i: usize| {
+            if !std::mem::replace(&mut seen[i], true) {
+                order.push(i);
+            }
+        };
+        let mut bytes = 0;
+        for (list, &(known, names)) in self.lists.iter().rev().enumerate() {
+            for &name in names {
+                if let Some(&i) = self.names.get(&Name::from_le_bytes(name)) && i < known {
+                    bytes += 16;
+                    add(i);
+                }
+            }
+            if list == 0 {
+                (known..all).for_each(&mut add);
+            }
+        }
+        (0..all).for_each(add);
+        (order, bytes)
     }
 }
 
@@ -90,18 +107,30 @@ fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 impl Drawn {
-    /// The list of a folder, and what stands in it: first what this run is likely to draw with.
+    #[cfg(test)]
     pub(crate) fn open(folder: &Path) -> Result<(Drawn, Vec<Wanted>), String> {
+        Self::first(folder, usize::MAX)
+    }
+
+    /// Keep the whole list on disk and remember every name. Return only the first pipelines in draw order.
+    pub(crate) fn first(folder: &Path, limit: usize) -> Result<(Drawn, Vec<Wanted>), String> {
         let path = folder.join(FILE);
         let of = |e: std::io::Error| format!("{}: {e}", path.display());
         std::fs::create_dir_all(folder).map_err(of)?;
         let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(of)?;
         let have = std::fs::read(&path).map_err(of)?;
-        let said = Said::of(&have);
-        let order = said.by_use();
+        let mut said = Said::of(&have);
+        let (order, listed) = said.by_use();
+        drop(said.lists);
         let mut whole = said.whole;
-        if said.lists.iter().map(|l| 16 * l.1.len()).sum::<usize>() > LISTS {
-            let anew = order.iter().fold(TAG.to_vec(), |all, &i| [all, record(said.met[i].1, u32::from(said.met[i].0.1))].concat());
+        if listed > LISTS {
+            let bytes = TAG.len() + said.met.iter().map(|(_, words)| BEFORE + words.len()).sum::<usize>();
+            let mut anew = Vec::with_capacity(bytes);
+            anew.extend_from_slice(TAG);
+            for &i in &order {
+                let ((_, quad), words) = &said.met[i];
+                anew.extend_from_slice(&record(words, u32::from(*quad)));
+            }
             drop(file);
             match replace(&path, &anew) {
                 Ok(()) => whole = anew.len(),
@@ -113,8 +142,16 @@ impl Drawn {
         if whole == 0 {
             file.write_all(TAG).map_err(of)?;
         }
-        let known = said.names.keys().copied().collect();
-        Ok((Drawn { known: Mutex::new((file, known)) }, order.iter().map(|&i| said.met[i].0.clone()).collect()))
+        let known = said.names.into_keys().collect();
+        let wanted = order
+            .into_iter()
+            .take(limit)
+            .map(|i| {
+                let (of, quad) = &mut said.met[i].0;
+                (Pipeline { graphics: of.graphics.take(), ..*of }, *quad)
+            })
+            .collect();
+        Ok((Drawn { known: Mutex::new((file, known)) }, wanted))
     }
 
     /// Something is drawn with a pipeline. `words`: how the engine described it.
@@ -456,6 +493,50 @@ mod tests {
         let (whole, form, masked) = (name_of(&world, false), name_of(&small, false), name_of(&world, true));
         assert_eq!(names(vec![world.clone()]), [(3, whole), (4, form), (4, masked)]);
         assert_eq!(names(vec![world, small]), [(3, whole), (3, form), (4, masked)]);
+    }
+
+    #[test]
+    fn a_list_cannot_name_a_later_pipeline() {
+        let mut have = TAG.to_vec();
+        have.extend(record(&compute(7), 0));
+        let mut list = NAMES.to_vec();
+        for hash in [9, 7, 7, 9] {
+            list.extend(name_of(&of(&compute(hash)), false).to_le_bytes());
+        }
+        list.extend([0; 15]);
+        have.extend(record(&list, USED));
+        have.extend(record(&compute(9), 0));
+
+        let said = Said::of(&have);
+        assert_eq!(said.by_use(), (vec![0, 1], 32));
+    }
+
+    #[test]
+    fn opening_a_prefix_keeps_the_full_history() {
+        let at = folder("prefix");
+        let (drawn, _) = Drawn::open(&at).unwrap();
+        for hash in [1, 2, 3] {
+            drawn.note(&of(&compute(hash)), false, &compute(hash));
+        }
+        drawn.lately(&vec![name_of(&of(&compute(3)), false); LISTS / 16 + 1]);
+        drop(drawn);
+
+        let (drawn, first) = Drawn::first(&at, 1).unwrap();
+        assert_eq!(hashes(&first), [(3, 0, false)]);
+        assert_eq!(drawn.len(), 3);
+        let path = at.join(FILE);
+        let saved = std::fs::read(&path).unwrap();
+        assert!(saved.len() < 1000);
+        drawn.note(&of(&compute(2)), false, &compute(2));
+        drop(drawn);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        let (drawn, none) = Drawn::first(&at, 0).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(drawn.len(), 3);
+        drawn.note(&of(&compute(4)), false, &compute(4));
+        drop(drawn);
+        assert_eq!(hashes(&Drawn::open(&at).unwrap().1), [(3, 0, false), (1, 0, false), (2, 0, false), (4, 0, false)]);
+        let _ = std::fs::remove_dir_all(&at);
     }
 
     #[test]

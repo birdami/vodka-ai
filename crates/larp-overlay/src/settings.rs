@@ -135,6 +135,11 @@ impl SettingsView {
         draw::panel(self, theme, scale, opacity, true)
     }
 
+    /// The Native panel size and premultiplied BGRA texels, ready for upload.
+    pub fn draw_native_bgra(&self, theme: &Theme, scale: f32, opacity: u32) -> crate::canvas::BgraPicture {
+        draw::panel_bgra(self, theme, scale, opacity)
+    }
+
     /// What is at `at`, in design units from the panel's top left corner.
     pub fn target(&self, at: Point) -> Option<Target> {
         layout::target(self, at)

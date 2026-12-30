@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Share the CPU image only where the texture keeps it.
 //! What the engine has where it kept the address of a texture's memory: a handle of ours.
 //!
 //! The functions in which the engine took such memory, grew it, gave it back and made views of it are replaced ([`crate::engine`], its `textures`).
@@ -71,9 +72,9 @@ pub(crate) struct Loaded {
 }
 
 /// One level as the engine's processor can read it: rows (of blocks) without gaps, slice after slice.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct CpuImage {
-    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) bytes: Vec<u8>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     /// Or its slices.
@@ -160,7 +161,7 @@ pub(crate) fn release(handle: u64) {
 }
 
 /// The finest level of a texture that was handed out for the engine's processor. `None`: it is not there yet.
-pub(crate) fn cpu_image(handle: u64) -> Option<CpuImage> {
+pub(crate) fn cpu_image(handle: u64) -> Option<Arc<CpuImage>> {
     ask(|f| f.cpu_image(handle), || None)
 }
 

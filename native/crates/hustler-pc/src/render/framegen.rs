@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-29. Reuse one existing source after an exclusive AMD takeover.
+// VODKA Continued, 2026-12-29. Reuse one staging texture when only AMD's swap chain can use it.
 // VODKA Continued, 2026-12-28. Match skuza-oss's XeSS startup overrides (8c65543e) in Native.
 // VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
 // VODKA Continued, 2026-12-28. Adapt Sanjxz's DLSS-G extent checks (626106f7) and pause on missing inputs.
@@ -13,7 +15,6 @@
 //! The call comes on a thread that records, the present on the one that feeds the queues, and the next frame is recorded meanwhile. So copies of
 //! depth and motion are made where the upscaler is called ([`copies`]), they travel with the list that recorded them ([`recorded`])
 //! until that goes to the card ([`went`]), and the present takes them ([`present`]). (As in larp-dilih 1.2.2, whose code much of this is: GPL-3.0.)
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -27,10 +28,10 @@ use crate::d3d::err;
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 /// What a picture without the interface is in between its uses.
 const BARE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-/// Copies taken in turn: Streamline reads a frame's after its present, in work of its own.
+/// Pictures without the interface and denoiser targets rotate through these slots.
 pub(super) const SETS: usize = 4;
-/// And so many presents nothing it was given goes.
-const KEPT: usize = 8;
+/// Copy pairs can stay with their presentation flights until the fence passes.
+const KEPT: usize = super::screen::IN_THE_AIR;
 
 fn held<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -376,16 +377,25 @@ pub(super) fn texture(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, state: 
 pub(super) struct Copies {
     pub(super) depth: ID3D12Resource,
     pub(super) motion: ID3D12Resource,
-    of: [(u64, u32, i32); 2],
+    sizes: [(u64, u32); 2],
     pub(super) resolve: std::sync::OnceLock<super::dlss::resolve::Pass>,
+}
+
+// CopyResource copies every subresource. Only discard properties that we
+// also discard when creating the destination, as in Legacy's input_copies.
+fn copy_description(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
+    desc.Alignment = 0;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    desc
 }
 
 #[derive(Default)]
 pub(super) struct Sets {
     all: Vec<Arc<Copies>>,
-    next: usize,
+    made_for: Option<[D3D12_RESOURCE_DESC; 2]>,
 }
-static SETS_MADE: Mutex<Sets> = Mutex::new(Sets { all: Vec::new(), next: 0 });
+static SETS_MADE: Mutex<Sets> = Mutex::new(Sets { all: Vec::new(), made_for: None });
 
 /// What the upscaler's call says of a frame.
 #[derive(Clone, Copy)]
@@ -418,7 +428,7 @@ impl Inputs {
 
     pub(super) fn fits(&self) -> bool {
         let s = self.said;
-        s.frame_ms.is_finite() && streamline::fit(s.jitter, s.motion_scale, s.planes, [s.render, s.motion_size], self.copies.of.map(|(w, h, _)| (w, h)))
+        s.frame_ms.is_finite() && streamline::fit(s.jitter, s.motion_scale, s.planes, [s.render, s.motion_size], self.copies.sizes)
     }
 
     #[cfg(test)]
@@ -430,7 +440,7 @@ impl Inputs {
 impl Inputs {
     #[cfg(test)]
     pub(super) fn test(depth: ID3D12Resource, motion: ID3D12Resource, said: Said) -> Self {
-        let copies = Arc::new(Copies { depth, motion, resolve: Default::default(), of: [(0, 0, 0); 2] });
+        let copies = Arc::new(Copies { depth, motion, resolve: Default::default(), sizes: [(0, 0); 2] });
         Self { copies, said, consumed: framewarp::snapshot_consumed(), view: None }
     }
 }
@@ -438,7 +448,7 @@ impl Inputs {
 impl Inputs {
     pub(super) fn warp(&self) -> Option<framewarp::WarpFrameInputs> {
         let s = self.said;
-        let (width, height, _) = self.copies.of[0];
+        let (width, height) = self.copies.sizes[0];
         if s.render.contains(&0) || u64::from(s.render[0]) > width || s.render[1] > height {
             return None;
         }
@@ -459,7 +469,7 @@ pub(super) fn synthetic(depth: &ID3D12Resource, size: [u32; 2], view: View, cons
     // No generation in the hidden-window test. Only the depth is sampled.
     let copies = Arc::new(Copies {
         depth: depth.clone(), motion: depth.clone(), resolve: Default::default(),
-        of: [(size[0].into(), size[1], 41); 2],
+        sizes: [(size[0].into(), size[1]); 2],
     });
     let said = Said {
         frame_ms: 16.0, render: size, motion_size: size, motion_scale: [1.0; 2], jitter: [0.0; 2], reset: false,
@@ -490,25 +500,20 @@ pub(super) unsafe fn copy_into(
     sets: &mut Sets, device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, depth: &ID3D12Resource, motion: &ID3D12Resource,
 ) -> Result<Arc<Copies>, String> {
     // SAFETY: descriptions of live textures.
-    let descs = unsafe { [depth.GetDesc(), motion.GetDesc()] };
-    let of = descs.each_ref().map(|d| (d.Width, d.Height, d.Format.0));
+    let made_for = unsafe { [depth.GetDesc(), motion.GetDesc()] }.map(copy_description);
     let set = {
-        if sets.all.first().is_some_and(|c| c.of != of) {
-            // (Who still has one keeps it.)
-            (sets.all, sets.next) = (Vec::new(), 0);
+        if sets.made_for != Some(made_for) {
+            // Submitted lists and presents keep their own references.
+            sets.all.clear();
+            sets.made_for = Some(made_for);
         }
         if let Some(free) = sets.all.iter().find(|set| Arc::strong_count(set) == 1) {
             free.clone()
         } else if sets.all.len() < KEPT + SETS {
-            let like = |mut desc: D3D12_RESOURCE_DESC| {
-                desc.Alignment = 0;
-                desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-                desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-                desc
-            };
-            let [d, m] = descs.map(like);
+            let [d, m] = made_for;
             let made = Arc::new(Copies {
-                depth: texture(device, &d, REST)?, motion: texture(device, &m, REST)?, of, resolve: Default::default(),
+                depth: texture(device, &d, REST)?, motion: texture(device, &m, REST)?,
+                sizes: made_for.map(|desc| (desc.Width, desc.Height)), resolve: Default::default(),
             });
             sets.all.push(made.clone());
             made
@@ -575,16 +580,39 @@ pub(super) struct Bare {
 }
 
 impl Bare {
-    pub(super) fn next(there: &mut Option<Bare>, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE), String> {
-        if there.as_ref().is_none_or(|b| b.of != (size, format)) {
-            *there = Some(Bare::new(device, size, format)?);
+    // AMD copies the draw on the same direct list into its own asynchronous ring.
+    // Keep all slots when Intel could take over without a resize.
+    fn slots(amd_copy: bool, intel: bool, streamline: bool) -> usize {
+        if amd_copy && !intel && !streamline { 1 } else { SETS }
+    }
+
+    // The old owner has stopped. Keep the existing RTV heap and let
+    // each flight release its own reference when its list is reused.
+    pub(super) fn adopt_amd(&mut self) {
+        let slots = Self::slots(true, Xess::current().available(), streamline::ready());
+        if slots < self.all.len() {
+            self.all.truncate(slots);
+            self.next = 0;
+        }
+    }
+
+    pub(super) fn single(&self) -> bool {
+        self.all.len() == 1
+    }
+
+    pub(super) fn next(
+        there: &mut Option<Bare>, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, amd_copy: bool,
+    ) -> Result<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE), String> {
+        if there.as_ref().is_none_or(|b| b.of != (size, format) || (!amd_copy && b.all.len() < SETS)) {
+            let slots = Self::slots(amd_copy, Xess::current().available(), streamline::ready());
+            *there = Some(Bare::new(device, size, format, slots)?);
         }
         let b = there.as_mut().ok_or("just made")?;
         b.next = (b.next + 1) % b.all.len();
         Ok(b.all[b.next].clone())
     }
 
-    fn new(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<Bare, String> {
+    fn new(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT, slots: usize) -> Result<Bare, String> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: size[0].into(),
@@ -596,7 +624,7 @@ impl Bare {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
-        let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: SETS as u32, ..Default::default() };
+        let heap = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: slots as u32, ..Default::default() };
         // SAFETY: plain creations; as many views as the heap has room for.
         unsafe {
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&heap).map_err(err("views for frame generation"))?;
@@ -608,7 +636,7 @@ impl Bare {
                 device.CreateRenderTargetView(&made, None, at);
                 Ok::<_, String>((made, at))
             };
-            Ok(Bare { of: (size, format), all: (0..SETS).map(one).collect::<Result<_, _>>()?, _views: views, next: 0 })
+            Ok(Bare { of: (size, format), all: (0..slots).map(one).collect::<Result<_, _>>()?, _views: views, next: 0 })
         }
     }
 
@@ -627,13 +655,14 @@ impl Bare {
     }
 }
 
-type Given = Option<(Arc<Copies>, Option<ID3D12Resource>, Option<(ID3D12Resource, [u32; 2])>)>;
-static GIVEN: Mutex<VecDeque<Given>> = Mutex::new(VecDeque::new());
 static EARLIER: Mutex<Option<View>> = Mutex::new(None);
 
-/// Right before the present of the frame `number`: Streamline is given what there is of it. `bare`: its picture without the interface.
+/// Streamline records copies of the inputs on the open presentation list.
 /// Returns whether to ask Streamline for its counters after this present.
-pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Option<ID3D12Resource>, field: Option<(ID3D12Resource, [u32; 2])>, size: [u32; 2], buffers: u32) -> bool {
+pub(super) fn present(
+    number: u64, count: u32, inputs: Option<(&Inputs, &ID3D12GraphicsCommandList7)>,
+    bare: Option<&ID3D12Resource>, field: Option<&(ID3D12Resource, [u32; 2])>, size: [u32; 2], buffers: u32,
+) -> bool {
     if count == 0 {
         // Finish the resize pause or retry Off while the last accepted options
         // are still On, even if there is no new upscaler input.
@@ -648,9 +677,10 @@ pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Opt
         return false;
     }
     let mut earlier = held(&EARLIER);
-    let view = inputs.as_ref().and_then(Inputs::view);
+    let view = inputs.and_then(|(i, _)| i.view());
     let camera = view.as_ref().map(|view| for_streamline(view, earlier.as_ref().unwrap_or(view)));
-    let frame = inputs.as_ref().map(|i| streamline::Frame {
+    let frame = inputs.map(|(i, list)| streamline::Frame {
+        list,
         depth: &i.copies.depth,
         vectors: &i.copies.motion,
         render: i.said.render,
@@ -664,16 +694,11 @@ pub(super) fn present(number: u64, count: u32, inputs: Option<Inputs>, bare: Opt
         depth_inverted: i.said.depth_inverted,
         vectors_jittered: i.said.motion_jittered,
         camera,
-        distortion: field.as_ref().map(|(resource, size)| (resource, *size)),
-        hudless: bare.as_ref().map(|t| (t, BARE_REST.0 as u32)),
+        distortion: field.map(|(resource, size)| (resource, *size)),
+        hudless: bare.map(|t| (t, BARE_REST.0 as u32)),
     });
     let generated = streamline::present(number, frame.as_ref(), size, buffers, count);
     *earlier = if generated { view } else { None };
-    let mut given = held(&GIVEN);
-    given.push_back(inputs.map(|i| (i.copies, bare, field)));
-    while given.len() > KEPT {
-        given.pop_front();
-    }
     true
 }
 
@@ -859,6 +884,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copy_description_preserves_subresources_and_sampling() {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 32,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT(41),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let key = copy_description(desc);
+        assert_eq!(key, copy_description(D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..desc }));
+        for other in [
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..desc },
+        ] {
+            assert_ne!(key, copy_description(other));
+        }
+    }
+
+    #[test]
+    fn copy_pool_replaces_idle_pairs_when_either_texture_changes_shape() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut sets = Sets::default();
+        let mut copy = |depth_mips, motion_layers| {
+            let source = |format, mips, layers| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 32,
+                    DepthOrArraySize: layers, MipLevels: mips, Format: DXGI_FORMAT(format),
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                texture(&gpu.device, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE).unwrap()
+            };
+            let depth = source(41, depth_mips, 1);
+            let motion = source(34, 1, motion_layers);
+            let mut pair = None;
+            // SAFETY: the sources stay in COPY_SOURCE until run waits for the list.
+            gpu.run(|list| unsafe {
+                let copies = copy_into(&mut sets, &gpu.device, list, &depth, &motion).unwrap();
+                assert_eq!(copies.depth.GetDesc().MipLevels, depth_mips);
+                assert_eq!(copies.motion.GetDesc().DepthOrArraySize, motion_layers);
+                pair = Some(copies);
+            });
+            pair.unwrap()
+        };
+        let leased = copy(1, 1);
+        let idle = copy(1, 1);
+        assert!(!Arc::ptr_eq(&leased, &idle));
+        let depth = idle.depth.clone();
+        drop(idle);
+        assert_eq!(copy(1, 1).depth, depth);
+        drop(copy(2, 1));
+        drop(copy(2, 2));
+        assert_eq!(Arc::strong_count(&leased), 1);
+    }
+
+    #[test]
     fn f9_reads_the_last_present_for_fsr_and_xess() {
         // Run in a child so the global presentation counters cannot race other tests.
         const CASE: &str = "VODKA_TEST_F9_PRESENT";
@@ -988,6 +1071,16 @@ mod tests {
         assert!(!direct_request(1, 1, true, true));
         assert!(!direct_request(3, 1, true, false));
         assert!(direct_request(3, 1, false, true));
+    }
+
+    #[test]
+    fn only_an_exclusive_amd_copy_reuses_one_staging_picture() {
+        for intel in [false, true] {
+            for streamline in [false, true] {
+                assert_eq!(Bare::slots(false, intel, streamline), SETS);
+                assert_eq!(Bare::slots(true, intel, streamline), if intel || streamline { SETS } else { 1 });
+            }
+        }
     }
 
     #[test]

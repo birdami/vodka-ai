@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Pack short ranges in the streamed page return queue.
 //! The pool of what is streamed ("Memory" in docs/PC_SYSTEM.md).
 //!
 //! The engine asks for the memory of a resource as a list: chunks for the processor, then chunks for the card, all of them or none. The console's
@@ -8,8 +9,8 @@
 //! that is a multiple of the next power of two: that makes it easy to find room and to join what comes back, and wastes nothing but addresses.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use super::memory::{self, PAGE};
 
@@ -149,7 +150,7 @@ struct Kept {
     is: Box<[u64]>,
     pages: u32,
     /// As they came. (What is no longer kept stays in here until its turn comes.)
-    order: VecDeque<(u32, u32)>,
+    order: VecDeque<u32>,
     most: u32,
 }
 
@@ -199,16 +200,49 @@ impl Kept {
             }
         }
         self.pages += pages;
-        self.order.push_back((page, pages));
+        // Pack a 20-bit page index and a 12-bit page count. A zero
+        // count marks a wide entry. Keep every range in arrival order.
+        if page < 1 << 20 && pages < 4096 {
+            self.order.push_back(page | (pages << 20));
+        } else {
+            self.push_large(page, pages);
+        }
+        if self.pages > self.most {
+            self.drain(&mut gone);
+        }
+    }
+
+    #[cold]
+    fn push_large(&mut self, page: u32, pages: u32) {
+        // The largest block is 2^20 pages. Store its length minus one
+        // in the low bits and leave the full page index in the next word.
+        const { assert!(ORDERS <= 21) }
+        debug_assert!((1..=1 << 20).contains(&pages));
+        self.order.push_back(pages - 1);
+        self.order.push_back(page);
+    }
+
+    #[inline(never)]
+    fn drain(&mut self, gone: &mut impl FnMut(u32, u32)) {
         while self.pages > self.most {
-            let Some((from, n)) = self.order.pop_front() else { return };
+            let Some(word) = self.order.pop_front() else {
+                return;
+            };
+            let (from, n) = if word >= 1 << 20 {
+                (word & ((1 << 20) - 1), word >> 20)
+            } else {
+                let Some(from) = self.order.pop_front() else {
+                    return;
+                };
+                (from, word + 1)
+            };
             if n == 1 {
                 if self.take(from, n) {
                     gone(from, 1);
                 }
                 continue;
             }
-            self.release(from, n, &mut gone);
+            self.release(from, n, gone);
         }
     }
 
@@ -581,6 +615,8 @@ mod place {
     pub const SHARES: usize = 0x98D_26E0;
     /// Bytes in use for each kind, in the same order as the budgets.
     pub const OF_KINDS: usize = 0x9C3_E120;
+    /// Whether the engine can reduce streamed texture dimensions when over their category budgets.
+    pub const SHRINK_TEXTURES: usize = 0x712_9388;
 }
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
@@ -642,8 +678,73 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     }
 }
 
+// Adapted from trustno1-coder, TrustNo1/Darner commit 491b969720b9 (GPL-3.0-or-later).
+static TEXTURE_SHRINK: OnceLock<TextureShrink<'static>> = OnceLock::new();
+
+struct TextureShrink<'a> {
+    flag: &'a AtomicU8,
+    samples: Mutex<BudgetSamples>,
+}
+
+#[derive(Default)]
+struct BudgetSamples {
+    last: Option<Instant>,
+    missed_last: bool,
+}
+
+impl<'a> TextureShrink<'a> {
+    fn opt_in(value: Option<&str>, flag: impl FnOnce() -> &'a AtomicU8) -> Option<Self> {
+        (value.map(str::trim) == Some("1")).then(|| Self { flag: flag(), samples: Mutex::default() })
+    }
+
+    /// Only one caller samples the budget at a time, with at least a second between samples.
+    fn poll(&self, now: Instant, memory: impl FnOnce() -> Option<[u64; 2]>) {
+        let mut samples = match self.samples.try_lock() {
+            Ok(samples) => samples,
+            Err(TryLockError::WouldBlock) => return,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if samples.last.is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1)) {
+            return;
+        }
+        samples.last = Some(now);
+
+        let active = self.flag.load(Relaxed) != 0;
+        let reading = memory();
+        let next = match reading {
+            Some(usage) => should_shrink_textures(active, usage),
+            // Keep an active step-down through one missed sample, but don't rely on stale pressure indefinitely.
+            None => active && !samples.missed_last,
+        };
+        samples.missed_last = reading.is_none();
+        if active != next {
+            self.flag.store(u8::from(next), Relaxed);
+            if next {
+                tracing::info!("streamed memory: texture step-down enabled above the local memory budget");
+            } else {
+                tracing::info!("streamed memory: texture step-down disabled");
+            }
+        }
+    }
+}
+
+fn should_shrink_textures(active: bool, [used, budget]: [u64; 2]) -> bool {
+    const RECOVERY: u64 = 512 << 20;
+    // Small card budgets need a reachable recovery margin too.
+    used > budget || (active && budget - used < RECOVERY.min(budget / 8))
+}
+
+/// Let the engine choose texture dimensions for subsequent lists. The pool allocates every
+/// processor and card chunk at the size and alignment the engine requests.
+fn update_texture_shrink() {
+    if let Some(shrink) = TEXTURE_SHRINK.get() {
+        shrink.poll(Instant::now(), crate::render::card_memory_used);
+    }
+}
+
 /// The engine wants the memory of a list. (What it passes first are the console's orders for its page tables.)
 extern "system" fn hand_out(_orders: usize, list: *mut u8) -> bool {
+    update_texture_shrink();
     let Some(mut pool) = pool() else { return false };
     // SAFETY: the engine's list, which is this call's.
     if pool.hand_out(unsafe { List::new(list) }) {
@@ -693,6 +794,8 @@ fn full_line(refused: u64, used: [u64; KINDS]) -> String {
 
 /// How it stands, for the log.
 pub(super) fn line() -> String {
+    // Sample from the renderer's periodic report too, including when no new lists come in.
+    update_texture_shrink();
     let Some(mut pool) = pool() else { return "streamed memory: none yet".into() };
     let counts = std::mem::take(&mut pool.counts);
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
@@ -731,7 +834,17 @@ pub(super) unsafe fn install(base: usize, asked: Asked) -> Result<(), String> {
     replace("a list out", 0x14_C640, &[0x41, 0x56, 0x56, 0x57, 0x53], hand_out as *const () as usize)?;
     replace("a list back", 0x4F8_ED40, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], give_back as *const () as usize)?;
     replace("the console's pages", 0x4FF_D920, &[0x41, 0x56, 0x56, 0x57, 0x53], no_pages as *const () as usize)?;
-    replace("the cache's lines", 0x50F_75C0, &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04], nothing_to_write_back as *const () as usize)
+    replace("the cache's lines", 0x50F_75C0, &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04], nothing_to_write_back as *const () as usize)?;
+
+    let requested = std::env::var("LARP_PC_STREAM_SHRINK").ok();
+    if let Some(shrink) = TextureShrink::opt_in(requested.as_deref(), || {
+        // SAFETY: the supported build keeps this byte mapped for the lifetime of the process.
+        // The engine only reads it with byte loads and TextureShrink serializes all writes.
+        unsafe { AtomicU8::from_ptr((base + place::SHRINK_TEXTURES) as *mut u8) }
+    }) {
+        let _ = TEXTURE_SHRINK.set(shrink);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

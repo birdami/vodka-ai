@@ -21,6 +21,7 @@
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1191 at dfbda9677450976d766a3a41e59728d37e3bfb73
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1192, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
+// VODKA Continued, 2026-12-30. Initialize retained assets in the recorder fixture.
 //! The recorder with a context a test makes up: the engine's memory by its offsets, stand-ins for its functions, small programs of the
 //! finished programs' kind, and the card to say what came of it.
 use std::collections::HashMap;
@@ -239,7 +240,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -585,7 +586,7 @@ fn table_words_reuse_only_their_own_fresh_buffer() {
     });
     let reused = || d.r.views.counts.reused_buffers();
     for slot_entries in [vec![], vec![(TABLE_A, 0)]] {
-        let plan = Plan { slot_entries, system: None, stages: Vec::new(), dwords: 0 };
+        let plan = Plan { slot_entries, system: None, stages: Vec::new(), dwords: 0, inputs: false };
         d.rec.tables[0][0] = Table { run: NONE, cells: entries.to_vec(), ..Table::default() };
         let before = reused();
         // SAFETY: the desk owns both records and the buffer stays live.
@@ -688,7 +689,7 @@ fn ready_table_words_change_with_the_numbered_entries() {
     persistent(&d);
     // Both 20 and 22 have short addresses. Each slot requires one of
     // those entries to be a descriptor number instead.
-    let plan = Plan { slot_entries: vec![(TABLE_A, 0), (TABLE_B, 2)], system: None, stages: Vec::new(), dwords: 0 };
+    let plan = Plan { slot_entries: vec![(TABLE_A, 0), (TABLE_B, 2)], system: None, stages: Vec::new(), dwords: 0, inputs: false };
     let layout = d.layout(3, &[], &[], &[]);
     d.rec.tables[0][0] = Table { layout, run: 20, ..Table::default() };
     // SAFETY: the layout, immutable plan and three persistent views live through these lookups.
@@ -719,24 +720,27 @@ fn copied_views_keep_slot_order_and_length_until_invalidated() {
 
 #[test]
 fn view_runs_follow_root_slots_and_expire_with_the_list() {
+    let make_tables = |stamps: [u64; 4]| {
+        stamps.map(|stamp| Table { stamp, ..Table::default() })
+    };
     let mut roots = Roots { tables: [(1, 0), (2, 1), (3, 255), (0, 0)], ..Roots::default() };
     let mut runs = Runs::default();
-    let run = Run { param: 0, count: 2, views: Vec::new() };
+    let run = Run { param: 0, count: 2, views: Vec::new(), used_slots: [0xff; 4], all_slots: true, half_mask: 0, any_half_high: false };
     let other = run.clone();
-    let stamps = [BUILT_TABLE | 1, 1 << 40, 1 << 40 | 1, 0];
-    let first = RunKey::new(&run, stamps, &roots);
+    let tables = make_tables([BUILT_TABLE | 1, 1 << 40, 1 << 40 | 1, 0]);
+    let first = RunKey::new(&run, &tables, &roots);
     runs.remember(0, first, (40, 1));
     assert!(runs.other.is_empty());
-    let collision = RunKey::new(&other, stamps, &roots);
+    let collision = RunKey::new(&other, &tables, &roots);
     assert_eq!(runs.get(0, &collision), None);
     runs.remember(0, collision, (50, 2));
     roots.tables[0].1 = 1;
     roots.tables[1].1 = 0;
-    let swapped = RunKey::new(&run, stamps, &roots);
+    let swapped = RunKey::new(&run, &tables, &roots);
     assert_eq!(runs.get(0, &swapped), None);
     runs.remember(0, swapped, (60, 3));
     roots.tables[2].0 = 0;
-    assert_eq!(runs.get(0, &RunKey::new(&run, stamps, &roots)), None);
+    assert_eq!(runs.get(0, &RunKey::new(&run, &tables, &roots)), None);
     assert_eq!(runs.get(0, &first), Some(&(40, 1)));
     assert_eq!(runs.get(0, &collision), Some(&(50, 2)));
     assert_eq!(runs.get(0, &swapped), Some(&(60, 3)));
@@ -751,13 +755,70 @@ fn view_runs_follow_root_slots_and_expire_with_the_list() {
     assert_eq!(runs.get(0, &first), None, "a rebuilt table supersedes its previous serial");
     assert_eq!(runs.get(0, &changed), Some(&(80, 0)));
     let high = Run { param: 63, ..run.clone() };
-    let last = RunKey::new(&high, stamps, &roots);
+    let last = RunKey::new(&high, &tables, &roots);
     runs.remember(63, last, (90, 0));
     assert_eq!(runs.get(63, &last), Some(&(90, 0)));
     runs.clear();
     assert_eq!(runs.get(0, &changed), None);
     assert_eq!(runs.get(0, &swapped), None);
     assert_eq!(runs.get(63, &last), None);
+}
+
+#[test]
+fn run_key_ignores_unrelated_tables_and_tracks_used_slots() {
+    let make_tables = |stamps: [u64; 4]| stamps.map(|stamp| Table { stamp, ..Table::default() });
+    let mut roots = Roots { tables: [(1, 2), (2, 5), (3, 7), (4, 9)], ..Roots::default() };
+    let run = Run {
+        param: 4,
+        count: 2,
+        views: Vec::new(),
+        used_slots: [5, 0xff, 0xff, 0xff],
+        all_slots: false,
+        half_mask: 0,
+        any_half_high: false,
+    };
+    let t1 = make_tables([BUILT_TABLE | 1, 1 << 40 | 10, BUILT_TABLE | 2, BUILT_TABLE | 3]);
+    let k1 = RunKey::new(&run, &t1, &roots);
+    // Changing stamps of unused tables (0, 2, 3) keeps the RunKey identical.
+    let t2 = make_tables([BUILT_TABLE | 99, 1 << 40 | 10, BUILT_TABLE | 88, BUILT_TABLE | 77]);
+    assert_eq!(RunKey::new(&run, &t2, &roots), k1);
+    // Changing stamp of the used table (index 1 -> slot 5) invalidates the RunKey.
+    let t3 = make_tables([BUILT_TABLE | 99, 1 << 40 | 11, BUILT_TABLE | 88, BUILT_TABLE | 77]);
+    assert_ne!(RunKey::new(&run, &t3, &roots), k1);
+    // Moving slot 5 to a different root index invalidates the RunKey.
+    roots.tables[1] = (0, 0);
+    roots.tables[2] = (2, 5);
+    assert_ne!(RunKey::new(&run, &t1, &roots), k1);
+    // Absent slot 5 stays distinct from slot 0 at index 0.
+    let run_zero = Run { used_slots: [0, 0xff, 0xff, 0xff], ..run.clone() };
+    let r_present = Roots { tables: [(1, 0), (0, 0), (0, 0), (0, 0)], ..Roots::default() };
+    let r_absent = Roots { tables: [(0, 0), (0, 0), (0, 0), (0, 0)], ..Roots::default() };
+    assert_ne!(RunKey::new(&run_zero, &t1, &r_present), RunKey::new(&run_zero, &t1, &r_absent));
+}
+
+#[test]
+fn inbox_put_waiting_skips_empty_and_drains_nonempty_block() {
+    let inbox = Inbox::default();
+    let mut block_data = vec![0u64; block::GROUP_ROOM / 8 + 1];
+    let block = block_data.as_mut_ptr() as usize;
+    // SAFETY: valid aligned block backing.
+    unsafe { inbox.put_waiting(block) };
+    let mut out = Vec::new();
+    inbox.take_into(&mut out);
+    assert!(out.is_empty());
+
+    let mut record = [0u64; 8];
+    record[3] = 42;
+    block_data[block::GROUP_COUNT / 8] = 1;
+    block_data[block::GROUP_ROOM / 8] = 4;
+    block_data[block::GROUPS / 8] = 1 | (1 << 32);
+    block_data[block::GROUPS / 8 + 1] = record.as_ptr() as u64;
+    // SAFETY: valid aligned block and record backing.
+    unsafe { inbox.put_waiting(block) };
+    assert_eq!(block_data[block::GROUP_COUNT / 8], 0);
+    assert_eq!(block_data[block::GROUP_ROOM / 8], 0);
+    inbox.take_into(&mut out);
+    assert_eq!(out, [Said::Texture { layouts: [0; 2], object: 42, sub: [0; 6] }]);
 }
 
 #[test]
@@ -1424,6 +1485,7 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     d.set(at::DEPTH, deep);
     // SAFETY: the context's thread, as all below.
     unsafe { without_list_clone(|| d.rec.clear(3, true, true)) };
+    d.r.counts.take(&mut d.rec.tally);
     assert_eq!(d.count(|c| &c.clears), 1);
     // Through that one nothing is cleared: neither the depth nor the stencil the draws below are tested against.
     put(of_depth + 0x84, 1f32);
@@ -1432,6 +1494,7 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     d.raise(engine::TARGETS);
     // SAFETY: as above.
     unsafe { d.rec.clear(0, true, true) };
+    d.r.counts.take(&mut d.rec.tally);
     assert_eq!((d.count(|c| &c.clears), d.count(|c| &c.kept)), (2, 1));
     d.set(at::DEPTH, deep);
     d.raise(engine::TARGETS);
@@ -1566,6 +1629,7 @@ fn clears_copies_and_queries_do_what_the_engine_asks() {
     unsafe { d.rec.copy_item(item) };
     assert_eq!(d.memory(RESULTS + 0x100, 3), there[..3]);
     (0..=8).for_each(|_| d.r.frame());
+    d.r.counts.take(&mut d.rec.tally);
     assert_eq!(d.count(|c| &c.copies), 13, "{}", d.r.line());
     d.rec.segment();
     d.quiet();

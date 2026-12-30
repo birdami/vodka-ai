@@ -159,14 +159,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Stretches that touch or overlap become one. (No byte in between is copied: the card may have written it.)
 fn joined(mut all: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     all.sort_unstable();
-    let mut whole: Vec<(usize, usize)> = Vec::with_capacity(all.len());
-    for (from, to) in all {
-        match whole.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => whole.push((from, to)),
+    all.dedup_by(|next, previous| {
+        if next.0 > previous.1 {
+            return false;
         }
-    }
-    whole
+        previous.1 = previous.1.max(next.1);
+        true
+    });
+    // Carry only the merged ranges while gathering references to both buffers.
+    if all.capacity() == all.len() { all } else { all.to_vec() }
 }
 
 /// A pending write may span adjacent heaps. Keep the bytes on either side of the retired heap.
@@ -375,6 +376,21 @@ mod tests {
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
     };
+
+    #[test]
+    fn grouped_writes_keep_gaps_and_outer_bounds() {
+        let mut ranges = Vec::with_capacity(64);
+        ranges.extend([(8, 16), (1, 4), (3, 6), (10, 11), (8, 16), (16, 19), (5, 7)]);
+        let compact = joined(ranges);
+        assert_eq!(compact, [(1, 7), (8, 19)]);
+        assert_eq!(compact.capacity(), compact.len());
+
+        let separate = vec![(18, 19), (7, 8), (2, 4), (12, 17)];
+        let storage = separate.as_ptr();
+        let merged = joined(separate);
+        assert_eq!(merged, [(2, 4), (7, 8), (12, 17), (18, 19)]);
+        assert_eq!(merged.as_ptr(), storage);
+    }
 
     #[test]
     fn only_what_was_written_is_copied_and_neighbours_go_together() {

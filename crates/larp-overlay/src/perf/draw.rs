@@ -1,12 +1,22 @@
 // VODKA Continued, 2026-12-28. Identify Native inside the existing F9 header.
 use super::layout::{Block, HEADER, COLUMN_GAP, LABEL, Layout, PAD, POOL_GAP, POOL_LABEL_X, ROW, TITLE, VALUE, gb, pool_rows};
 use super::{FrameGeneration, Lows, Vram, graph};
+use crate::canvas::Pixels;
 use crate::text::{Face, TextStyle, baseline, fit, measure};
 use crate::{CORNER, Canvas, Picture, Point, Rect, Rgb, Theme, widgets};
 
 impl Layout<'_> {
     pub fn draw(self, t: &Theme, scale: f32, opacity: u32, native: bool) -> Picture {
-        let mut canvas = Canvas::panel(self.size, scale, t.bg, opacity);
+        let canvas = Canvas::panel(self.size, scale, t.bg, opacity);
+        self.paint(canvas, t, native).finish(CORNER)
+    }
+
+    pub(super) fn draw_bgra(self, t: &Theme, scale: f32, opacity: u32) -> crate::canvas::BgraPicture {
+        let canvas = Canvas::<crate::canvas::Bgra>::raster(self.size, scale, t.bg, opacity);
+        self.paint(canvas, t, true).finish_bgra(CORNER)
+    }
+
+    fn paint<P: Pixels>(self, mut canvas: Canvas<P>, t: &Theme, native: bool) -> Canvas<P> {
         canvas.sky(Rect::new(0.0, 0.0, self.size.width, HEADER), t.sky_top, t.sky_mid);
         for (r, block) in self.blocks {
             let y = r.center().y;
@@ -72,7 +82,7 @@ impl Layout<'_> {
             }
         }
         canvas.outline(Rect::new(0.0, 0.0, self.size.width, self.size.height), CORNER, 1.0, t.line);
-        canvas.finish(CORNER)
+        canvas
     }
 }
 
@@ -81,11 +91,11 @@ pub(super) fn card(r: Rect) -> Rect {
     Rect::new(r.x + 6.0, r.y, r.width - 12.0, r.height)
 }
 
-pub(super) fn left(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle, colour: Rgb) -> f32 {
+pub(super) fn left<P: Pixels>(c: &mut Canvas<P>, x: f32, y: f32, text: &str, style: TextStyle, colour: Rgb) -> f32 {
     x + c.text(Point::new(x, baseline(y, style)), text, style, colour)
 }
 
-pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle, colour: Rgb) -> f32 {
+pub(super) fn right<P: Pixels>(c: &mut Canvas<P>, x: f32, y: f32, text: &str, style: TextStyle, colour: Rgb) -> f32 {
     let start = x - measure(text, style);
     left(c, start, y, text, style, colour);
     start
@@ -93,13 +103,13 @@ pub(super) fn right(c: &mut Canvas, x: f32, y: f32, text: &str, style: TextStyle
 
 // VODKA Continued, 2026-12-28. Extra Native readings use only the space
 // between existing labels. Never move the graph, meter or another panel.
-fn extra(c: &mut Canvas, after: f32, end: f32, y: f32, text: &str, colour: Rgb) {
+fn extra<P: Pixels>(c: &mut Canvas<P>, after: f32, end: f32, y: f32, text: &str, colour: Rgb) {
     let mut style = LABEL;
     style.size *= ((end - after - 5.0) / measure(text, style)).min(1.0);
     right(c, end, y, text, style, colour);
 }
 
-fn rate(c: &mut Canvas, t: &Theme, r: Rect, displayed: f32, real: Option<f32>, generated: Option<f32>) {
+fn rate<P: Pixels>(c: &mut Canvas<P>, t: &Theme, r: Rect, displayed: f32, real: Option<f32>, generated: Option<f32>) {
     let units = TextStyle::new(Face::SemiBold, 16.0);
     let number = TextStyle::new(Face::Bold, 22.0);
     let label = TextStyle::new(Face::Bold, 13.5);
@@ -146,7 +156,7 @@ fn badge(fg: &FrameGeneration) -> String {
     }
 }
 
-fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32; 2])>, fg: Option<&FrameGeneration>) {
+fn resolution<P: Pixels>(c: &mut Canvas<P>, t: &Theme, r: Rect, render: Option<([u32; 2], [u32; 2])>, fg: Option<&FrameGeneration>) {
     let y = r.center().y;
     let mut end = r.right();
     if let Some(fg) = fg {
@@ -160,7 +170,7 @@ fn resolution(c: &mut Canvas, t: &Theme, r: Rect, render: Option<([u32; 2], [u32
     }
 }
 
-fn trio(c: &mut Canvas, t: &Theme, r: Rect, lows: Lows) {
+fn trio<P: Pixels>(c: &mut Canvas<P>, t: &Theme, r: Rect, lows: Lows) {
     let labels = ["1% low", "0.1% low", "Longest, last minute"];
     let figures = [low(lows.one_percent_ms), low(lows.tenth_percent_ms), format!("{:.1} ms", lows.longest_ms)];
     let widths = labels.map(|s| measure(s, LABEL));
@@ -175,7 +185,7 @@ fn trio(c: &mut Canvas, t: &Theme, r: Rect, lows: Lows) {
     }
 }
 
-fn memory(c: &mut Canvas, t: &Theme, r: Rect, vram: &Vram) {
+fn memory<P: Pixels>(c: &mut Canvas<P>, t: &Theme, r: Rect, vram: &Vram) {
     let y = r.y + ROW / 2.0;
     left(c, r.x, y, "VRAM", LABEL, t.muted);
     let target = vram.target.filter(|&n| n > 0).unwrap_or(vram.budget);

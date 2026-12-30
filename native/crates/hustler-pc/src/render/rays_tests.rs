@@ -27,12 +27,28 @@ fn memory_goes_to_who_gives_it_back() {
     assert_eq!(r.at(a), None);
     assert_ne!(r.take(1000).unwrap(), a);
     (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    let file = FileOwner { record: 123, source: 456 };
+    assert_eq!(r.take_for(1000, Some(file)).unwrap(), a);
+    assert!(!r.piece(a, 256), "the engine cannot deal out a file allocation");
+    assert!(r.given_back(a, "") && r.at_for(a, Some(file)).is_some());
+    assert!(r.file_back(a, "") && r.file_back(a, "") && r.at(a).is_none());
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
     assert_eq!(r.take(1000).unwrap(), a);
+    assert!(r.file_back(a, "") && r.at(a).is_some() && r.at_for(a, Some(file)).is_none());
 
     // A stretch the engine deals out: pieces are its own to give back, the whole is ours.
     let stretch = r.take_stretch(1 << 20).unwrap();
     assert_eq!(r.at(stretch), None);
+    assert!(!r.piece(a, 256) && !r.piece(stretch + 1, 256) && !r.piece(stretch + 256, 1 << 20));
+    assert!(!r.piece(stretch, u64::MAX) && !r.piece(stretch, 0));
+    assert!(r.file_back(stretch, ""), "a stale file release cannot retire the stretch");
     assert!(r.piece(stretch, 4096) && r.piece(stretch + 8192, 256) && !r.piece(0x7000, 16));
+    let previous = r.at_for(stretch, None).unwrap();
+    assert!(r.piece(stretch, 2048));
+    let old = Built { flags: 0, sum: 1, small: false, top: false };
+    assert_eq!(r.built(stretch, &previous, old, 0), None, "a late build for the previous piece");
+    assert_eq!(r.at(stretch), Some((2048, None)));
+    assert!(r.file_back(stretch + 8192, ""));
     assert_eq!(r.at(stretch + 8192), Some((256, None)));
     assert!(!r.given_back(stretch + 8192, ""), "the engine's books have to hear of it");
     assert_eq!(r.at(stretch + 8192), None);
@@ -78,29 +94,35 @@ fn what_is_kept_beside_a_structure_follows_it() {
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
     assert_eq!((place(a), r.beside(a)), (NOWHERE, None));
-    let first = r.built(a, is, 5000);
+    let original = r.at_for(a, None).unwrap();
+    let built = |at, what, bytes| r.built(at, &r.at_for(at, None).unwrap(), what, bytes).unwrap();
+    let first = built(a, is, 5000);
+    assert_eq!(r.shown(a), r.nothing, "geometry cannot be a trace target");
     assert!(first != 0 && first != NOWHERE);
     assert_eq!((place(a), r.beside(a)), (first, Some(first.into())));
-    assert_eq!(r.built(a, is, 4900), first, "the same place as long as it serves");
-    let more = r.built(a, is, 6000);
+    assert_eq!(built(a, is, 4900), first, "the same place as long as it serves");
+    let more = built(a, is, 6000);
     assert_ne!(more, first);
     r.made_small(a, b);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
-    assert_eq!((r.built(b, is, 0), place(b)), (NOWHERE, UNKEPT));
+    assert_eq!((built(b, is, 0), place(b)), (NOWHERE, UNKEPT));
     // Reuse the same address for instances. Retain its own lookup data,
     // but a stale reference to this address must no longer name geometry.
-    let table = r.built(b, Built { top: true, ..is }, 4096);
+    let table = built(b, Built { top: true, ..is }, 4096);
+    assert_eq!(r.shown(b), b);
     assert_ne!(table, NOWHERE);
     assert_eq!((place(b), r.beside(b)), (NOWHERE, Some(table.into())));
     r.made_small(b, a);
     assert_eq!((place(a), r.beside(a)), (NOWHERE, Some(table.into())));
-    assert_eq!((r.built(a, is, 0), place(a)), (NOWHERE, UNKEPT));
+    assert_eq!((built(a, is, 0), place(a)), (NOWHERE, UNKEPT));
+    assert_eq!(r.shown(a), r.nothing, "the address now names geometry again");
     r.given_back(a, "");
     assert_eq!(place(a), NOWHERE);
     r.given_back(b, "");
     assert_eq!(place(b), NOWHERE);
-    assert_eq!(r.built(0x1230_0000, is, 100), NOWHERE, "memory of somebody else");
+    assert_eq!(r.built(a, &original, is, 100), None, "memory given back");
+    assert_eq!(r.built(0x1230_0000, &original, is, 100), None, "memory of somebody else");
 }
 
 #[test]

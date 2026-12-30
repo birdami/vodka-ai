@@ -48,6 +48,22 @@ struct Block {
     heap: Option<ID3D12Heap>,
     /// How many pieces with memory lie in it, wholly or in part.
     pieces: u32,
+    /// Frame of the last entry on the empty list. MAX means to search the list.
+    last_empty: u32,
+}
+
+impl Block {
+    fn emptied(&mut self, now: u64) {
+        // Once frames arrive out of order or no longer fit, keep using the full search.
+        self.last_empty = if now < u64::from(self.last_empty) { u32::MAX } else { u32::try_from(now).unwrap_or(u32::MAX) };
+    }
+
+    fn emptied_again(&self, n: u32, since: u64, empty: &VecDeque<(u64, u32, Instant)>) -> bool {
+        match self.last_empty {
+            u32::MAX => empty.iter().any(|&(later, m, _)| m == n && later > since),
+            last => u64::from(last) > since,
+        }
+    }
 }
 
 /// What of a piece is given back.
@@ -280,6 +296,7 @@ impl Field {
                         if let Some(heap) = &b.blocks[n].heap {
                             card::idle(&self.device, heap);
                         }
+                        b.blocks[n].emptied(now);
                         b.empty.push_back((now, n as u32, Instant::now()));
                     }
                 }
@@ -291,10 +308,10 @@ impl Field {
         let mut freed = Vec::new();
         while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {
             let (since, n, _) = b.empty.pop_front().expect("just seen");
-            // (Used again since: if it ran empty again, that is written down behind this one.)
-            let again = b.empty.iter().any(|&(later, m, _)| m == n && later > since);
-            if b.blocks[n as usize].pieces == 0
-                && !again
+            let block = &b.blocks[n as usize];
+            if block.pieces == 0
+                && block.heap.is_some()
+                && !block.emptied_again(n, since, &b.empty)
                 && let Some(heap) = b.blocks[n as usize].heap.take()
             {
                 self.map(n as usize, None);
@@ -308,7 +325,11 @@ impl Field {
         }
         let before = b.gone.len();
         while b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done()) {
-            b.gone.pop_front();
+            // The same fence value covers every unmap in this group.
+            let sent = b.gone.pop_front().expect("just seen").0;
+            while b.gone.front().is_some_and(|&(next, _)| next == sent) {
+                b.gone.pop_front();
+            }
         }
         let released = before - b.gone.len() + usize::from(unused.is_some());
         if released != 0 {
@@ -343,6 +364,26 @@ impl Field {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn only_a_later_empty_frame_keeps_a_block() {
+        let end = u64::from(u32::MAX);
+        for frames in [[0, 0, 0], [3, 4, 4], [4, 6, 3], [6, 4, 5], [end - 1, end, end + 1], [end + 1, 7, 6]] {
+            let mut block = Block::default();
+            let mut empty = VecDeque::new();
+            for frame in frames {
+                block.emptied(frame);
+                empty.push_back((frame, 2, Instant::now()));
+                empty.push_back((frame + 10, 3, Instant::now()));
+            }
+            while let Some((since, n, _)) = empty.pop_front() {
+                if n == 2 {
+                    let again = empty.iter().any(|&(later, m, _)| m == n && later > since);
+                    assert_eq!(block.emptied_again(n, since, &empty), again, "{frames:?} at {since}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn pieces_have_memory_and_are_dealt_out_again_later() {

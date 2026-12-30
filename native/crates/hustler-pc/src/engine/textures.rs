@@ -1,4 +1,5 @@
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
+// VODKA Continued, 2026-12-30. Reuse matching texture readbacks for CPU views and the colour ramp.
 //! The engine's streaming of textures, where it names memory: the functions in which it does, replaced whole.
 //!
 //! For the levels of a texture the engine took a piece of its memory, had the file's bytes read into it, made its views at the address and gave the
@@ -1848,6 +1849,37 @@ unsafe fn lay_out(image: &layer::CpuImage, m: Measures, to: *mut u8, len: usize,
     }
 }
 
+/// A loaded level already owns contiguous rows. Keep them if the reader wants exactly that layout.
+fn owned_rows(image: layer::CpuImage, m: Measures, len: usize, what: &str) -> Box<[u8]> {
+    if image.row_bytes == m.row && image.rows == m.rows && m.slice != 0
+        && u64::from(m.row) * u64::from(m.rows) == u64::from(m.slice)
+        && u64::from(m.slice) * u64::from(m.depth) == len as u64 && image.bytes.len() == len
+    {
+        return image.bytes.into_boxed_slice();
+    }
+    let mut plain = vec![0u8; len].into_boxed_slice();
+    // SAFETY: the new allocation is writable for its length.
+    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), what) };
+    plain
+}
+
+#[test]
+fn plain_view_reuses_only_tightly_packed_images() {
+    let bytes = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    let at = bytes.as_ptr();
+    let image = layer::CpuImage { bytes, width: 2, height: 2, depth: 2, row_bytes: 2, rows: 2 };
+    let plain = owned_rows(image, Measures { row: 2, slice: 4, rows: 2, depth: 2 }, 8, "a view");
+    assert_eq!(plain.as_ptr(), at);
+    assert_eq!(&*plain, &[1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn plain_view_copies_available_rows_and_leaves_gaps_clear() {
+    let image = layer::CpuImage { bytes: vec![1, 2, 3, 4, 5, 6, 7, 8], width: 2, height: 2, depth: 2, row_bytes: 2, rows: 2 };
+    let plain = owned_rows(image, Measures { row: 2, slice: 6, rows: 2, depth: 2 }, 12, "a view");
+    assert_eq!(&*plain, &[1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0]);
+}
+
 /// A layout object of this module's: 72 bytes in the shape of the title's
 /// XG layout object (`tex_xg_layout_create_q`, `tex_xg_layout_init_q`;
 /// vtable `off_1461ECEF0`), its fields what the title's would hold for a
@@ -2145,8 +2177,7 @@ unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize, function
         let Some(image) = layer::level_image(handle, level) else {
             unreached(function, "a CPU sampler view's texture has no plain image (the layer's premise line says why)");
         };
-        let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
-        lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "a CPU sampler view");
+        let plain = owned_rows(image, l.measures(), l.size as usize, "a CPU sampler view");
         let texels = plain.as_ptr() as u64;
         VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
         (layout, texels)
@@ -2197,9 +2228,7 @@ extern "system" fn ramp_address(memory: u64, resource: u64) -> u64 {
     // SAFETY: `tex_level_row_pitch_q(width, format, level)`.
     let row = unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
     let m = Measures { row, slice: row.wrapping_mul(image.rows), rows: image.rows, depth: 1 };
-    let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
-    // SAFETY: `plain`'s bytes.
-    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "the colour ramp") };
+    let plain = owned_rows(image, m, m.slice as usize, "the colour ramp");
     let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
     images.entry(handle).or_insert(plain).as_ptr() as u64
 }

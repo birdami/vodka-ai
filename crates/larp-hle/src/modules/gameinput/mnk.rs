@@ -3313,8 +3313,10 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps, right_stick_active: boo
     crate::mouselook::set_stick_routed(native_eligible && positional_stick);
     let native = native_eligible && !positional_stick;
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
-    if pos_mode != 1 {
-        m.wheel_pointer.close(hwnd);
+    let wheel_cursor = pos_mode == 1 && super::wheelpointer::enabled();
+    if !wheel_cursor {
+        // A mod taking over an open wheel needs no WM_SETCURSOR from us.
+        m.wheel_pointer.close(if pos_mode == 1 { std::ptr::null_mut() } else { hwnd });
     }
     if native {
         m.velocity = [0.0; 2];
@@ -3323,11 +3325,12 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps, right_stick_active: boo
         m.pos_mode = 0;
         m.centered = false;
         m.last = Some(now);
-    } else if pos_mode == 1 {
+    } else if wheel_cursor {
         // The arrow shows over the wheel and picks the box it is at.
         let _ = crate::mouselook::take_stick_delta();
         let keys = super::last_input() == Some(super::LastInput::KeyboardMouse);
-        m.pos_mode = pos_mode;
+        // Start the positional stick fresh if a mod takes over mid-wheel.
+        m.pos_mode = 0;
         m.pos_stick = m.wheel_pointer.poll(hwnd, keys, right_stick_active);
         m.stick = m.pos_stick;
         m.centered = false;

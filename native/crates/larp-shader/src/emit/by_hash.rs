@@ -89,14 +89,14 @@ const SUN_TILE_PACK: &[Code] = &[
     },
 ];
 
-// Only the matching program's feed_code digest depends on this experiment.
+// Only the matching program's feed_code digest depends on this switch.
 fn sun_tile_pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| sun_tile_requested(std::env::var("LARP_SUN_TILE_PACK").ok().as_deref()))
 }
 
 fn sun_tile_requested(value: Option<&str>) -> bool {
-    value == Some("1")
+    value != Some("0")
 }
 
 // Private A/B for CS_TemporalResolve2_Water, adapted from PoolBoyVI's VODKA #1285.
@@ -663,6 +663,13 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower`, `array_kind`). Read as a 2D array, the view has another shape than the program
+/// declares, and the number of the layer (face + 8 * slice) is not the one of the host's
+/// (face + 6 * slice). What each reads: with the entries.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
 /// `Rule::WaveWide` compute programs whose cross-lane operations inside the byte-offset range
 /// `[from, to)` are wave-local early-outs or wave-uniform scalar spills rather than 64-lane
 /// tile reductions: on a Wave32 host (`exchange.is_some()`), masks, mask-SCC tests, lane
@@ -738,6 +745,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`CUBE_ARRAYS`]: the byte offset of the sample.
+    pub cube_array_sample: Option<usize>,
     /// [`LOCAL_WAVE_BODY`]: byte-offset range `[from, to)` kept wave-local on Wave32 hosts.
     pub local_wave_body: Option<(usize, usize)>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
@@ -769,6 +778,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
         local_wave_body: LOCAL_WAVE_BODY.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)),
         uint_buffer: classifier_flags(h, classifier_uint()),
         shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
@@ -829,6 +839,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             rounded_points: false,
+            cube_array_sample: None,
             local_wave_body: None,
             uint_buffer: None,
             shadow_atlas: false,
@@ -1031,7 +1042,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, rounded_points, local_wave_body, uint_buffer, shadow_atlas, finite_products, finite_decal,
-            water_columns,
+            water_columns, cube_array_sample,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1077,6 +1088,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         }
         if water_columns {
             f.u64(22);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(23);
+            f.usize(offset);
         }
         any = true;
     }
@@ -1348,7 +1363,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 20] = [
+        let tables: [(&str, Vec<u64>); 21] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
@@ -1363,6 +1378,7 @@ mod loops_open_tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
@@ -1414,6 +1430,16 @@ mod loops_open_tests {
             assert!(lowering_of(h).rounded_points, "{h:016x}");
         }
         assert!(!lowering_of(0).rounded_points);
+    }
+
+    /// Each program [`CUBE_ARRAYS`] names gets the offset of its sample in its lowering details.
+    #[test]
+    fn cube_array_programs_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, Some(offset), "{h:016x}");
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
     }
 
     /// The three `CS_GenerateShadowMasks*` `WaveWide` programs keep their shadow-sampling body

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Append Native mono samples together, following the Normal PCM path in fcffdc13.
 //! XMA2, the console's hardware audio codec: mono or stereo WMA Pro frames of
 //! 512 samples per channel, packed into 2048-byte packets.
 //!
@@ -974,11 +975,7 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        self.append_pcm(out, FRAME_SAMPLES);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -988,12 +985,22 @@ impl Decoder {
     /// The overlap left after the last frame, then silence: half a frame of
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
-        for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+        self.append_pcm(out, FRAME_SAMPLES / 2);
+        self.reset();
+    }
+
+    fn append_pcm(&self, out: &mut Vec<i16>, samples: usize) {
+        let left = &self.ch[0].out[..samples];
+        if self.channels == 1 {
+            out.extend(left.iter().copied().map(to_i16));
+        } else {
+            let start = out.len();
+            out.resize(start + samples * 2, 0);
+            for (i, pair) in out[start..].chunks_exact_mut(2).enumerate() {
+                pair[0] = to_i16(left[i]);
+                pair[1] = to_i16(self.ch[1].out[i]);
             }
         }
-        self.reset();
     }
 
     fn frame(&mut self, b: &mut Bits, len: usize) -> Result<(), Error> {
@@ -1509,8 +1516,12 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     }
 }
 
+// Compare the fraction directly. Adding half first can round the value just below a tie up to it.
 fn to_i16(v: f32) -> i16 {
-    (v * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+    let scaled = (v * 32768.0).clamp(-32768.0, 32767.0);
+    let whole = scaled as i32;
+    let fraction = scaled - whole as f32;
+    (whole + i32::from(fraction >= 0.5) - i32::from(fraction <= -0.5)) as i16
 }
 
 #[cfg(test)]
@@ -1956,6 +1967,41 @@ mod tests {
                 out,
                 vec![0; (5 * FRAME_SAMPLES + FRAME_SAMPLES / 2) * channels]
             );
+        }
+    }
+
+    #[test]
+    fn pcm_preserves_rounding_at_each_half_step() {
+        for i in -32768..32768 {
+            let half = (i as f32 + 0.5) / 32768.0;
+            for v in [half.next_down(), half, half.next_up()] {
+                assert_eq!(to_i16(v), (v * 32768.0).round() as i16);
+            }
+        }
+    }
+
+    #[test]
+    fn pcm_appends_in_channel_order_including_the_last_half_frame() {
+        for channels in [1, 2] {
+            let mut decoder = Decoder::new(channels, 48_000);
+            for (i, sample) in decoder.ch[0].out.iter_mut().enumerate() {
+                *sample = (i as f32 + 0.5) / 32768.0;
+            }
+            for (i, sample) in decoder.ch[1].out.iter_mut().enumerate() {
+                *sample = -(i as f32 + 0.5) / 32768.0;
+            }
+            let mut out = vec![777];
+            decoder.append_pcm(&mut out, FRAME_SAMPLES);
+            decoder.flush(&mut out);
+            assert_eq!(out[0], 777);
+            assert_eq!(out.len(), 1 + channels * (FRAME_SAMPLES + FRAME_SAMPLES / 2));
+            for (i, frame) in out[1..].chunks_exact(channels).enumerate() {
+                let left = (i % FRAME_SAMPLES + 1) as i16;
+                assert_eq!(frame[0], left);
+                if channels == 2 {
+                    assert_eq!(frame[1], -left);
+                }
+            }
         }
     }
 

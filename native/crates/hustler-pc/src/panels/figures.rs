@@ -4,7 +4,7 @@
 // VODKA Continued, 2026-12-27. Label the effective VRAM budget on F9.
 //! How the game runs, in a corner of the picture: the panel is the one the normal renderer shows (`larp-overlay`), with this renderer's numbers.
 use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
-use larp_overlay::{Limiter, PerfView, Picture, Size, Vram};
+use larp_overlay::{Limiter, PerfView, Size, Vram};
 
 /// The numbers. Whatever is not known has no line.
 #[derive(Clone, Default, Debug)]
@@ -159,7 +159,8 @@ pub(super) fn fit(picture: [u32; 2], top: u32, size: Size, zoom: f32, position: 
 }
 
 /// A picture of the panel as [`super::Pane`] has its texels.
-pub(super) fn texels(picture: &Picture) -> Vec<u32> {
+#[cfg(test)]
+pub(super) fn texels(picture: &larp_overlay::Picture) -> Vec<u32> {
     let texel = |(&[r, g, b], &a): (&[u8; 3], &u8)| u32::from_le_bytes([b, g, r, a]);
     picture.pixels.iter().zip(&picture.alpha).map(texel).collect()
 }
@@ -302,7 +303,7 @@ mod tests {
 
     #[test]
     fn a_texel_has_blue_first_and_how_much_it_covers_last() {
-        let picture = Picture { width: 2, height: 1, pixels: vec![[1, 2, 3], [0; 3]], alpha: vec![4, 0], corner: 0 };
+        let picture = larp_overlay::Picture { width: 2, height: 1, pixels: vec![[1, 2, 3], [0; 3]], alpha: vec![4, 0], corner: 0 };
         assert_eq!(texels(&picture), [0x0401_0203, 0]);
     }
 }

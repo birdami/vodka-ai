@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Check mixed short and wide page returns.
 use std::cell::{Cell, RefCell};
 
 use super::*;
@@ -267,6 +268,39 @@ fn retaken_blocks_do_not_split_the_next_release() {
 }
 
 #[test]
+fn queued_ranges_keep_the_full_page_index_and_largest_block() {
+    let limit = 1 << 20;
+    let mut kept = Kept::new(3 * limit, 0);
+    for (page, pages) in [
+        (limit - 1, 1),
+        (0, 4095),
+        (0, 4096),
+        (limit, 1),
+        (limit + 3, 7),
+        (2 * limit, limit),
+    ] {
+        let mut gone = Vec::new();
+        kept.give(page, pages, |start, count| gone.push((start, count)));
+        assert_eq!(gone, [(page, pages)]);
+        assert!(kept.order.is_empty());
+    }
+}
+
+#[test]
+fn queued_ranges_keep_reused_pages_in_return_order() {
+    let high = 1 << 20;
+    let mut kept = Kept::new(high + 8, 4);
+    kept.give(high, 2, |_, _| panic!("within budget"));
+    assert!(kept.take(high, 2));
+    kept.give(0, 2, |_, _| panic!("within budget"));
+    kept.give(high, 2, |_, _| panic!("within budget"));
+    let mut gone = Vec::new();
+    kept.give(8, 3, |start, count| gone.push((start, count)));
+    assert_eq!(gone, [(high, 2), (0, 2)]);
+    assert_eq!(kept.pages, 3);
+}
+
+#[test]
 fn runs_of_slots() {
     assert_eq!([0, 0xFFFF, 0b1111_0000_0011_1111, 0x7FFF, 0x5555].map(longest_run), [16, 0, 6, 1, 1]);
     assert_eq!((first_run(0b1011, 1), first_run(0b1011, 2), first_run(0, 16), first_run(1, 16)), (Some(2), Some(4), Some(0), None));
@@ -344,5 +378,125 @@ fn all_kinds_of_lists_in_any_order() {
     }
     assert!(out > 1000 && refused > 100, "{out} out, {refused} refused");
     live.iter_mut().for_each(|(asks, _)| p.give_back(asks.list()));
+    assert!(is_empty(&p) && WRONG.get() == 0);
+}
+
+// Adapted from trustno1-coder, TrustNo1/Darner commit 491b969720b9 (GPL-3.0-or-later).
+#[test]
+fn texture_stepdown_requires_pressure_and_waits_for_headroom() {
+    let budget = 8_u64 << 30;
+    let recovery = budget - (512 << 20);
+    let sample = |used| [used, budget];
+
+    assert!(should_shrink_textures(false, sample(budget + 1)));
+    assert!(!should_shrink_textures(false, sample(budget)));
+    assert!(!should_shrink_textures(false, sample(budget - 1)));
+    assert!(should_shrink_textures(true, sample(budget)));
+    assert!(should_shrink_textures(true, sample(recovery + 1)));
+    assert!(!should_shrink_textures(true, sample(recovery)));
+}
+
+#[test]
+fn texture_stepdown_scales_recovery_for_small_budgets() {
+    for (cap, margin) in [(512_u64, 64_u64), (1024, 128), (1536, 192), (2048, 256)] {
+        let budget = cap << 20;
+        let recovery = budget - (margin << 20);
+        assert!(should_shrink_textures(false, [budget + 1, budget]));
+        assert!(should_shrink_textures(true, [recovery + 1, budget]));
+        assert!(!should_shrink_textures(true, [recovery, budget]));
+    }
+}
+
+#[test]
+fn texture_stepdown_disabled_leaves_the_engine_byte_untouched() {
+    for value in [None, Some(""), Some("0"), Some("true"), Some("01"), Some("1x")] {
+        assert!(TextureShrink::opt_in(value, || panic!("disabled step-down accessed the engine byte")).is_none());
+    }
+}
+
+#[test]
+fn texture_stepdown_samples_at_most_once_a_second() {
+    let flag = AtomicU8::new(0);
+    let shrink = TextureShrink::opt_in(Some(" 1 "), || &flag).unwrap();
+    let now = Instant::now();
+    let second = Duration::from_secs(1);
+    let budget = 4_u64 << 30;
+
+    shrink.poll(now, || Some([budget + 1, budget]));
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + Duration::from_millis(999), || panic!("sampled too soon"));
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + second, || Some([budget - (511 << 20), budget]));
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + second * 2, || Some([budget - (512 << 20), budget]));
+    assert_eq!(flag.load(Relaxed), 0);
+}
+
+#[test]
+fn texture_stepdown_clears_only_after_two_consecutive_misses() {
+    let flag = AtomicU8::new(0);
+    let shrink = TextureShrink::opt_in(Some("1"), || &flag).unwrap();
+    let now = Instant::now();
+    let second = Duration::from_secs(1);
+    let budget = 512_u64 << 20;
+
+    shrink.poll(now, || None);
+    assert_eq!(flag.load(Relaxed), 0);
+    shrink.poll(now + second, || Some([budget + 1, budget]));
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + second * 2, || None);
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + second * 3, || Some([budget, budget]));
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + second * 4, || None);
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + second * 4 + Duration::from_millis(999), || panic!("sampled too soon"));
+    assert_eq!(flag.load(Relaxed), 1);
+    shrink.poll(now + second * 5, || None);
+    assert_eq!(flag.load(Relaxed), 0);
+}
+
+#[test]
+fn texture_stepdown_preserves_full_chunk_sizes_and_pool_addresses() {
+    let mut p = pool(16 * MB, 16 * MB);
+    let flag = AtomicU8::new(0);
+    let shrink = TextureShrink::opt_in(Some("1"), || &flag).unwrap();
+    let now = Instant::now();
+    let budget = 4_u64 << 30;
+    let processor = [0, 2 * SLOT + 1, 3 * PAGE];
+    let card = [0, 61_441, 3 * PAGE + 1];
+    let mut list = Asks::new(&processor, &card);
+
+    shrink.poll(now, || Some([budget + 1, budget]));
+    assert_eq!(flag.load(Relaxed), 1);
+    assert!(p.hand_out(list.list()));
+    assert_eq!(list.0[1] as usize, list.at(0));
+    assert_eq!(list.at(0) + SLOT, list.at(1));
+    assert_ne!(list.at(0) / PAGE, list.at(3) / PAGE);
+    assert_eq!(used(&p), 10 * PAGE);
+
+    let chunks = processor.into_iter().chain(card);
+    let mut ranges = Vec::new();
+    for (chunk, bytes) in chunks.clone().enumerate() {
+        let at = list.at(chunk);
+        let end = at + bytes.max(1);
+        let alignment = if bytes < LARGE as usize { SLOT } else { 4 * PAGE };
+        assert_eq!(list.list().bytes(chunk), bytes as u64);
+        assert!(at >= p.at && end <= p.at + 16 * MB);
+        assert!((at - p.at).is_multiple_of(alignment));
+        assert!(!ranges.iter().any(|&(start, stop)| at < stop && start < end));
+        ranges.push((at, end));
+        // SAFETY: the pool committed this whole chunk, including one slot for zero bytes.
+        unsafe { ((end - 1) as *mut u8).write(chunk as u8 + 1) };
+    }
+
+    shrink.poll(now + Duration::from_secs(1), || Some([budget - (512 << 20), budget]));
+    assert_eq!(flag.load(Relaxed), 0);
+    for (chunk, ((at, end), bytes)) in ranges.into_iter().zip(chunks).enumerate() {
+        assert_eq!((list.at(chunk), list.list().bytes(chunk)), (at, bytes as u64));
+        // SAFETY: the pool still owns this live chunk and the value was written above.
+        assert_eq!(unsafe { ((end - 1) as *const u8).read() }, chunk as u8 + 1);
+    }
+    p.give_back(list.list());
     assert!(is_empty(&p) && WRONG.get() == 0);
 }

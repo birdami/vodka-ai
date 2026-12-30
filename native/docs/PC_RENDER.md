@@ -467,6 +467,13 @@ middle of play and had 3.6 GB less memory from then on; and it is of no use to u
 * the process that compiles says at its end which files these are, and the game deletes them before the driver has opened them there;
 * at every start the driver gets a small program to compile that it cannot know (`driver::wake`), so what it loads and opens, it does then.
 
+**Where Windows keeps nothing for an NVIDIA card**, all of the above is turned around. On a PC with driver 617.14 no folder of `D3DSCache` had a file of
+an NVIDIA card (`_VEN_10DE`), and with the driver's own cache switched off the finished code was nowhere: every start compiled it again. There the game
+and the compiling process leave that cache on. What a check before play left of it stays; what a compile of 8,192 pipelines or more left, or files of
+more than 2 GB, are deleted as before. With the cache on, the step before play compiled 99,617 pipelines in 12.1 and 9.7 minutes (14 threads of a
+7800X3D, 3 GB of cache files, 12-29); with it off, 13 minutes of the same left 24,000 of them to do. 372 pipelines the game drew with, made again from their blobs in the same program (`trial.rs`, 12-29): 14 s and
+30 s of the driver's own threads with the cache off, 1.1 s and 0.4 s with it on, 14 s and 30 s with it off again.
+
 `LARP_PC_RENDER_KEEP=0` does without all of this.
 
 **What a start costs can be tried** (`trial.rs`): with `LARP_PC_RENDER_TRY=<folder>` the process of `LARP_PC_RENDER_COMPILE` makes pipelines as a run does
@@ -698,6 +705,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow) |
+| `LARP_NATIVE_BY_HAND=0`, `=1` | the programs of `shaders/by_hand` in the place of the pack's: on no card, on any card. Otherwise on Radeon RX 9000 cards alone |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

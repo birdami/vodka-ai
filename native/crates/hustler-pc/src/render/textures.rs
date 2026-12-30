@@ -673,6 +673,11 @@ impl Textures {
     /// before goes.)
     pub(crate) fn fitting(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let t = self.get(object)?;
+        self.check_fitting(object, t, words)
+    }
+
+    /// Check an already-looked-up texture against `words`, retiring it if its shape changed.
+    pub(crate) fn check_fitting(&self, object: usize, t: Arc<Tex>, words: &[u32; 14]) -> Option<Arc<Tex>> {
         if t.fits(&Shape::of(words)) {
             return Some(t);
         }

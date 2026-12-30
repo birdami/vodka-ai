@@ -115,13 +115,10 @@ struct Tally {
     rest: u64,
     /// How often each kind was the last one done.
     last: [u32; KINDS],
-    /// How long threads waited for a context, all together (microseconds), and how often one was done for the frame because there was none.
-    waited: u64,
-    went: u32,
 }
 
 impl Tally {
-    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS], waited: 0, went: 0 };
+    const NONE: Tally = Tally { frames: 0, jobs: 0, done: [0; 600], rest: 0, last: [0; KINDS] };
 
     /// So many of a hundred frames were done after so many milliseconds.
     fn within(&self, of_hundred: u32) -> f32 {
@@ -161,6 +158,9 @@ struct State {
     /// How many threads are in a job they took ahead of its turn, and how many of those in one that passed another that needs a context.
     ahead: AtomicU32,
     passed: AtomicU32,
+    /// How long threads waited for a context, all together (microseconds), and how often one was done for the frame because there was none.
+    waited: AtomicU64,
+    went: AtomicU32,
     tally: Mutex<Tally>,
 }
 
@@ -256,7 +256,13 @@ unsafe fn put_first(slots: *mut usize, len: usize, read: usize, chosen: usize) {
 fn raise() -> Option<i32> {
     static RANK: OnceLock<THREAD_PRIORITY> = OnceLock::new();
     // (Where there are few processors the driver's own threads need one too.)
-    let rank = *RANK.get_or_init(|| if std::thread::available_parallelism().map_or(1, |n| n.get()) > 12 { THREAD_PRIORITY_TIME_CRITICAL } else { THREAD_PRIORITY_HIGHEST });
+    let rank = *RANK.get_or_init(|| {
+        if crate::system::threads::effective_engine_threads() > 12 {
+            THREAD_PRIORITY_TIME_CRITICAL
+        } else {
+            THREAD_PRIORITY_HIGHEST
+        }
+    });
     // SAFETY: the calling thread's own.
     unsafe {
         let me = GetCurrentThread();
@@ -285,6 +291,8 @@ impl State {
             last: AtomicU32::new(0),
             ahead: AtomicU32::new(0),
             passed: AtomicU32::new(0),
+            waited: AtomicU64::new(0),
+            went: AtomicU32::new(0),
             tally: Mutex::new(Tally::NONE),
         }
     }
@@ -353,16 +361,30 @@ impl State {
             }
             let slots = (ring - r.slots_before) as *mut usize;
             let job = |k: usize| slots.add((read + 1 + k) % r.len).read();
-            let needs = |job: usize| self.beside.is_some() && self.needs[((job + r.number) as *const u32).read() as usize % NUMBERS].load(Relaxed);
+            let has_beside = self.beside.is_some();
             // Up to the first that is none: behind a frame's jobs there is one for each thread, which sends it to sleep until the next frame.
             let mut waits = [Waits::default(); MOST];
+            let mut meta = [(0usize, 0u32); MOST];
             let mut n = 0;
             let mut first_half = false;
-            while n < count.min(MOST) && job(n) != 0 {
-                let (half, kind) = self.kind(job(n));
+            while n < count.min(MOST) {
+                let entry = job(n);
+                if entry == 0 {
+                    break;
+                }
+                let raw_kind = ((entry + r.task_id) as *const u32).read() as usize;
+                let number = ((entry + r.number) as *const u32).read();
+                let slot = number as usize % NUMBERS;
+                let half = self.halves[slot].load(Relaxed);
+                let kind = if half == 2 { SECOND } else { raw_kind };
                 first_half |= half == 1;
                 let (takes, ready) = self.kinds.get(kind).map_or((0, true), |k| (k.takes.load(Relaxed), k.ready.load(Relaxed) <= now));
-                waits[n] = Waits { takes, ready: ready && !(half == 2 && first_half), beside: needs(job(n)) };
+                waits[n] = Waits {
+                    takes,
+                    ready: ready && !(half == 2 && first_half),
+                    beside: has_beside && self.needs[slot].load(Relaxed),
+                };
+                meta[n] = (kind, number);
                 n += 1;
             }
             if n == 0 {
@@ -377,7 +399,7 @@ impl State {
                     return Comes::Later;
                 }
                 put_first(slots, r.len, read, n);
-                self.tally.lock().unwrap_or_else(PoisonError::into_inner).went += 1;
+                self.went.fetch_add(1, Relaxed);
                 return Comes::Rest;
             };
             if chosen > 0 {
@@ -386,11 +408,12 @@ impl State {
             if waits[chosen].beside && !self.beside.is_some_and(|b| b.lend(seat)) {
                 unreachable!("one was free, and whoever has the ring's lock has them");
             }
+            let (chosen_kind, chosen_number) = meta[chosen];
             let took = Took {
-                kind: self.kind(job(0)).1.min(KINDS - 1),
+                kind: chosen_kind.min(KINDS - 1),
                 ahead: chosen > 0,
                 passed: waits[chosen].beside && waits[..chosen].iter().any(|w| w.beside),
-                speaks_for: (self.beside.is_some() && !waits[chosen].beside).then(|| ((job(0) + r.number) as *const u32).read()),
+                speaks_for: (has_beside && !waits[chosen].beside).then_some(chosen_number),
             };
             self.ahead.fetch_add(took.ahead.into(), Relaxed);
             self.passed.fetch_add(took.passed.into(), Relaxed);
@@ -427,7 +450,7 @@ impl State {
             }
         };
         if let Some(since) = since {
-            self.tally.lock().unwrap_or_else(PoisonError::into_inner).waited += since.elapsed().as_micros() as u64;
+            self.waited.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
         }
         took
     }
@@ -493,6 +516,7 @@ impl State {
 
     fn line(&self) -> Option<String> {
         let t = std::mem::replace(&mut *self.tally.lock().unwrap_or_else(PoisonError::into_inner), Tally::NONE);
+        let (waited, went) = (self.waited.swap(0, Relaxed), self.went.swap(0, Relaxed));
         if t.frames == 0 {
             return None;
         }
@@ -513,8 +537,8 @@ impl State {
                 "; beside the drawing kinds {:#x}, {} contexts lent, {:.2} ms a frame of waiting for one, {:.1} threads done for the frame without{stayed}",
                 b.may(),
                 b.contexts(),
-                t.waited as f64 / 1000.0 / frames,
-                f64::from(t.went) / frames
+                waited as f64 / 1000.0 / frames,
+                f64::from(went) / frames
             )
         });
         Some(format!(
@@ -1077,6 +1101,22 @@ mod tests {
         let off = Ring::new(0, false);
         off.takes(&[(1, LONG)]);
         assert_eq!(off.state.record(took(1), rank), own);
+    }
+
+    #[test]
+    fn went_counter_tracks_context_starved_threads_lock_free() {
+        let mut ring = Ring::with(0, true, 1);
+        ring.takes(&[(101, 500), (102, 500)]);
+        ring.queue(&[Some(101), Some(102), None, None]);
+        assert_eq!(ring.state.beside.unwrap().free(), 1);
+        assert_eq!(ring.come(0).unwrap().0, Some(101));
+        assert_eq!(ring.state.beside.unwrap().free(), 0);
+        // No beside context left and trailing None exists: thread 1 rests and increments atomic `went`.
+        assert_eq!(ring.come(1), Some((None, None)));
+        assert_eq!(ring.state.went.load(Relaxed), 1);
+        // Returning thread 0's context restores free_count to 1.
+        assert_eq!(ring.come(0).unwrap().0, Some(102));
+        assert_eq!(ring.state.beside.unwrap().free(), 0);
     }
 
     #[test]

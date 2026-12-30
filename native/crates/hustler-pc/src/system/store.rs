@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-29. Read complete index records in batches as in Classic DirectStorage (GIMZZY and contributors, GPL-3.0-or-later).
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/b7669275c4dc27c9e1a93ff6dfdb7a3cd4fe6192
 // VODKA Continued, 2026-12-27. Skip copies beyond the texture store limit, following skuzadev's BCPack check (GPL-3.0-or-later).
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/24754871783a134110ea862a16dcecf138ea1ec8
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d0456a4f39fedc2bfb8a3a0258f21769a1c33e22
@@ -11,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Seek};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -175,6 +177,28 @@ fn write_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> io::Result<(
     Ok(())
 }
 
+/// After the header. Read even a torn tail before allowing either file to be shortened.
+fn restore_index(mut entries: impl io::Read, bytes: u64, there: u64, known: &mut HashMap<Key, Place>) -> io::Result<[u64; 2]> {
+    const BATCH: usize = (1 << 20) / ENTRY * ENTRY;
+    let mut buffer = vec![0; bytes.min(BATCH as u64) as usize];
+    let mut left = bytes;
+    let mut data_end = START as u64;
+    while left != 0 {
+        let take = left.min(BATCH as u64) as usize;
+        entries.read_exact(&mut buffer[..take])?;
+        for (key, place) in buffer[..take].chunks_exact(ENTRY).filter_map(Place::of) {
+            let end = place.at.saturating_add(place.all() as u64);
+            if place.at >= START as u64 && end <= there {
+                // (A later one of the same key was written because there was something wrong with the first.)
+                known.insert(key, place);
+                data_end = data_end.max(end);
+            }
+        }
+        left -= take as u64;
+    }
+    Ok([data_end, START as u64 + bytes - bytes % ENTRY as u64])
+}
+
 impl Store {
     /// The one in this folder, with at most so many bytes of data.
     pub(super) fn open(folder: &Path, most: u64) -> io::Result<Store> {
@@ -193,17 +217,10 @@ impl Store {
         let mut known = HashMap::new();
         let mut ends = [START as u64; 2];
         if begin(&data) && begin(&index) {
-            let (there, entries) = (data.metadata()?.len(), std::fs::read(folder.join("index.bin"))?);
-            let whole = (entries.len() - START) / ENTRY;
-            for (key, place) in entries[START..].chunks_exact(ENTRY).filter_map(Place::of) {
-                let end = place.at.saturating_add(place.all() as u64);
-                if place.at >= START as u64 && end <= there {
-                    // (A later one of the same key was written because there was something wrong with the first.)
-                    known.insert(key, place);
-                    ends[0] = ends[0].max(end);
-                }
-            }
-            ends[1] = (START + whole * ENTRY) as u64;
+            let bytes = index.metadata()?.len().checked_sub(START as u64).ok_or(io::ErrorKind::UnexpectedEof)?;
+            let mut entries = &index;
+            entries.seek(io::SeekFrom::Start(START as u64))?;
+            ends = restore_index(entries, bytes, data.metadata()?.len(), &mut known)?;
         } else {
             for file in [&data, &index] {
                 file.set_len(0)?;

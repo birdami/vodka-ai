@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Keep one CPU word per persistent table entry.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Check piece extents without cloning the heap.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
@@ -66,8 +67,6 @@ pub(crate) const SLOTS: u32 = 1_000_000;
 pub(crate) const BLOCK: u32 = 256;
 /// Bytes the arena's view shows.
 pub(crate) const ARENA_BYTES: u64 = 0x7fff_0000;
-/// Entries of the shift and stride lists.
-const LISTED: u32 = 1 << 21;
 /// Samplers of the title's heap.
 pub(crate) const SAMPLERS: u32 = 128;
 /// Samplers of ours: programs name them by number too, some with a number of up to eleven bits.
@@ -83,6 +82,13 @@ pub(crate) const WORDS: u64 = (2 * 4 * TITLE as u64).next_multiple_of(65536);
 /// What the shift list says of a slot that shows a structure for rays (the translator's `SHIFT_STRUCTURE`). The programs that pick one by the
 /// number of its slot trace no rays through any other: to a card another view is an address of a structure like any, and it may never come back.
 const TRACED: u32 = 0x80;
+/// Exact per-slot shadow flags packed into `Views::shift_of` (one byte per slot) so unchanged
+/// `shifts`/`strides` entries skip write-combined PCIe BAR writes.
+const SHIFT_BITS: u8 = 0x0f;
+const TRACED_BIT: u8 = 0x10;
+const SHIFT_OTHER: u8 = 0x20;
+const SHIFT_STATE: u8 = SHIFT_BITS | TRACED_BIT | SHIFT_OTHER;
+const STRIDE_BIT: u8 = 0x80;
 /// A word with this bit names bytes: the rest is a short address divided by 16.
 pub(crate) const BYTES: u32 = 1 << 31;
 
@@ -90,6 +96,17 @@ pub(crate) const BYTES: u32 = 1 << 31;
 #[inline]
 pub(crate) fn short_word(short: u64) -> u32 {
     BYTES | (short / 16) as u32
+}
+
+/// The destination is locked by Places::making or still being initialized.
+/// Sample the lender once. A short address names both words in full.
+#[inline]
+fn changed_plain(previous: &AtomicU32, slot: u32, packed: u32) -> Option<u32> {
+    if previous.load(Relaxed) == packed {
+        return None;
+    }
+    previous.store(packed, Relaxed);
+    Some(if packed & BYTES != 0 { packed } else { slot })
 }
 
 /// The unsigned format with the layout of a 16-bit float or signed one.
@@ -461,6 +478,16 @@ pub(super) struct DrawBuffer {
     owner: Option<Name>,
 }
 
+/// Cache-line-isolated mutex shard for `Views::keeps` and `Views::shows`.
+#[repr(align(64))]
+struct Shard<T>(Mutex<T>);
+
+impl<T: Default> Shard<T> {
+    fn new() -> Self {
+        Self(Mutex::new(T::default()))
+    }
+}
+
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
@@ -473,19 +500,19 @@ pub(crate) struct Views {
     strides: Mapped,
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
-    /// The shift of each slot in dwords, for the processor.
+    /// Packed shift/traced/stride shadow bits for each slot (`SHIFT_BITS | TRACED_BIT | SHIFT_OTHER | STRIDE_BIT`).
     shift_of: Box<[AtomicU8]>,
     /// The word that stands for the slot's constants by a short address (0: there is none).
     short_of: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
-    /// The words tables have for a persistent place, as they were written last: plain, and packed above.
-    told: Box<[AtomicU64]>,
+    /// The last packed table word. It uniquely determines the plain word.
+    told: Box<[AtomicU32]>,
     places: Places,
     shapes: Shapes,
     described: Samplers,
     /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: Box<[Mutex<HashMap<u32, Shown>>]>,
+    shows: Box<[Shard<Map<u32, Shown>>]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Persistent views of structures for rays, by their slots, and who knows what is built.
@@ -495,7 +522,9 @@ pub(crate) struct Views {
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
     waits: Box<[AtomicU8]>,
-    keeps: Box<[Mutex<HashMap<u32, Keep>>]>,
+    /// Lock-free bitset mirroring whether a persistent slot (`< TITLE`) currently holds a `Keep` entry in `keeps`.
+    kept: Box<[AtomicU64]>,
+    keeps: Box<[Shard<Map<u32, Keep>>]>,
     /// What was written over, until no list reads it.
     old: Mutex<VecDeque<(u64, Keep)>>,
     frame: AtomicU64,
@@ -537,23 +566,25 @@ impl Views {
             plain: Heap::new(device, kind, SLOTS, false)?,
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
-            shifts: Mapped::new(device, u64::from(LISTED) * 4)?,
-            strides: Mapped::new(device, u64::from(LISTED) * 4)?,
+            // The system table keeps buffer bounds checks. Reads beyond the heap still return zero.
+            shifts: Mapped::new(device, u64::from(SLOTS) * 4)?,
+            strides: Mapped::new(device, u64::from(SLOTS) * 4)?,
             tables,
             shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
             short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
-            told: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
+            told: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
-            shows: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            shows: (0..SHARDS).map(|_| Shard::new()).collect(),
             unborn: Mutex::default(),
             structures: Mutex::default(),
             rays: OnceLock::new(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
-            keeps: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            kept: (0..TITLE.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            keeps: (0..SHARDS).map(|_| Shard::new()).collect(),
             old: Mutex::new(VecDeque::new()),
             frame: AtomicU64::new(0),
             went: AtomicU64::new(0),
@@ -683,15 +714,55 @@ impl Views {
         }
     }
 
+    #[inline]
+    fn is_kept(&self, slot: u32) -> bool {
+        let word = (slot / 64) as usize;
+        self.kept.get(word).is_some_and(|w| w.load(Acquire) & (1u64 << (slot & 63)) != 0)
+    }
+
+    #[inline]
+    fn set_kept(&self, slot: u32, on: bool) {
+        if let Some(w) = self.kept.get((slot / 64) as usize) {
+            let bit = 1u64 << (slot & 63);
+            if on {
+                if w.load(Relaxed) & bit == 0 {
+                    w.fetch_or(bit, Release);
+                }
+            } else if w.load(Relaxed) & bit != 0 {
+                w.fetch_and(!bit, Release);
+            }
+        }
+    }
+
     /// What programs and the recorder are told of the slot beside its view: the card's address of its bytes, the word with their short
     /// address, and its entries in the shift and stride lists.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
-        self.shifts.put(slot, shift);
-        self.strides.put(slot, stride);
+        assert!(slot < SLOTS);
         let at = slot as usize;
-        self.va_of[at].store(va, Relaxed);
-        self.short_of[at].store(short, Relaxed);
-        self.shift_of[at].store((shift / 4) as u8, Release);
+        let prev = self.shift_of[at].load(Relaxed);
+        let new_shift = if shift == TRACED {
+            TRACED_BIT
+        } else if shift < 16 {
+            shift as u8
+        } else {
+            SHIFT_OTHER
+        };
+        let new_state = new_shift | if stride != 0 { STRIDE_BIT } else { 0 };
+        if new_shift == SHIFT_OTHER || prev & SHIFT_STATE != new_shift {
+            self.shifts.put(slot, shift);
+        }
+        if stride != 0 || prev & STRIDE_BIT != 0 {
+            self.strides.put(slot, stride);
+        }
+        if self.va_of[at].load(Relaxed) != va {
+            self.va_of[at].store(va, Relaxed);
+        }
+        if self.short_of[at].load(Relaxed) != short {
+            self.short_of[at].store(short, Relaxed);
+        }
+        if prev != new_state {
+            self.shift_of[at].store(new_state, Release);
+        }
         if slot < TITLE {
             self.tell(slot);
         }
@@ -700,9 +771,8 @@ impl Views {
     /// Writes the words with which tables name the view of persistent place `place`. (Whoever does so has [`Places::making`] of it.)
     fn tell(&self, place: u32) {
         let of = self.of(place);
-        let (plain, packed) = (self.word(of, false), self.word(of, true));
-        let both = u64::from(plain) | u64::from(packed) << 32;
-        if self.told[place as usize].swap(both, Relaxed) != both {
+        let packed = self.word(of, true);
+        if let Some(plain) = changed_plain(&self.told[place as usize], of, packed) {
             self.tables.put(place, plain);
             self.tables.put(place + TITLE, packed);
         }
@@ -726,12 +796,13 @@ impl Views {
     #[inline]
     pub(crate) fn shift(&self, slot: u32) -> u32 {
         // (What is said of a structure is no shift.)
-        u32::from(self.shift_of[slot as usize].load(Acquire)) & 3
+        let state = self.shift_of[slot as usize].load(Acquire);
+        if state & TRACED_BIT != 0 { 0 } else { u32::from(state & SHIFT_BITS) / 4 }
     }
 
     /// The slot shows a structure for rays.
     fn traced(&self, slot: u32) -> bool {
-        self.shift_of[slot as usize].load(Acquire) == (TRACED / 4) as u8
+        self.shift_of[slot as usize].load(Acquire) & TRACED_BIT != 0
     }
 
     /// The word that names the slot itself; `packed`: the program takes a raw view's shift from it.
@@ -765,7 +836,7 @@ impl Views {
 
     /// Writes a buffer view into a slot of either region. `false`: the card has no such view, the slot holds none.
     pub(crate) fn buffer(&self, slot: u32, v: &BufferView) -> bool {
-        let Some((mut window, mut at)) = self.space.place_of_any(v.address) else {
+        let Some((mut window, mut at, mut room, va)) = self.space.resolve_any(v.address) else {
             self.why_of("a buffer outside the title's space", || format!("slot {slot}: {v:?}"));
             self.nothing(slot, v.unordered, decode::BUFFER);
             return false;
@@ -774,7 +845,6 @@ impl Views {
             Form::Raw => (DXGI_FORMAT_R32_TYPELESS, 4, true),
             Form::Typed { format, texel } => (DXGI_FORMAT(format as i32), u64::from(texel), false),
         };
-        let mut room = self.space.room(v.address);
         if element == 12
             && at % 12 != 0
             && let Some(other) = self.space.on_twelve(v.address, 12 * u64::from(v.count))
@@ -828,7 +898,7 @@ impl Views {
                 }
             }
         }
-        self.says(slot, self.space.va(v.address) + u64::from(v.shift), 0, v.shift, v.stride);
+        self.says(slot, va + u64::from(v.shift), 0, v.shift, v.stride);
         true
     }
 
@@ -966,14 +1036,32 @@ impl Views {
         if Self::of_ring(slot) {
             return 0;
         }
-        let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        if keep.is_none() && !self.is_kept(slot) {
+            let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
+            if let Some(w) = self.waits.get(slot as usize)
+                && w.load(Relaxed) != 0
+            {
+                w.store(0, Release);
+            }
+            return turn;
+        }
+        let mut shard = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
         let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
-        if let Some(w) = self.waits.get(slot as usize) {
+        if let Some(w) = self.waits.get(slot as usize)
+            && w.load(Relaxed) != 0
+        {
             w.store(0, Release);
         }
         let before = match keep {
-            Some(k) => shard.insert(slot, k),
-            None => shard.remove(&slot),
+            Some(k) => {
+                self.set_kept(slot, true);
+                shard.insert(slot, k)
+            }
+            None => {
+                let before = shard.remove(&slot);
+                self.set_kept(slot, false);
+                before
+            }
         };
         drop(shard);
         if let Some(k) = before {
@@ -1039,7 +1127,9 @@ impl Views {
     /// As [`Self::read`].
     pub(crate) unsafe fn record(&self, place: u32, record: u64) {
         self.counts.records.fetch_add(1, Relaxed);
-        self.counts.highest.fetch_max(u64::from(place), Relaxed);
+        if u64::from(place) > self.counts.highest.load(Relaxed) {
+            self.counts.highest.fetch_max(u64::from(place), Relaxed);
+        }
         if place >= TITLE {
             self.counts.beyond.fetch_add(1, Relaxed);
             return;
@@ -1069,7 +1159,10 @@ impl Views {
     /// As [`Self::read`], for every record of the heap.
     pub(crate) unsafe fn given_back(&self, place: u32, record: u64) {
         // (Most show buffers, or a file's texture that is gone already.)
-        match self.keeps[place as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).get(&place) {
+        if !self.is_kept(place) {
+            return;
+        }
+        match self.keeps[place as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner()).get(&place) {
             None => return,
             Some(Keep::Ours(t, _)) if Arc::strong_count(t) == 1 => {
                 self.counts.ended.fetch_add(1, Relaxed);
@@ -1091,7 +1184,7 @@ impl Views {
         // Copies of views that were made for a draw may show them too.
         self.went.fetch_add(1, Relaxed);
         let is = |k: &Keep| matches!(k, Keep::Ours(t, _) if these.contains(&t.id));
-        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let shard = |slot: u32| self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
         let slots: Vec<u32> = (0..SHARDS as u32).flat_map(|n| shard(n).iter().filter(|(_, k)| is(k)).map(|(&slot, _)| slot).collect::<Vec<_>>()).collect();
         for slot in slots {
             let _making = self.places.making(slot);
@@ -1115,7 +1208,7 @@ impl Views {
     pub(super) fn persistent_refs(&self, ids: impl Iterator<Item = u32>) -> Map<u32, usize> {
         let mut counts: Map<_, _> = ids.map(|id| (id, 0)).collect();
         for shard in &self.keeps {
-            for keep in shard.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            for keep in shard.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
                 if let Keep::Ours(t, _) = keep && let Some(count) = counts.get_mut(&t.id) {
                     *count += 1;
                 }
@@ -1135,12 +1228,12 @@ impl Views {
             Keep::File(_) => None,
         };
         for shard in &self.keeps {
-            let slots = shard.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            let slots = shard.0.lock().unwrap_or_else(|e| e.into_inner()).iter()
                 .filter_map(|(&slot, k)| matches!(k, Keep::Ours(t, _) if moved.contains_key(&t.id)).then_some(slot))
                 .collect::<Vec<_>>();
             for slot in slots {
                 let _making = self.places.making(slot);
-                let shows = shard.lock().unwrap_or_else(|e| e.into_inner()).get(&slot).and_then(replacement);
+                let shows = shard.0.lock().unwrap_or_else(|e| e.into_inner()).get(&slot).and_then(replacement);
                 if let Some((tex, how)) = shows {
                     self.turn(slot, Some(Keep::Ours(tex.clone(), how)));
                     self.texture(slot, tex.viewed(how.unordered, how.plane), Some(&how.words), how.unordered);
@@ -1206,8 +1299,8 @@ impl Views {
                     Some(What::Texture { desc: shape, address }) => {
                         // (Said first: whoever makes the texture ours looks for it after that.)
                         self.note(slot, resource.object as u64, r);
-                        if self.textures.get(resource.object).is_some() {
-                            self.own(slot, resource.object, &shape, desc.as_ref(), false);
+                        if let Some(tex) = self.textures.get(resource.object) {
+                            self.own_with(slot, resource.object, &shape, desc.as_ref(), false, Some(tex));
                         } else if files::is_handle(address) {
                             self.streamed(slot, address, desc.as_ref());
                         } else {
@@ -1314,7 +1407,7 @@ impl Views {
         if !Self::of_ring(slot) {
             let turn = self.turns[slot as usize].load(Relaxed) + 1;
             let shown = Shown { what, says: says.clone(), turn };
-            self.shows[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner()).insert(slot, shown);
+            self.shows[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, shown);
         }
     }
 
@@ -1323,7 +1416,7 @@ impl Views {
         let mut n = 0;
         for shard in &self.shows {
             let slots: Vec<(u32, Says)> = {
-                let mut shard = shard.lock().unwrap_or_else(|e| e.into_inner());
+                let mut shard = shard.0.lock().unwrap_or_else(|e| e.into_inner());
                 // (Slots that show something else by now are forgotten on the way.)
                 shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
                 shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.says.clone())).collect()
@@ -1448,10 +1541,10 @@ impl Views {
 
     /// The texture a slot's view really shows, for people. (A slot of the ring does not say.)
     pub(crate) fn shown(&self, slot: u32) -> Option<String> {
-        if Self::of_ring(slot) {
+        if Self::of_ring(slot) || !self.is_kept(slot) {
             return None;
         }
-        let shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+        let shard = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
         shard.get(&slot).map(|k| match k {
             Keep::Ours(t, _) => format!("tex{}", t.id),
             Keep::File(t) => super::listing::file(t),
@@ -1559,8 +1652,15 @@ impl Views {
 
     /// A view of a texture the game draws into.
     pub(super) fn own(&self, slot: u32, object: usize, shape: &[u32; 14], words: Option<&[u32; 10]>, unordered: bool) {
+        self.own_with(slot, object, shape, words, unordered, None);
+    }
+
+    fn own_with(&self, slot: u32, object: usize, shape: &[u32; 14], words: Option<&[u32; 10]>, unordered: bool, found: Option<Arc<Tex>>) {
         self.counts.ours.fetch_add(1, Relaxed);
-        let mut tex = self.textures.fitting(object, shape);
+        let mut tex = match found {
+            Some(t) => self.textures.check_fitting(object, t, shape),
+            None => self.textures.fitting(object, shape),
+        };
         if tex.is_none() {
             let nothing = || self.nothing(slot, unordered, words.map_or(4, |w| w[1].clamp(2, 10)));
             if !Self::of_ring(slot) {
@@ -1666,10 +1766,17 @@ impl Views {
             None => self.null(slot, 4),
         }
         let before = {
-            let mut shard = self.keeps[slot as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner());
+            let mut shard = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
             match what {
-                Some(t) => shard.insert(slot, Keep::File(t)),
-                None => shard.remove(&slot),
+                Some(t) => {
+                    self.set_kept(slot, true);
+                    shard.insert(slot, Keep::File(t))
+                }
+                None => {
+                    let before = shard.remove(&slot);
+                    self.set_kept(slot, false);
+                    before
+                }
             }
         };
         self.waits_for(slot, coming);
@@ -2021,6 +2128,25 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn persistent_table_updates_keep_the_two_words_together() {
+        let last = AtomicU32::new(0);
+        assert_eq!(changed_plain(&last, 0, 0), None);
+        for slot in [1, TITLE - 1, SLOTS - 1, 0] {
+            for shift in 0..4 {
+                let packed = slot | shift << 28;
+                assert_eq!(changed_plain(&last, slot, packed), Some(slot));
+                assert_eq!(last.load(Relaxed), packed);
+                assert_eq!(changed_plain(&last, slot, packed), None);
+            }
+            for short in [short_word(0), short_word(48), BYTES | (3 << 28) | 7] {
+                assert_eq!(changed_plain(&last, slot, short), Some(short));
+                assert_eq!(changed_plain(&last, slot, short), None);
+            }
+        }
+        assert_eq!(changed_plain(&last, 0, 0), Some(0));
+    }
 
     const NOTHING: Says = Says::Constant { address: 0, size: 0 };
 
@@ -2728,5 +2854,48 @@ mod tests {
         assert_eq!((c.entries.load(Relaxed), c.same.load(Relaxed), c.no_room.load(Relaxed)), (11, 4, 0));
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn says_shadows_shifts_and_strides_losslessly_and_tracks_kept_bitset() {
+        assert!(size_of::<Shard<Map<u32, Keep>>>() >= 64);
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+        let slot = 42u32;
+        // SAFETY: slot < LISTED, inside the mapped GPU-upload buffer owned by `v`.
+        let read = |m: &Mapped, at: u32| unsafe { (m.cpu as *const u32).add(at as usize).read_volatile() };
+        // Unaligned shift (2), aligned shifts (4, 12), TRACED (0x80), consecutive non-zero strides,
+        // >=16 SHIFT_OTHER values, and reset to 0 must all reflect in shifts/strides.
+        for (shift, stride, want_shift, want_traced) in [
+            (0, 0, 0, false),
+            (4, 16, 1, false),
+            (4, 32, 1, false),
+            (2, 0, 0, false),
+            (0, 0, 0, false),
+            (12, 32, 3, false),
+            (20, 0, 0, false),
+            (24, 0, 0, false),
+            (TRACED, 0, 0, true),
+            (0, 0, 0, false),
+        ] {
+            v.says(slot, 0x1000, 0, shift, stride);
+            assert_eq!(read(&v.shifts, slot), shift, "shift={shift}");
+            assert_eq!(read(&v.strides, slot), stride, "stride={stride}");
+            assert_eq!(v.shift(slot), want_shift, "shift() for {shift}");
+            assert_eq!(v.traced(slot), want_traced, "traced() for {shift}");
+        }
+        // Kept bitset tracks persistent texture ownership and clears on turn(slot, None).
+        assert!(!v.is_kept(slot) && v.shown(slot).is_none());
+        let shape = [3, 0, 0, 0, 64, 0, 64, 1 | 1 << 16, 28, 1, 0, 0, 1, 0];
+        let _tex = v.textures.of(0x9000, &shape).expect("texture");
+        v.own(slot, 0x9000, &shape, None, false);
+        assert!(v.is_kept(slot) && v.shown(slot).is_some());
+        v.turn(slot, None);
+        assert!(!v.is_kept(slot) && v.shown(slot).is_none());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }
