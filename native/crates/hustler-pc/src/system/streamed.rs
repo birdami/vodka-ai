@@ -710,10 +710,11 @@ impl<'a> TextureShrink<'a> {
         samples.last = Some(now);
 
         let active = self.flag.load(Relaxed) != 0;
-        let reading = memory();
+        let reading = memory().filter(|&[_, budget]| budget != 0);
         let next = match reading {
             Some(usage) => should_shrink_textures(active, usage),
-            // Keep an active step-down through one missed sample, but don't rely on stale pressure indefinitely.
+            // Keep an active step-down through one missed or zero-budget sample,
+            // but don't rely on stale pressure indefinitely.
             None => active && !samples.missed_last,
         };
         samples.missed_last = reading.is_none();
