@@ -168,7 +168,7 @@ impl Sound {
     }
 
     /// A thread's turn: the block on its way in room `at`.
-    pub fn compute_block(&self, at: usize) {
+    pub fn compute_block(&self, at: usize, scratch: &mut convolver::Scratch) {
         let room = &self.rooms.all[at];
         let mut work = lock(&room.work);
         let begun = Instant::now();
@@ -185,7 +185,7 @@ impl Sound {
             if response.is_empty() {
                 echo.write_bytes(0, *floats);
             } else {
-                let echoed = convolver.block(response, &sound.cast::<[f32; BLOCK]>().read(), gains);
+                let echoed = convolver.block(response, &sound.cast::<[f32; BLOCK]>().read(), gains, scratch);
                 if echoed.iter().all(|x| x.is_finite()) {
                     echo.cast::<[f32; BLOCK]>().write(*echoed);
                 } else {
