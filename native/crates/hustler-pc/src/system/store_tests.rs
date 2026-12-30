@@ -181,6 +181,24 @@ fn a_torn_end_is_cut_off() {
 
 /// A texture that is not what it was is not given out, and the next one in its place is.
 #[test]
+fn a_late_failure_preserves_a_repaired_record_at_the_limit() {
+    let folder = Folder::new("late-miss");
+    let first = new(1, 1024);
+    let limit = (START + 2 * first.record.len()) as u64;
+    let store = Store::open(&folder.0, limit).unwrap();
+    store.write(&[first]).unwrap();
+    let old = store.known.read().unwrap()[&key(1)];
+    let at = old.at + old.all() as u64 - 1;
+    write_at(&lock(&store.files).data, &[!bytes(1024, 1)[1023]], at).unwrap();
+    assert!(!there(&store, 1, 1024));
+    store.write(&[new(1, 1024)]).unwrap();
+    assert_eq!(store.remaining.load(Relaxed), 0);
+    assert_ne!(store.known.read().unwrap()[&key(1)].at, old.at);
+    store.forget(&key(1), old);
+    assert!(there(&store, 1, 1024));
+}
+
+#[test]
 fn wrong_bytes_are_found() {
     let folder = Folder::new("wrong");
     let store = Store::open(&folder.0, 1 << 30).unwrap();

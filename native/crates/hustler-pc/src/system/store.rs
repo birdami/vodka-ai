@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-30. Check the failed record like skuzadev's Classic DirectStorage cache (GPL-3.0-or-later).
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/53c629f81526c95ebc18a9abc5e32ee6186f2ed9
 // VODKA Continued, 2026-12-29. Read complete index records in batches as in Classic DirectStorage (GIMZZY and contributors, GPL-3.0-or-later).
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/b7669275c4dc27c9e1a93ff6dfdb7a3cd4fe6192
 // VODKA Continued, 2026-12-27. Skip copies beyond the texture store limit, following skuzadev's BCPack check (GPL-3.0-or-later).
@@ -261,11 +263,19 @@ impl Store {
             && there[..all - bytes] == record(key, name, &[])
             && crc32(0, &there[all - bytes..]) == place.sum;
         if !right {
-            self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);
+            self.forget(key, place);
             return None;
         }
         out[..bytes].copy_from_slice(&there[all - bytes..]);
         Some(bytes)
+    }
+
+    /// Another reader may already have replaced the failed record.
+    fn forget(&self, key: &Key, failed: Place) {
+        let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+        if known.get(key) == Some(&failed) {
+            known.remove(key);
+        }
     }
 
     /// Keeps these for the next time, if there is time to write them.
