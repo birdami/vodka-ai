@@ -1246,7 +1246,8 @@ impl Recorder {
         }
         self.tracker.wrote(&output);
         let mut all: Vec<_> = [&color, &depth, &motion, &output].into_iter().chain(&exposure).chain(&reactive).chain(&transparency).cloned().collect();
-        let sources = rr.and_then(|request| r.rr.sources(&r.textures, request, r.ends.all(), &color, &output));
+        let raw_request = rr.filter(|_| crate::settings::raw_running());
+        let sources = rr.filter(|_| raw_request.is_none()).and_then(|request| r.rr.sources(&r.textures, request, r.ends.all(), &color, &output));
         if let Some(inputs) = &sources {
             for tex in &inputs.textures {
                 if !all.iter().any(|t| t.id == tex.id) { all.push(tex.clone()); }
@@ -1265,59 +1266,54 @@ impl Recorder {
             exposure: exposure.as_ref().map(|t| &t.resource),
             output: &output.resource,
         };
-        let convert = |rec: &mut Self, list: &ID3D12GraphicsCommandList7, given: &mut super::dlss::Given| {
+        let mut late = None;
+        if raw_request.is_some() && !self.compute_queue {
+            self.end();
+            if !unsafe { self.begin() } {
+                return Err("there is no list for it".into());
+            }
+            late = self.late_raw();
+        }
+        let record = |rec: &mut Self, list: &ID3D12GraphicsCommandList7| {
             if let Some(inputs) = &sources {
                 let first = rec.ring_slots(super::rr::DESCRIPTORS);
                 given.guides = r.rr.convert(r, list, first, inputs, &color).inspect_err(|why| r.why(why)).ok();
             }
-        };
-        let raw_request = rr.filter(|_| crate::settings::raw_running());
-        let mut late = None;
-        if raw_request.is_some() {
-            let done = unsafe {
-                self.aside_with(&all, |rec, list| {
-                    convert(rec, list, &mut given);
-                    if let Some(guides) = &given.guides {
-                        rec.open.as_mut().expect("a list is open").retain(guides.clone());
-                    }
-                })
-            };
-            if !done {
-                return Err("there is no list for it".into());
-            }
-            if given.guides.is_some() && !self.compute_queue {
-                late = self.late_raw();
-            }
-        }
-        let record = |rec: &mut Self, list: &ID3D12GraphicsCommandList7| {
-            if raw_request.is_none() {
-                convert(rec, list, &mut given);
-            }
             let converted = given.guides.as_ref().map(Arc::as_ptr);
-            if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
+            if let Some(request) = raw_request && let Some(guides) = r.rr.reserve(r, request.size).inspect_err(|why| r.why(why)).ok() {
                 given.guides = late.take().and_then(|slot| {
                     let passes = raw::passes()?;
+                    let base_first = rec.ring_slots(super::rr::DESCRIPTORS);
                     let first = rec.ring_slots(super::rr::raw::DESCRIPTORS);
                     let ticket = rec.open.as_mut().unwrap().raw().ticket.clone();
-                    let frame = raw::Frame::now(r.ends.all());
+                    let present = r.ends.all();
+                    let frame = raw::Frame::now(present);
                     let reserved = r.rr.raw.reserve(passes, frame, request.size, &guides, &ticket).inspect_err(|why| r.why(why)).ok()?;
                     let (r, depth, base, filled) = (rec.r.clone(), depth.clone(), guides.clone(), reserved.clone());
+                    let (color, output) = (color.clone(), output.clone());
                     let masks = [reactive.clone(), transparency.clone()];
                     *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move |list: &ID3D12GraphicsCommandList7| {
                         let context = super::rr::raw::Context { device: &r.device, views: &r.views, frame };
                         let made = r
                             .rr
-                            .raw
-                            .record(passes, &context, list, first, request, &depth, [masks[0].as_ref(), masks[1].as_ref()], &ticket, &filled);
+                            .sources(&r.textures, request, present, &color, &output)
+                            .ok_or_else(|| "The surface capture of this frame is missing.".to_owned())
+                            .and_then(|sources| r.rr.fill(&r, list, base_first, &sources, &color, &base))
+                            .and_then(|()| {
+                                r.rr.raw
+                                    .record(passes, &context, list, first, request, &depth, [masks[0].as_ref(), masks[1].as_ref()], &ticket, &filled)
+                                    .map(drop)
+                                    .map_err(str::to_owned)
+                            });
                         if let Err(why) = made {
-                            r.why(why);
+                            r.why(&why);
                             super::rr::raw::State::refuse(&r.views, list, first, &filled);
                         }
-                        drop(base);
                     }) as super::submit::Record);
                     Some(reserved)
                 });
                 rec.open.as_mut().unwrap().raw().keep.push(Box::new(guides));
+                r.rr.guides_retained();
             }
             super::layouts::to_write(list, &output, true);
             f(list, &mut given);
@@ -1332,8 +1328,7 @@ impl Recorder {
             if let Some(flight) = &open.sharpen {
                 flight.record(list);
             }
-            // Raw already kept the base before replacing it with derived guides.
-            let retained = converted.is_some() && (raw_request.is_some() || given.guides.as_ref().map(Arc::as_ptr) == converted);
+            let retained = converted.is_some() && given.guides.as_ref().map(Arc::as_ptr) == converted;
             open.retain((given.keep, given.copies, given.guides));
             if retained {
                 r.rr.guides_retained();
