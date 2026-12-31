@@ -389,12 +389,42 @@ fn copy_description(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
     desc
 }
 
+struct CopySlot {
+    made_for: [D3D12_RESOURCE_DESC; 2],
+    copies: Arc<Copies>,
+}
+
 #[derive(Default)]
 pub(super) struct Sets {
-    all: Vec<Arc<Copies>>,
-    made_for: Option<[D3D12_RESOURCE_DESC; 2]>,
+    all: Vec<CopySlot>,
 }
-static SETS_MADE: Mutex<Sets> = Mutex::new(Sets { all: Vec::new(), made_for: None });
+static SETS_MADE: Mutex<Sets> = Mutex::new(Sets { all: Vec::new() });
+
+impl Sets {
+    fn acquire(
+        &mut self,
+        made_for: [D3D12_RESOURCE_DESC; 2],
+        create: impl Fn(&D3D12_RESOURCE_DESC) -> Result<ID3D12Resource, String>,
+    ) -> Result<Arc<Copies>, String> {
+        let idle = |slot: &CopySlot| Arc::strong_count(&slot.copies) == 1;
+        if let Some(slot) = self.all.iter().find(|slot| idle(slot) && slot.made_for == made_for) {
+            return Ok(slot.copies.clone());
+        }
+        // Lists and presents count against the same limit across resizes.
+        if self.all.len() == KEPT + SETS {
+            let index = self.all.iter().position(idle).ok_or("all depth and motion copies are still in use")?;
+            self.all.swap_remove(index);
+        }
+        let copies = Arc::new(Copies {
+            depth: create(&made_for[0])?,
+            motion: create(&made_for[1])?,
+            sizes: made_for.map(|desc| (desc.Width, desc.Height)),
+            resolve: Default::default(),
+        });
+        self.all.push(CopySlot { made_for, copies: copies.clone() });
+        Ok(copies)
+    }
+}
 
 /// What the upscaler's call says of a frame.
 #[derive(Clone, Copy)]
@@ -500,26 +530,7 @@ pub(super) unsafe fn copy_into(
 ) -> Result<Arc<Copies>, String> {
     // SAFETY: descriptions of live textures.
     let made_for = unsafe { [depth.GetDesc(), motion.GetDesc()] }.map(copy_description);
-    let set = {
-        if sets.made_for != Some(made_for) {
-            // Submitted lists and presents keep their own references.
-            sets.all.clear();
-            sets.made_for = Some(made_for);
-        }
-        if let Some(free) = sets.all.iter().find(|set| Arc::strong_count(set) == 1) {
-            free.clone()
-        } else if sets.all.len() < KEPT + SETS {
-            let [d, m] = made_for;
-            let made = Arc::new(Copies {
-                depth: texture(device, &d, REST)?, motion: texture(device, &m, REST)?,
-                sizes: made_for.map(|desc| (desc.Width, desc.Height)), resolve: Default::default(),
-            });
-            sets.all.push(made.clone());
-            made
-        } else {
-            return Err("all depth and motion copies are still in use".into());
-        }
-    };
+    let set = sets.acquire(made_for, |desc| texture(device, desc, REST))?;
     // SAFETY: the caller's; ours are at rest between lists.
     unsafe {
         for (to, from) in [(&set.depth, depth), (&set.motion, motion)] {
@@ -862,14 +873,18 @@ impl View {
 mod tests {
     use super::*;
 
-    #[test]
-    fn copy_description_preserves_subresources_and_sampling() {
-        let desc = D3D12_RESOURCE_DESC {
+    fn copy_source(format: i32, mips: u16, layers: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 32,
-            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT(41),
+            DepthOrArraySize: layers, MipLevels: mips, Format: DXGI_FORMAT(format),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn copy_description_preserves_subresources_and_sampling() {
+        let desc = copy_source(41, 1, 1);
         let key = copy_description(desc);
         assert_eq!(key, copy_description(D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..desc }));
         for other in [
@@ -883,22 +898,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_pool_replaces_idle_pairs_when_either_texture_changes_shape() {
+    fn copy_pool_reuses_only_idle_pairs_matching_both_textures() {
         let _card_test = crate::d3d::tests::one_at_a_time();
         let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
         let mut sets = Sets::default();
         let mut copy = |depth_mips, motion_layers| {
-            let source = |format, mips, layers| {
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 32,
-                    DepthOrArraySize: layers, MipLevels: mips, Format: DXGI_FORMAT(format),
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    ..Default::default()
-                };
-                texture(&gpu.device, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE).unwrap()
-            };
-            let depth = source(41, depth_mips, 1);
-            let motion = source(34, 1, motion_layers);
+            let source = |desc| texture(&gpu.device, &desc, D3D12_RESOURCE_STATE_COPY_SOURCE).unwrap();
+            let depth = source(copy_source(41, depth_mips, 1));
+            let motion = source(copy_source(34, 1, motion_layers));
             let mut pair = None;
             // SAFETY: the sources stay in COPY_SOURCE until run waits for the list.
             gpu.run(|list| unsafe {
@@ -910,14 +917,34 @@ mod tests {
             pair.unwrap()
         };
         let leased = copy(1, 1);
-        let idle = copy(1, 1);
-        assert!(!Arc::ptr_eq(&leased, &idle));
-        let depth = idle.depth.clone();
-        drop(idle);
-        assert_eq!(copy(1, 1).depth, depth);
-        drop(copy(2, 1));
+        let depth = copy(1, 1).depth.clone();
+        assert_ne!(leased.depth, depth);
+        let motion = copy(2, 1).motion.clone();
         drop(copy(2, 2));
-        assert_eq!(Arc::strong_count(&leased), 1);
+        assert_eq!(copy(2, 1).motion, motion);
+        assert_eq!(copy(1, 1).depth, depth);
+    }
+
+    #[test]
+    fn copy_pool_shares_one_limit_and_recovers_after_motion_allocation_fails() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut sets = Sets::default();
+        let create = |desc: &D3D12_RESOURCE_DESC| texture(&gpu.device, desc, REST);
+        let shapes = [1, 2].map(|mips| [copy_source(41, mips, 1), copy_source(34, 1, 1)]);
+        let mut leased: Vec<_> = (0..KEPT + SETS).map(|i| sets.acquire(shapes[i % 2], create).unwrap()).collect();
+        assert!(sets.acquire(shapes[0], |_| panic!("pool is full")).is_err());
+
+        let depth = leased.swap_remove(0).depth.clone();
+        assert_eq!(sets.acquire(shapes[0], |_| panic!("idle match")).unwrap().depth, depth);
+        let failed = sets.acquire(shapes[1], |desc| {
+            if desc == &shapes[1][1] { Err("motion".into()) } else { create(desc) }
+        });
+        assert_eq!(failed.err().as_deref(), Some("motion"));
+        assert_eq!(sets.all.len(), KEPT + SETS - 1);
+        let replacement = sets.acquire(shapes[1], create).unwrap();
+        assert_ne!(replacement.depth, depth);
+        assert!(sets.acquire(shapes[0], |_| panic!("pool is full")).is_err());
     }
 
     #[test]
