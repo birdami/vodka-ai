@@ -2021,10 +2021,11 @@ impl Space {
         if address + len <= SHORT {
             return Some(address);
         }
-        if let Some(b) = self.arena.get()
-            && address.wrapping_sub(b.address) < b.named
-        {
-            return (b.short != 0).then(|| b.short + (address - b.address));
+        if let Some(b) = self.arena.get() {
+            let offset = address.wrapping_sub(b.address);
+            if b.short != 0 && offset < b.named && len <= b.named - offset {
+                return Some(b.short + offset);
+            }
         }
         let found = self.second(address, len);
         if found.is_none() {
@@ -3089,6 +3090,53 @@ mod tests {
         assert_eq!(gpu.read_buffer(next, offset, 64), bytes[32..]);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         println!("verified GPU readback through both address windows");
+    }
+
+    #[test]
+    fn a_frame_arena_short_address_covers_the_whole_view() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let seam = 4 * STEP;
+        let named = 216 << 17;
+        let address = seam - named;
+        let cpu = space.arena(address, 3649 * GRANULE, named, 128 << 20).expect("the frame arena");
+        let arena = space.arena.get().expect("the published arena");
+        assert_ne!(arena.short, 0);
+
+        let at = seam - 16;
+        let bytes = bytes_of(7, 32);
+        let write_at = cpu + (at - address) as usize;
+        // SAFETY: this test owns both tiles around the seam.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), write_at as *mut u8, bytes.len()) };
+        // Both tiles are in the write-in-place prefix.
+        assert!(!unsafe { space.written_back(write_at, bytes.len()) });
+        let fast = arena.short + named - 16;
+        assert_eq!(space.known_bytes(at, 16), Some((space.va(at), fast)));
+        let (window, offset) = space.place(fast).expect("the prefix alias");
+        assert_eq!(gpu.read_buffer(window, offset, 16), bytes[..16]);
+
+        // Leave just one free tile, so a new alias cannot cover both tiles of the view.
+        let (slot, slots) = {
+            let mut backing = space.lock();
+            let second = backing.second.as_mut().expect("short addresses");
+            let slots = second.granules - second.free.tail - 1;
+            (second.free.take(slots).expect("the temporary reservation"), slots)
+        };
+        let no_second = space.counts.no_second.load(Relaxed);
+        assert_eq!(space.known_bytes(at, 32), Some((space.va(at), 0)));
+        assert_eq!(space.counts.no_second.load(Relaxed), no_second + 1);
+        let (window, offset) = space.place(at).expect("the wide view");
+        assert_eq!(gpu.read_buffer(window, offset, 32), bytes);
+
+        space.lock().second.as_mut().unwrap().free.give(slot, slots);
+        let (va, short) = space.known_bytes(at, 32).expect("a view across the named prefix");
+        assert_eq!(va, space.va(at));
+        assert!(short != 0 && short != fast);
+        let (window, offset) = space.place(short).expect("the full short alias");
+        assert_eq!(gpu.read_buffer(window, offset, 32), bytes);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified prefix, wide-only fallback and full short alias with GPU readback");
     }
 
     #[test]
