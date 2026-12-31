@@ -162,7 +162,9 @@ pub fn card() -> Result<(), String> {
     card::make().map_err(|e| format!("PC renderer: {e}"))
 }
 
-/// Skip the discovery list. Only programs actually drawn with are mandatory.
+/// Warns about programs the game has drawn with that the pack lacks. The discovery list does not count.
+/// They do not stop the start: the session that met them went on without them ([`met`]), and refusing here would lock the player out until they
+/// prepare again by hand, or for good if a program cannot be translated. The next preparation takes them in.
 pub(crate) fn check_drawn(places: &Places, validated: Option<&pack::Pack>) -> Result<(), String> {
     let Some(folder) = start::folder(places) else { return Ok(()) };
     let path = folder.join(required::FILE);
@@ -179,7 +181,10 @@ pub(crate) fn check_drawn(places: &Places, validated: Option<&pack::Pack>) -> Re
             &opened
         }
     };
-    required::check(&bytes, |hash, stage| pack.has(hash, stage))
+    for (stage, hash) in required::missing(&bytes, |hash, stage| pack.has(hash, stage))? {
+        tracing::warn!("PC renderer: the pack has no {stage:?} program {hash:016x}: its draws are left out until the shaders are prepared again");
+    }
+    Ok(())
 }
 
 /// Wants pictures of everything this renderer draws into, at the end of the next frame: files whose names begin with `path`.
