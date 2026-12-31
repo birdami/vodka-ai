@@ -665,6 +665,13 @@ struct Cell {
 
 const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, known: true };
 
+/// A table upload depends on both the shader requirements and the file views that were current.
+struct UploadedWords {
+    key: WordsKey,
+    files: Vec<(u32, u32)>,
+    at: u64,
+}
+
 /// One of the engine's tables as it is bound now.
 #[derive(Default)]
 struct Table {
@@ -677,8 +684,7 @@ struct Table {
     cells: Vec<Cell>,
     /// A number no other content has (0: there is no table).
     stamp: u64,
-    /// The special entries, raw shift mode and location of each set of words.
-    words: Vec<(WordsKey, u64)>,
+    words: Vec<UploadedWords>,
 }
 
 impl Table {
@@ -930,6 +936,8 @@ pub(crate) struct Recorder {
     rays_next: usize,
     runs: Runs,
     word_scratch: Vec<u32>,
+    /// Reuse the (entry, snapshot) pairs across table lookups.
+    file_words: Vec<(u32, u32)>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: CopiedRuns,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
@@ -1005,6 +1013,7 @@ impl Recorder {
             rays_next: 0,
             runs: Runs::default(),
             word_scratch: Vec::new(),
+            file_words: Vec::new(),
             copies: CopiedRuns::default(),
             went: 0,
             frame: 0,
@@ -2443,6 +2452,11 @@ impl Recorder {
         slot
     }
 
+    /// A file upload may replace the original slot before this list executes.
+    fn recorded_slot(&mut self, slot: u32) -> u32 {
+        self.shared().views.file_slot(slot, self.frame, || self.ring_slots(1))
+    }
+
     /// Room in the tables' buffer: its place there and where to write.
     fn room(&mut self, bytes: u64, align: u64) -> (u64, *mut u32) {
         debug_assert!(bytes <= PIECE);
@@ -2475,24 +2489,26 @@ impl Recorder {
         if run != NONE && numbers.last().is_some_and(|&(_, e)| e >= TITLE - run) {
             return why(r, "a ready table entry exceeds the view heap");
         }
-        if n == 1 {
-            for &(_, e) in numbers {
-                // SAFETY: the caller's.
-                let slot = unsafe { self.slot_of(n, i, e) };
+        self.file_words.clear();
+        let mut special = !halves.is_empty() || run == NONE && !numbers.is_empty();
+        for &(_, e) in numbers {
+            // SAFETY: the caller's. A graphics draw can use the current mip without waiting.
+            let slot = unsafe { self.slot_of(n, i, e) };
+            if n == 1 {
                 self.bring(slot);
             }
+            let copy = self.recorded_slot(slot);
+            if copy != slot {
+                self.file_words.push((e, copy));
+            }
+            special |= copy != slot || r.views.is_short(slot);
         }
-        let special = if run != NONE {
-            !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
-        } else {
-            !halves.is_empty() || !numbers.is_empty()
-        };
         if run != NONE && !special {
             return Some(Views::table(run, packed));
         }
         let key = WordsKey::new(packed, numbers, halves);
-        if let Some(&(_, at)) = self.tables[n][i].words.iter().find(|w| w.0 == key) {
-            return Some(at);
+        if let Some(upload) = self.tables[n][i].words.iter().find(|w| w.key == key && w.files == self.file_words) {
+            return Some(upload.at);
         }
         // SAFETY: the caller's.
         unsafe {
@@ -2546,13 +2562,16 @@ impl Recorder {
                     };
                 }
             }
+            for &(entry, slot) in &self.file_words {
+                words[entry as usize] = slot;
+            }
             let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
             std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
             self.tally.table_words += u64::from(count);
             if count > UNSAID && long.capacity() <= TABLE_LIMIT as usize {
                 self.word_scratch = long;
             }
-            self.tables[n][i].words.push((key, at));
+            self.tables[n][i].words.push(UploadedWords { key, files: self.file_words.clone(), at });
             Some(at)
         }
     }
@@ -2689,7 +2708,7 @@ impl Recorder {
         Some(())
     }
 
-    /// The first of the slots with a run of views: the view's own where it is one, else copies in the ring. And the bits of
+    /// The first of the slots with a run of views: a stable slot where there is one, else copies in the ring. And the bits of
     /// [`Source::RawShifts`] that belong to the raw views among them: their descriptors begin on 16 bytes, the program adds the rest.
     unsafe fn run(&mut self, n: usize, roots: &Roots, run: &Run, halves: &[(u8, u32)]) -> (u32, u32) {
         let r = self.shared();
@@ -2703,7 +2722,7 @@ impl Recorder {
                     Some(i) => {
                         let slot = self.slot_of(n, i, v.entry);
                         self.bring(slot);
-                        (slot, shift(v, slot))
+                        (self.recorded_slot(slot), shift(v, slot))
                     }
                     None => (NULL, 0),
                 };
@@ -2723,10 +2742,14 @@ impl Recorder {
                 &mut many
             };
             let mut shifts = 0;
+            let mut may_stream = false;
             for (idx, (place, v)) in run.views.iter().enumerate() {
                 let Some(i) = roots.table_at(v.slot) else { continue };
-                let mut slot = self.slot_of(n, i, v.entry);
-                self.bring(slot);
+                let source = self.slot_of(n, i, v.entry);
+                self.bring(source);
+                let mut slot = self.recorded_slot(source);
+                // Only textures can change on the file worker. Keep caching typed and raw buffer runs.
+                may_stream |= source < TITLE && !matches!(v.shape & 0x7f, 10 | 11);
                 let is_half = if idx < 64 {
                     (run.half_mask >> idx) & 1 != 0
                 } else {
@@ -2756,7 +2779,10 @@ impl Recorder {
                 self.copies.insert(from, first);
                 first
             };
-            self.runs.remember(run.param, key, (first, shifts));
+            // A texture can arrive without changing the table stamp. CopiedRuns still matches by resolved slots.
+            if !may_stream {
+                self.runs.remember(run.param, key, (first, shifts));
+            }
             (first, shifts)
         }
     }
