@@ -639,15 +639,15 @@ fn only_a_fresh_draw_buffer_is_reused_for_its_slot() {
     let before = reused();
     // SAFETY: the desk owns both entries and the buffer is live.
     unsafe {
-        let first = d.rec.slot_of(0, 0, 0);
+        let first = d.rec.slot_of(0, 0, 0).unwrap();
         assert_eq!(reused(), before + 1);
-        assert_eq!(d.rec.slot_of(0, 0, 0), first);
+        assert_eq!(d.rec.slot_of(0, 0, 0).unwrap(), first);
         let mut pending = None;
         d.rec.cell_for_slot(0, 0, 1, |v| pending = Some(v));
         assert!(pending.take().is_some());
         d.rec.cell_for_slot(0, 0, 0, |v| pending = Some(v));
         assert!(pending.is_none());
-        let second = d.rec.slot_of(0, 0, 1);
+        let second = d.rec.slot_of(0, 0, 1).unwrap();
         assert_ne!(first, second);
         assert_eq!(d.r.views.va(first), d.r.space.va(HIGH + 256));
         assert_eq!(d.r.views.va(first), d.r.views.va(second));
@@ -657,7 +657,7 @@ fn only_a_fresh_draw_buffer_is_reused_for_its_slot() {
     // SAFETY: the record of the test's buffer, still live.
     unsafe { d.r.views.raw_bytes(&record, |v| pending = Some(v)) };
     assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
-    let slot = d.rec.ring_slots(1);
+    let slot = d.rec.ring_slots(1).unwrap();
     // SAFETY: the retired object's slot remains readable.
     assert!(!unsafe { d.r.views.draw_buffer(slot, pending.unwrap()) });
     assert_eq!(reused(), before + 1);
@@ -691,8 +691,8 @@ fn ready_entries_resolve_the_same_slot_and_bytes_as_the_record() {
     unsafe {
         for entry in [0, 1, 2, TITLE - 20, u32::MAX] {
             let c = d.rec.cell(0, 0, entry);
-            assert_eq!(d.rec.slot_of(0, 0, entry), c.slot);
-            assert_eq!(d.rec.bytes_of(0, 0, entry), c.va);
+            assert_eq!(d.rec.slot_of(0, 0, entry).unwrap(), c.slot);
+            assert_eq!(d.rec.bytes_of(0, 0, entry).unwrap(), c.va);
             if entry >= TITLE - 20 {
                 assert_eq!((c.slot, c.va, c.record), (NULL, 0, 0));
             }
@@ -1699,7 +1699,7 @@ fn recorded_runs_keep_the_file_view_they_bound() {
     d.rec.tables[1][0] = Table { run: NONE, cells: vec![cell], ..Table::default() };
     // SAFETY: the desk owns both ready entries and the layout. The table and its stamp stay the same.
     let bound = |rec: &mut Recorder| unsafe {
-        let slots = [&one, &two].map(|r| rec.run(0, &roots, r, &[]).0);
+        let slots = [&one, &two].map(|r| rec.run(0, &roots, r, &[]).unwrap().0);
         for n in [0, 1] {
             let at = rec.words(n, 0, TABLE_A, false, &plan, &[]).unwrap();
             let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
@@ -1724,6 +1724,20 @@ fn recorded_runs_keep_the_file_view_they_bound() {
     assert_ne!(first[1], second[1], "cached run");
     assert_eq!(d.rec.tally.ready_copied, 2, "one set of numbered words per upload");
 
+    // Full ring: existing snapshots remain usable, a new publication must wait for space.
+    assert!((0..super::super::views::SLOTS / BLOCK).any(|_| d.rec.ring_slots(BLOCK).is_none()));
+    assert_eq!(bound(&mut d.rec), second);
+    texels.fill(0x42);
+    files.memory_written(address);
+    files.settle();
+    // SAFETY: the same views, layout and context as above.
+    unsafe {
+        assert!(d.rec.run(0, &roots, &one, &[]).is_none());
+        assert!(d.rec.words(0, 0, TABLE_A, false, &plan, &[]).is_none());
+    }
+    assert_eq!(d.rec.tally.ready_copied, 2);
+    (0..8).for_each(|_| d.r.frame());
+
     // One list holds back retirement. Starting lists in later engine frames must not
     // keep allocating copies while the descriptor ring is still in the same frame.
     let older = d.r.lists.open(false).unwrap();
@@ -1731,7 +1745,7 @@ fn recorded_runs_keep_the_file_view_they_bound() {
     let mut snapshot = || {
         // SAFETY: the desk owns the context and records on this thread.
         assert!(unsafe { d.rec.begin() });
-        let slot = d.rec.recorded_slot(60);
+        let slot = d.rec.recorded_slot(60).unwrap();
         d.rec.end();
         slot
     };
