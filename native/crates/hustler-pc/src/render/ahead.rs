@@ -1,5 +1,6 @@
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-31. Release each decoded pipeline during the readiness check.
+// VODKA Continued, 2026-12-31. Release the history buffer before building the playback list.
 //! Pipelines made before they are drawn with (`docs/PC_RENDER.md`, "Pipelines before play").
 //!
 //! The engine creates every pipeline it has while it starts, some 84,000, and draws with a few thousand of them. Which, it says when it
@@ -10,6 +11,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -37,11 +39,11 @@ pub(crate) struct Drawn {
     known: Mutex<(File, HashSet<Name>)>,
 }
 
-/// What a file says: its pipelines as they were met, with the engine's words for each; how many of them stand before each list of names, and which
+/// What a file says: its pipelines as they were met, with the range of each description; how many of them stand before each list of names, and which
 /// that names; and how much of the file is whole.
 #[derive(Default)]
 struct Said<'a> {
-    met: Vec<(Wanted, &'a [u8])>,
+    met: Vec<(Wanted, Range<usize>)>,
     lists: Vec<(usize, &'a [[u8; 16]])>,
     names: HashMap<Name, usize>,
     whole: usize,
@@ -50,7 +52,7 @@ struct Said<'a> {
 /// Visit each pipeline once, and tell each list how many names were known when it was written.
 fn history<'a>(
     have: &'a [u8],
-    mut draw: impl FnMut(Wanted, &'a [u8]),
+    mut draw: impl FnMut(Wanted, Range<usize>),
     mut list: impl FnMut(usize, &'a [[u8; 16]]),
 ) -> (HashMap<Name, usize>, usize) {
     let mut known = HashMap::new();
@@ -64,7 +66,8 @@ fn history<'a>(
         } else if let Ok(of) = created::pipeline(words) {
             let quad = kind != 0;
             known.entry(name_of(&of, quad)).or_insert_with(|| {
-                draw((of, quad), words);
+                let end = have.len() - rest.len();
+                draw((of, quad), end - words.len()..end);
                 n
             });
         }
@@ -131,7 +134,7 @@ impl Drawn {
         std::fs::create_dir_all(folder).map_err(of)?;
         let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(&path).map_err(of)?;
         let have = std::fs::read(&path).map_err(of)?;
-        let mut said = Said::of(&have);
+        let said = Said::of(&have);
         let (order, listed) = said.by_use();
         drop(said.lists);
         let mut whole = said.whole;
@@ -141,7 +144,7 @@ impl Drawn {
             anew.extend_from_slice(TAG);
             for &i in &order {
                 let ((_, quad), words) = &said.met[i];
-                anew.extend_from_slice(&record(words, u32::from(*quad)));
+                anew.extend_from_slice(&record(&have[words.clone()], u32::from(*quad)));
             }
             drop(file);
             match replace(&path, &anew) {
@@ -154,12 +157,15 @@ impl Drawn {
         if whole == 0 {
             file.write_all(TAG).map_err(of)?;
         }
-        let known = said.names.into_keys().collect();
+        // Only the rewrite needs the original bytes. Release them before allocating the playback list.
+        let Said { mut met, names, .. } = said;
+        drop(have);
+        let known = names.into_keys().collect();
         let wanted = order
             .into_iter()
             .take(limit)
             .map(|i| {
-                let (of, quad) = &mut said.met[i].0;
+                let (of, quad) = &mut met[i].0;
                 (Pipeline { graphics: of.graphics.take(), ..*of }, *quad)
             })
             .collect();
@@ -464,6 +470,28 @@ mod tests {
         assert!(Drawn::open(&at).expect("a list").1.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), TAG);
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn history_ranges_keep_the_first_complete_description() {
+        let first = compute(7);
+        let last = pair(8, 9);
+        let mut have = TAG.to_vec();
+        have.extend(record(&NAMES, USED));
+        let start = have.len() + BEFORE;
+        have.extend(record(&first, 0));
+        have.extend(record(&[0], 1));
+        have.extend(record(&first, 0));
+        let next = have.len() + BEFORE;
+        have.extend(record(&last, 1));
+        let end = have.len();
+        have.extend(&record(&compute(10), 0)[..BEFORE + 1]);
+
+        let said = Said::of(&have);
+        assert_eq!(said.whole, end);
+        assert_eq!(said.met.len(), 2);
+        assert_eq!(said.met[0].1, start..start + first.len());
+        assert_eq!(said.met[1].1, next..end);
     }
 
     #[test]
