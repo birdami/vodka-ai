@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Check cache header damage and repair.
 // VODKA Continued, 2026-12-29. Keep record order and tail recovery across index batches.
 // VODKA Continued, 2026-12-27. Cover exact fits and full cache queue behavior.
 // VODKA Continued, 2026-12-27. Check a smaller launch limit preserves valid texture records.
@@ -196,6 +197,27 @@ fn a_late_failure_preserves_a_repaired_record_at_the_limit() {
     assert_ne!(store.known.read().unwrap()[&key(1)].at, old.at);
     store.forget(&key(1), old);
     assert!(there(&store, 1, 1024));
+}
+
+#[test]
+fn a_damaged_cache_header_never_reaches_the_destination() {
+    let folder = Folder::new("header");
+    let store = Store::open(&folder.0, 8192).unwrap();
+    let name = "g:\\é.x";
+    let expected = New::of(key(1), name, &[4, 5, 6]);
+    let mut probe = Vec::new();
+    for byte in [0, 4, 8, HEAD - 1, HEAD, HEAD + name.len() - 1] {
+        store.write(std::slice::from_ref(&expected)).unwrap();
+        let mut out = [0; 4];
+        assert_eq!(store.get(&key(1), name, &mut out, &mut probe), Some(3));
+        assert_eq!(out, [4, 5, 6, 0]);
+        let place = store.known.read().unwrap()[&key(1)];
+        write_at(&lock(&store.files).data, &[!expected.record[byte]], place.at + byte as u64).unwrap();
+        out.fill(9);
+        assert_eq!(store.get(&key(1), name, &mut out, &mut probe), None);
+        assert_eq!(out, [9; 4]);
+        assert!(!store.known.read().unwrap().contains_key(&key(1)));
+    }
 }
 
 #[test]

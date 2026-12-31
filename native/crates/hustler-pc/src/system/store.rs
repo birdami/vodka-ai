@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-31. Check the header in place as in Classic DirectStorage (GIMZZY and contributors, GPL-3.0-or-later).
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/b7669275c4dc27c9e1a93ff6dfdb7a3cd4fe6192
 // VODKA Continued, 2026-12-30. Check the failed record like skuzadev's Classic DirectStorage cache (GPL-3.0-or-later).
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/53c629f81526c95ebc18a9abc5e32ee6186f2ed9
 // VODKA Continued, 2026-12-29. Read complete index records in batches as in Classic DirectStorage (GIMZZY and contributors, GPL-3.0-or-later).
@@ -260,7 +262,10 @@ impl Store {
         let right = bytes <= out.len()
             && place.name as usize == name.len()
             && self.data.read(place.at, there).is_ok()
-            && there[..all - bytes] == record(key, name, &[])
+            && there[..4] == MARK.to_le_bytes()
+            && there[4..8] == place.name.to_le_bytes()
+            && there[8..HEAD] == key.0
+            && &there[HEAD..all - bytes] == name.as_bytes()
             && crc32(0, &there[all - bytes..]) == place.sum;
         if !right {
             self.forget(key, place);
