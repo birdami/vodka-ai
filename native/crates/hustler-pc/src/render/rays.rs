@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Omit the instance table when neither builds nor captures need it.
 // VODKA Continued, 2026-12-26. Extend ClemEsBot1's instance guard to compacted structures.
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
 // VODKA Continued, 2026-12-26. Stage short ray tracing size queries without heap allocations.
@@ -384,7 +385,8 @@ pub(crate) struct Rays {
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
-    places: Mapped,
+    /// Only builds and a requested ray capture can read this table.
+    places: Option<Mapped>,
     /// By their places. Each belongs to whoever took it, until it is given back.
     taken: RwLock<Map<u64, Taken>>,
     /// Bumped on every mutation to `taken` so per-recorder inline caches can validate lock-free.
@@ -510,9 +512,18 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
     Ok(made)
 }
 
+fn place_bytes(on: bool, capture: impl FnOnce() -> bool) -> Option<u64> {
+    (on || capture()).then_some(SPAN / ALIGN * 4)
+}
+
 impl Rays {
     /// `mapper`: who puts memory behind the structures' addresses.
     pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
+        let on = std::env::var("LARP_PC_RENDER_RAYS").is_ok_and(|v| v.trim() == "0").not();
+        Self::with_builds(device, mapper, on)
+    }
+
+    fn with_builds(device: &ID3D12Device, mapper: &Arc<Mapper>, on: bool) -> Result<Rays, String> {
         let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
         // SAFETY: a plain query into our own structure.
         unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) }.map_err(err("options 5"))?;
@@ -540,9 +551,15 @@ impl Rays {
         };
         let structures = Field::new(device, mapper, SPAN, true)?;
         let pool = Field::new(device, mapper, POOL, false)?;
-        let places = Mapped::new(device, SPAN / ALIGN * 4)?;
-        // SAFETY: the whole mapping, which is ours.
-        unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
+        // A capture can start on a later frame even when builds are disabled.
+        let places = if let Some(bytes) = place_bytes(on, super::listing::follows_rays) {
+            let places = Mapped::new(device, bytes)?;
+            // SAFETY: the whole mapping, which is ours.
+            unsafe { std::ptr::write_bytes(places.cpu as *mut u8, 0xff, places.bytes as usize) };
+            Some(places)
+        } else {
+            None
+        };
         let least = ask(&own, &inputs(BOTTOM, FAST_TRACE, 0, 0, &[]))[0];
         let nothing = empty(device, &own, &queue, &structures, mapper)?;
         // (The first of the pool is nobody's and stays noughts: where a program is led there, no triangle is found.)
@@ -552,7 +569,7 @@ impl Rays {
             device: own,
             nothing,
             least,
-            on: std::env::var("LARP_PC_RENDER_RAYS").is_ok_and(|v| v.trim() == "0").not(),
+            on,
             not_again: if vendor(device) == Some(0x10DE) { ALLOW_COMPACTION } else { 0 },
             waits_for_built: vendor(device) == Some(0x1002),
             structures,
@@ -609,8 +626,13 @@ impl Rays {
     pub(super) fn pool(&self) -> u64 {
         self.pool.va
     }
+
+    fn place_table(&self) -> &Mapped {
+        self.places.as_ref().expect("ray builds and captures have an instance table")
+    }
+
     pub(super) fn places(&self) -> (u64, [u32; 3]) {
-        (self.places.va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (SPAN / ALIGN) as u32])
+        (self.place_table().va, [self.structures.va as u32, (self.structures.va >> 32) as u32, (SPAN / ALIGN) as u32])
     }
 
     /// An address lies in the structures' memory.
@@ -809,7 +831,9 @@ impl Rays {
     fn leaves(&self, at: u64, t: &Taken, now: u64) {
         self.counts.given_back.fetch_add(1, Relaxed);
         // (From here on no structure of instances is built with it.)
-        self.places.put((at / ALIGN) as u32, NOWHERE);
+        if let Some(places) = &self.places {
+            places.put((at / ALIGN) as u32, NOWHERE);
+        }
         if let Some((place, bytes)) = t.beside {
             self.pool.leave(place, bytes, now);
         }
@@ -867,7 +891,7 @@ impl Rays {
         }
         t.built = Some(built);
         let place = t.beside.map(|(place, _)| place as u32);
-        self.places.put((at / ALIGN) as u32, built.instance_place(place));
+        self.place_table().put((at / ALIGN) as u32, built.instance_place(place));
         self.generation.fetch_add(1, Release);
         Some(place.unwrap_or(NOWHERE))
     }
@@ -890,7 +914,7 @@ impl Rays {
             (t.built, t.beside) = (compact, beside);
         }
         let place = beside.map(|(place, _)| place as u32);
-        self.places.put((to / ALIGN) as u32, compact.map_or(NOWHERE, |b| b.instance_place(place)));
+        self.place_table().put((to / ALIGN) as u32, compact.map_or(NOWHERE, |b| b.instance_place(place)));
         self.generation.fetch_add(1, Release);
     }
 
@@ -923,7 +947,8 @@ impl Rays {
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
     pub(super) fn all(&self) -> [(&'static str, &ID3D12Resource, u64); 2] {
-        [("-corners.bin", self.pool.resource(), self.pool.end()), ("-places.bin", &self.places.resource, self.places.bytes)]
+        let places = self.place_table();
+        [("-corners.bin", self.pool.resource(), self.pool.end()), ("-places.bin", &places.resource, places.bytes)]
     }
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.

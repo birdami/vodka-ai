@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Check instance table selection independently of the device.
 // VODKA Continued, 2026-12-26. Extend ClemEsBot1's instance guard to compacted structures.
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
 // VODKA Continued, 2026-12-26. Stage short ray tracing size queries without heap allocations.
@@ -7,9 +8,17 @@
 use super::*;
 use crate::render::testgpu::{Gpu, committed};
 
+#[test]
+fn the_instance_table_is_needed_for_builds_or_later_capture() {
+    let full = Some(32 << 20);
+    assert_eq!(place_bytes(true, || panic!("builds already require the table")), full);
+    assert_eq!(place_bytes(false, || true), full);
+    assert_eq!(place_bytes(false, || false), None);
+}
+
 fn rays() -> Option<(Gpu, Rays)> {
     let gpu = Gpu::get()?;
-    let rays = Rays::new(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap()).expect("structures for rays");
+    let rays = Rays::with_builds(&gpu.device, &crate::render::mapper::Mapper::new(&gpu.device).unwrap(), true).expect("structures for rays");
     Some((gpu, rays))
 }
 
@@ -92,7 +101,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
     let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
-    let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
+    let place = |at: u64| unsafe { ((r.place_table().cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
     assert_eq!((place(a), r.beside(a)), (NOWHERE, None));
     let original = r.at_for(a, None).unwrap();
     let built = |at, what, bytes| r.built(at, &r.at_for(at, None).unwrap(), what, bytes).unwrap();
