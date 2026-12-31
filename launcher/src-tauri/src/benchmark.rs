@@ -22,19 +22,120 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{self, Config, GAME_EXE},
     settings::{self, DEFAULT, SETTINGS, Values},
+    transfer::download_error,
 };
 
-const VERSION: &str = "1.0.0";
-const PACKAGE: &str = "virage-v1.0.0-win-x64";
-// VIrage's own release. The hash is the one in its SHA256SUMS.
-const SHA256: &str = "c1528d92e49456b59666bdcc07e840b0df37a76dd3feefb3b68e2f5c16348767";
+/// The launcher drives this major version's command line and reads its reports.
+const MAJOR: u64 = 1;
+const RELEASE_API: &str = "https://api.github.com/repos/VIrage-bench/VIrage/releases/latest";
+const RELEASE_BASE: &str = "https://github.com/VIrage-bench/VIrage/releases/download/";
+const RELEASE_REDIRECT: &str = "https://release-assets.githubusercontent.com/github-production-release-asset/1479997384/";
 
-const PACKAGE_URL: &str =
-    "https://github.com/VIrage-bench/VIrage/releases/download/v1.0.0/virage-v1.0.0-win-x64.zip";
+fn package_name(version: &str) -> String {
+    format!("virage-v{version}-win-x64")
+}
+
+fn package_url(version: &str) -> String {
+    format!("{RELEASE_BASE}v{version}/{}.zip", package_name(version))
+}
+
+fn checksums_url(version: &str) -> String {
+    format!("{RELEASE_BASE}v{version}/SHA256SUMS")
+}
 
 /// GitHub serves release files from here, under the number of VIrage's repository.
 fn package_redirect(url: &str) -> bool {
-    url.starts_with("https://release-assets.githubusercontent.com/github-production-release-asset/1479997384/")
+    url.starts_with(RELEASE_REDIRECT)
+}
+
+fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
+    let raw = text.strip_prefix('v').unwrap_or(text);
+    let mut parts = raw.split('.');
+    let parse = |part: Option<&str>| {
+        let part = part?;
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())?
+    };
+    let version = (parse(parts.next())?, parse(parts.next())?, parse(parts.next())?);
+    parts.next().is_none().then_some(version)
+}
+
+fn format_version((major, minor, patch): (u64, u64, u64)) -> String {
+    format!("{major}.{minor}.{patch}")
+}
+
+fn installed_version_from_dir(name: &OsStr) -> Option<((u64, u64, u64), String)> {
+    let text = name.to_str()?;
+    let inner = text.strip_prefix("virage-v")?.strip_suffix("-win-x64")?;
+    let parsed = parse_version(inner)?;
+    (format_version(parsed) == inner).then(|| (parsed, inner.to_owned()))
+}
+
+fn parse_sha256_line(checksums: &str, filename: &str) -> Option<String> {
+    checksums.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let hash = fields.next()?;
+        let name = fields.next()?.trim_start_matches('*');
+        if fields.next().is_some()
+            || name != filename
+            || hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(hash.to_ascii_lowercase())
+    })
+}
+
+#[derive(Debug, PartialEq)]
+struct ReleaseAssetInfo {
+    version: String,
+    parsed: (u64, u64, u64),
+    size_bytes: u64,
+}
+
+fn parse_latest_release(body: &[u8]) -> Result<ReleaseAssetInfo> {
+    #[derive(Deserialize)]
+    struct Asset {
+        name: String,
+        size: u64,
+    }
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+        #[serde(default)]
+        draft: bool,
+        #[serde(default)]
+        prerelease: bool,
+        #[serde(default)]
+        assets: Vec<Asset>,
+    }
+    let release: Release = serde_json::from_slice(body).context("Reading VIrage release info")?;
+    ensure!(
+        !release.draft && !release.prerelease,
+        "No stable VIrage release was found"
+    );
+    let parsed = parse_version(&release.tag_name).context("Unexpected VIrage release version")?;
+    ensure!(
+        parsed.0 == MAJOR,
+        "The newest VIrage needs a newer launcher. Update Vodka Continued first."
+    );
+    let version = format_version(parsed);
+    let archive = format!("{}.zip", package_name(&version));
+    let zip = release
+        .assets
+        .iter()
+        .find(|asset| asset.name == archive)
+        .context("The latest VIrage release has no Windows package")?;
+    ensure!(
+        release.assets.iter().any(|asset| asset.name == "SHA256SUMS"),
+        "The latest VIrage release is missing SHA256SUMS"
+    );
+    Ok(ReleaseAssetInfo {
+        version,
+        parsed,
+        size_bytes: zip.size,
+    })
 }
 
 #[test]
@@ -49,7 +150,8 @@ fn benchmark_package_only_accepts_virages_own_release_files() {
     ] {
         assert!(!package_redirect(&other), "{other}");
     }
-    assert!(PACKAGE_URL.ends_with(&format!("/v{VERSION}/{PACKAGE}.zip")));
+    assert!(package_url("1.1.2").ends_with("/v1.1.2/virage-v1.1.2-win-x64.zip"));
+    assert!(checksums_url("1.1.2").ends_with("/v1.1.2/SHA256SUMS"));
 }
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
@@ -85,6 +187,7 @@ const SNAPSHOT: &[&str] = &[
 #[derive(Default)]
 pub struct Control {
     pub active: AtomicBool,
+    pub downloading: AtomicBool,
     cancel: Mutex<CancellationToken>,
     /// Folder name of the run VIrage started last.
     run: Mutex<Option<OsString>>,
@@ -269,8 +372,17 @@ pub struct Overview {
     cache_ready: bool,
     virage_installed: bool,
     downloading: bool,
-    virage_version: &'static str,
+    virage_version: Option<String>,
     runs: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VirageUpdate {
+    pub installed_version: Option<String>,
+    pub latest_version: String,
+    pub size_bytes: u64,
+    pub update_available: bool,
 }
 
 fn now() -> u64 {
@@ -467,14 +579,14 @@ pub fn overview(base: &Path, control: &Control, cache_dir: &Path) -> Overview {
         })
         .collect();
     runs.sort_by(|a, b| (&b.meta.started, &b.id).cmp(&(&a.meta.started, &a.id)));
-    let virage_installed = complete(&base.join("benchmark-tools").join(PACKAGE));
+    let installed = installed_package(base);
     Overview {
         active,
         // Active runs poll history. Avoid scanning the cache during measurements.
         cache_ready: !active && cache_ready(cache_dir),
-        virage_installed,
-        downloading: active && !virage_installed,
-        virage_version: VERSION,
+        virage_installed: installed.is_some(),
+        downloading: control.downloading.load(Ordering::Acquire),
+        virage_version: installed.map(|(version, _)| version),
         runs,
     }
 }
@@ -519,26 +631,28 @@ fn complete(dir: &Path) -> bool {
         && dir.join("manifest.json").is_file()
 }
 
-fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
-    let tools = base.join("benchmark-tools");
-    let installed = tools.join(PACKAGE);
-    if complete(&installed) {
-        return Ok(Some(installed));
-    }
-    ensure!(
-        !installed.exists(),
-        "The VIrage installation is incomplete. Remove {} and try again.",
-        installed.display()
-    );
-    if cancel.is_cancelled() {
-        return Ok(None);
-    }
-    fs::create_dir_all(&tools)?;
-    let staging = tempfile::tempdir_in(&tools)?;
-    let client = reqwest::Client::builder()
+fn installed_package(base: &Path) -> Option<(String, PathBuf)> {
+    directories(&base.join("benchmark-tools"))
+        .into_iter()
+        .filter_map(|dir| {
+            let (parsed, version) = installed_version_from_dir(dir.file_name()?)?;
+            complete(&dir).then_some((parsed, version, dir))
+        })
+        .max_by_key(|(parsed, _, _)| *parsed)
+        .map(|(_, version, dir)| (version, dir))
+}
+
+fn require_installed(base: &Path) -> Result<(String, PathBuf)> {
+    installed_package(base)
+        .context("VIrage is not installed. Install it on the Benchmark page first.")
+}
+
+fn release_client() -> Result<reqwest::Client> {
+    let user_agent = format!("VODKA-Launcher/{}", crate::updater::CURRENT_VERSION);
+    reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if matches!(attempt.previous(), [original] if original.as_str() == PACKAGE_URL)
+            if matches!(attempt.previous(), [original] if original.as_str().starts_with(RELEASE_BASE))
                 && package_redirect(attempt.url().as_str())
             {
                 attempt.follow()
@@ -547,42 +661,192 @@ fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
             }
         }))
         .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(900))
-        .user_agent(format!(
-            "VODKA-Launcher/{}",
-            crate::updater::CURRENT_VERSION
-        ))
-        .build()?;
+        .user_agent(user_agent)
+        .build()
+        .context("Preparing VIrage download client")
+}
+
+fn read_limited(
+    request: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+    limit: u64,
+    label: &str,
+) -> Result<Option<Vec<u8>>> {
+    let failed = |error: reqwest::Error| download_error(label, &error);
+    let transfer = async {
+        let mut response = request.send().await
+            .and_then(reqwest::Response::error_for_status).map_err(failed)?;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            ensure!(
+                body.len() as u64 + chunk.len() as u64 <= limit,
+                "{label} is too large"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, anyhow::Error>(Some(body))
+    };
+    let result = tauri::async_runtime::block_on(cancel.run_until_cancelled(transfer));
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    let Some(archive) = download(client.get(PACKAGE_URL), cancel, &tools)? else {
+    result.unwrap_or(Ok(None))
+}
+
+fn fetch_latest_release(
+    client: &reqwest::Client,
+    cancel: &CancellationToken,
+) -> Result<Option<ReleaseAssetInfo>> {
+    let Some(body) = read_limited(
+        client.get(RELEASE_API).header("Accept", "application/vnd.github+json"),
+        cancel,
+        1024 * 1024,
+        "release metadata",
+    )? else {
         return Ok(None);
     };
-    zip::ZipArchive::new(archive)?.extract(staging.path())?;
-    let unpacked = staging.path().join(PACKAGE);
-    ensure!(complete(&unpacked), "The VIrage archive is incomplete");
+    parse_latest_release(&body).map(Some)
+}
+
+pub fn check_update(base: &Path) -> Result<VirageUpdate> {
+    let client = release_client()?;
+    let cancel = CancellationToken::new();
+    let latest = fetch_latest_release(&client, &cancel)?
+        .context("VIrage update check was cancelled")?;
+    let installed_version = installed_package(base).map(|(version, _)| version);
+    let update_available = installed_version
+        .as_deref()
+        .and_then(parse_version)
+        .is_some_and(|current| latest.parsed > current);
+    Ok(VirageUpdate {
+        installed_version,
+        latest_version: latest.version,
+        size_bytes: latest.size_bytes,
+        update_available,
+    })
+}
+
+pub fn install_latest(
+    base: &Path,
+    expected_version: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Option<String>> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    fs::rename(unpacked, &installed)?;
-    Ok(Some(installed))
+    let client = release_client()?;
+    let Some(latest) = fetch_latest_release(&client, cancel)? else {
+        return Ok(None);
+    };
+    if let Some(expected) = expected_version {
+        ensure!(
+            expected == latest.version,
+            "The VIrage release changed. Check for updates again."
+        );
+    }
+    let tools = base.join("benchmark-tools");
+    let package = package_name(&latest.version);
+    let target = tools.join(&package);
+    if complete(&target) {
+        remove_other_versions(&tools, &package);
+        return Ok(Some(latest.version));
+    }
+    ensure!(
+        installed_package(base).is_none_or(|(version, _)| parse_version(&version) < Some(latest.parsed)),
+        "The VIrage release changed. Check for updates again."
+    );
+    let sums_url = checksums_url(&latest.version);
+    let Some(sums_bytes) = read_limited(client.get(&sums_url), cancel, 64 * 1024, "SHA256SUMS")?
+    else {
+        return Ok(None);
+    };
+    let archive_name = format!("{package}.zip");
+    let sums_text = std::str::from_utf8(&sums_bytes).context("Reading VIrage SHA256SUMS")?;
+    let expected_sha256 = parse_sha256_line(sums_text, &archive_name)
+        .with_context(|| format!("VIrage SHA256SUMS does not list {archive_name}"))?;
+    fs::create_dir_all(&tools)?;
+    let url = package_url(&latest.version);
+    let Some(archive) = download(client.get(&url), cancel, &tools, &package, &expected_sha256)? else {
+        return Ok(None);
+    };
+    Ok(unpack(&tools, &package, archive, cancel)?.then_some(latest.version))
+}
+
+/// Unpacks a checked archive beside the installed version, which stays until the
+/// new one is complete and in place. False when cancelled.
+fn unpack(tools: &Path, package: &str, archive: File, cancel: &CancellationToken) -> Result<bool> {
+    let staging = tempfile::tempdir_in(tools)?;
+    zip::ZipArchive::new(archive)?.extract(staging.path())?;
+    let unpacked = staging.path().join(package);
+    ensure!(complete(&unpacked), "The VIrage archive is incomplete");
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    let target = tools.join(package);
+    if target.exists() {
+        discard(tools, &target)?;
+    }
+    fs::rename(unpacked, &target)?;
+    remove_other_versions(tools, package);
+    Ok(true)
+}
+
+/// Moves a version aside before deleting it. Windows refuses the move while one
+/// of its programs runs, so a version in use stays whole.
+fn discard(tools: &Path, dir: &Path) -> Result<()> {
+    let trash = tempfile::tempdir_in(tools)?;
+    fs::rename(dir, trash.path().join("virage"))
+        .map_err(|_| anyhow::anyhow!("VIrage is in use. Close it and try again."))
+}
+
+fn remove_other_versions(tools: &Path, keep: &str) {
+    for dir in directories(tools) {
+        let Some(name) = dir.file_name() else {
+            continue;
+        };
+        if name != keep && installed_version_from_dir(name).is_some() {
+            // An old version in use goes with the next update or removal.
+            let _ = discard(tools, &dir);
+        }
+    }
+}
+
+pub fn remove(base: &Path, control: &Control) -> Result<()> {
+    ensure!(
+        !control.active.load(Ordering::Acquire),
+        "A benchmark is already running"
+    );
+    let tools = base.join("benchmark-tools");
+    for dir in directories(&tools) {
+        if dir.file_name().and_then(installed_version_from_dir).is_some() {
+            discard(&tools, &dir)?;
+        }
+    }
+    Ok(())
 }
 
 fn download(
     request: reqwest::RequestBuilder,
     cancel: &CancellationToken,
     tools: &Path,
+    package: &str,
+    expected_sha256: &str,
 ) -> Result<Option<File>> {
     // As in runtime installation, dropping the transfer interrupts both a
     // stalled send and a stalled body read, and discards the partial file.
+    let failed = |error: reqwest::Error| download_error("VIrage", &error);
     let transfer = async {
-        let mut response = request.send().await?.error_for_status()?;
+        let mut response = request.send().await
+            .and_then(reqwest::Response::error_for_status).map_err(failed)?;
         let mut archive = tempfile::tempfile_in(tools)?;
         let mut hash = Sha256::new();
         let mut bytes = 0u64;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
             if cancel.is_cancelled() {
                 return Ok(None);
             }
@@ -593,8 +857,8 @@ fn download(
         }
         let actual = format!("{:x}", hash.finalize());
         ensure!(
-            actual.eq_ignore_ascii_case(SHA256),
-            "SHA-256 mismatch for {PACKAGE}. Expected {SHA256}, received {actual}"
+            actual.eq_ignore_ascii_case(expected_sha256),
+            "SHA-256 mismatch for {package}. Expected {expected_sha256}, received {actual}"
         );
         archive.seek(SeekFrom::Start(0))?;
         Ok::<_, anyhow::Error>(Some(archive))
@@ -603,7 +867,7 @@ fn download(
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    result.unwrap_or(Ok(None)).context("Downloading VIrage")
+    result.unwrap_or(Ok(None))
 }
 
 /// The run's configuration and the title settings it changes.
@@ -952,9 +1216,7 @@ pub fn run(
     let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
     let data = config::data_dir(&config.paths.data_dir)?;
     let title_settings = settings::read_optional(&settings::path(&data))?;
-    let Some(package) = install(base, cancel)? else {
-        return Ok(());
-    };
+    let (virage_version, package) = require_installed(base)?;
     let track = if matches!(
         request.track.as_str(),
         "virage-reference" | "atlantic" | "atlantic-day-night"
@@ -1060,7 +1322,7 @@ pub fn run(
                 message: None,
                 settings: snapshot,
                 vodka: crate::updater::CURRENT_VERSION.to_owned(),
-                virage: VERSION.to_owned(),
+                virage: virage_version.clone(),
                 adapter: adapter.clone(),
                 totals: None,
             };
@@ -1292,7 +1554,7 @@ mod tests {
                     message: None,
                     settings: Values::new(),
                     vodka: "test".into(),
-                    virage: VERSION.into(),
+                    virage: "1.1.2".into(),
                     adapter: None,
                     totals: None,
                 };
@@ -1339,7 +1601,7 @@ mod tests {
                 message: None,
                 settings: Values::new(),
                 vodka: "test".into(),
-                virage: VERSION.into(),
+                virage: "1.1.2".into(),
                 adapter: None,
                 totals: None,
             };
@@ -1433,7 +1695,7 @@ mod tests {
                     message: None,
                     settings: Values::new(),
                     vodka: "test".into(),
-                    virage: VERSION.into(),
+                    virage: "1.1.2".into(),
                     adapter: None,
                     totals: None,
                 };
@@ -1490,21 +1752,175 @@ mod tests {
     }
 
     #[test]
-    fn installed_package_skips_download() {
-        let base = tempfile::tempdir().unwrap();
-        let package = base.path().join("benchmark-tools").join(PACKAGE);
-        fs::create_dir_all(package.join("tools")).unwrap();
-        for file in ["virage.exe", "tools/virage.dll", "tools/VIrage-App.exe", "manifest.json"] {
-            fs::write(package.join(file), []).unwrap();
+    fn version_and_release_parsers_validate_inputs() {
+        assert_eq!(parse_version("v1.1.2"), Some((1, 1, 2)));
+        assert_eq!(parse_version("1.0.0"), Some((1, 0, 0)));
+        for bad in ["", "1.0", "1.0.0-beta.1", "v1.0.x", "../1.0.0", "1.0.0.1"] {
+            assert_eq!(parse_version(bad), None, "{bad}");
         }
-        let control = Control::default();
-        control.active.store(true, Ordering::Release);
-        let status = overview(base.path(), &control, base.path());
-        assert!(status.virage_installed && !status.downloading);
         assert_eq!(
-            install(base.path(), &control.reset()).unwrap(),
-            Some(package)
+            installed_version_from_dir(OsStr::new("virage-v1.1.2-win-x64")),
+            Some(((1, 1, 2), "1.1.2".into()))
         );
+        assert_eq!(installed_version_from_dir(OsStr::new("virage-v1.01.2-win-x64")), None);
+        assert_eq!(installed_version_from_dir(OsStr::new("virage-v1.0.0-linux-x64")), None);
+        let hash = "387703bc62c8e44c2cbf9a6fe3af3fd9f782b0f5963d8e18be1a2893b0bc84b7";
+        let sums = format!("{hash}  virage-v1.1.2-win-x64.zip\n{hash}  other.zip\n");
+        assert_eq!(parse_sha256_line(&sums, "virage-v1.1.2-win-x64.zip").as_deref(), Some(hash));
+        assert_eq!(parse_sha256_line(&sums, "virage-v1.0.0-win-x64.zip"), None);
+        assert_eq!(parse_sha256_line("notahash  virage-v1.1.2-win-x64.zip", "virage-v1.1.2-win-x64.zip"), None);
+        let release = serde_json::json!({
+            "tag_name": "v1.1.2",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                { "name": "virage-v1.1.2-win-x64.zip", "size": 11643017 },
+                { "name": "SHA256SUMS", "size": 392 }
+            ]
+        });
+        assert_eq!(
+            parse_latest_release(release.to_string().as_bytes()).unwrap(),
+            ReleaseAssetInfo { version: "1.1.2".into(), parsed: (1, 1, 2), size_bytes: 11643017 }
+        );
+        let next = release.to_string().replace("1.1.2", "2.0.0");
+        assert!(parse_latest_release(next.as_bytes()).unwrap_err().to_string().contains("newer launcher"));
+        assert!(parse_latest_release(br#"{"tag_name":"v1.1.2","draft":true,"assets":[]}"#).is_err());
+        assert!(parse_latest_release(br#"{"tag_name":"v1.1.2","assets":[{"name":"SHA256SUMS","size":1}]}"#).is_err());
+        assert!(parse_latest_release(br#"{"tag_name":"v1.1.2","assets":[{"name":"virage-v1.1.2-win-x64.zip","size":1}]}"#).is_err());
+    }
+
+    /// A VIrage package for tests, as a ZIP file with the given entries.
+    fn archive(package: &str, files: &[&str]) -> File {
+        let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        for file in files {
+            zip.start_file(format!("{package}/{file}"), zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"new").unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
+    const FILES: [&str; 4] = ["virage.exe", "tools/virage.dll", "tools/VIrage-App.exe", "manifest.json"];
+
+    #[test]
+    fn install_update_and_removal_leave_no_other_files() {
+        let base = tempfile::tempdir().unwrap();
+        let tools = base.path().join("benchmark-tools");
+        fs::create_dir_all(&tools).unwrap();
+        let control = Control::default();
+        let cancel = control.reset();
+        for version in ["1.0.0", "1.1.2"] {
+            let package = package_name(version);
+            assert!(unpack(&tools, &package, archive(&package, &FILES), &cancel).unwrap());
+            assert_eq!(installed_package(base.path()).unwrap().0, version);
+            assert_eq!(fs::read_dir(&tools).unwrap().count(), 1);
+        }
+        remove(base.path(), &control).unwrap();
+        assert_eq!(fs::read_dir(&tools).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_failed_or_cancelled_update_keeps_the_installed_version() {
+        use std::{io::Read, net::TcpListener};
+        let base = tempfile::tempdir().unwrap();
+        let tools = base.path().join("benchmark-tools");
+        fs::create_dir_all(&tools).unwrap();
+        let control = Control::default();
+        let cancel = control.reset();
+        let old = package_name("1.0.0");
+        assert!(unpack(&tools, &old, archive(&old, &FILES), &cancel).unwrap());
+        let kept = || {
+            assert_eq!(installed_package(base.path()).unwrap().0, "1.0.0");
+            assert_eq!(fs::read_dir(&tools).unwrap().count(), 1);
+        };
+
+        let new = package_name("1.1.2");
+        assert!(unpack(&tools, &new, archive(&new, &FILES[..2]), &cancel).is_err());
+        kept();
+        let mut broken = tempfile::tempfile().unwrap();
+        broken.write_all(b"not a zip").unwrap();
+        assert!(unpack(&tools, &new, broken, &cancel).is_err());
+        kept();
+
+        // A wrong checksum, a missing file and no connection.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (response, expected) in [
+            (Some("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"), "SHA-256 mismatch for virage-v1.1.2-win-x64."),
+            (Some("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), "Could not download VIrage. HTTP error 404."),
+            (None, "Could not download VIrage. Connection failed."),
+        ] {
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let request = client.get(format!("http://{}", server.local_addr().unwrap()));
+            let error = thread::scope(|scope| {
+                match response {
+                    Some(response) => {
+                        scope.spawn(move || {
+                            let (mut socket, _) = server.accept().unwrap();
+                            assert!(socket.read(&mut [0; 1024]).unwrap() > 0);
+                            socket.write_all(response.as_bytes()).unwrap();
+                        });
+                    }
+                    None => drop(server),
+                }
+                download(request, &cancel, &tools, &new, &"0".repeat(64)).unwrap_err()
+            });
+            assert!(format!("{error:#}").starts_with(expected), "{error:#}");
+            kept();
+        }
+
+        control.stop();
+        assert!(!unpack(&tools, &new, archive(&new, &FILES), &cancel).unwrap());
+        kept();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_version_in_use_is_not_half_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let tools = base.path().join("benchmark-tools");
+        fs::create_dir_all(&tools).unwrap();
+        let control = Control::default();
+        let package = package_name("1.1.2");
+        assert!(unpack(&tools, &package, archive(&package, &FILES), &control.reset()).unwrap());
+        let open = fs::OpenOptions::new().read(true).share_mode(1)
+            .open(tools.join(&package).join("virage.exe")).unwrap();
+        assert_eq!(remove(base.path(), &control).unwrap_err().to_string(), "VIrage is in use. Close it and try again.");
+        assert!(complete(&tools.join(&package)));
+        drop(open);
+        remove(base.path(), &control).unwrap();
+    }
+
+    #[test]
+    fn installed_package_picks_highest_complete_version_and_is_optional() {
+        let base = tempfile::tempdir().unwrap();
+        let control = Control::default();
+        assert!(installed_package(base.path()).is_none());
+        assert!(require_installed(base.path()).is_err());
+        let status = overview(base.path(), &control, base.path());
+        assert!(!status.virage_installed && status.virage_version.is_none() && !status.downloading);
+        let write_complete = |ver: &str| {
+            let dir = base.path().join("benchmark-tools").join(package_name(ver));
+            fs::create_dir_all(dir.join("tools")).unwrap();
+            for file in ["virage.exe", "tools/virage.dll", "tools/VIrage-App.exe", "manifest.json"] {
+                fs::write(dir.join(file), []).unwrap();
+            }
+            dir
+        };
+        let old = write_complete("1.0.0");
+        let latest = write_complete("1.1.2");
+        let incomplete = base.path().join("benchmark-tools").join(package_name("2.0.0"));
+        fs::create_dir_all(&incomplete).unwrap();
+        assert_eq!(installed_package(base.path()), Some(("1.1.2".into(), latest.clone())));
+        let status = overview(base.path(), &control, base.path());
+        assert!(status.virage_installed && status.virage_version.as_deref() == Some("1.1.2"));
+        remove_other_versions(&base.path().join("benchmark-tools"), &package_name("1.1.2"));
+        assert!(!old.exists() && latest.exists() && !incomplete.exists());
+        control.active.store(true, Ordering::Release);
+        assert!(remove(base.path(), &control).is_err());
+        assert!(latest.exists());
+        control.active.store(false, Ordering::Release);
+        remove(base.path(), &control).unwrap();
+        assert!(!latest.exists());
     }
 
     #[test]
@@ -1524,7 +1940,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             thread::scope(|scope| {
                 scope.spawn(|| {
-                    tx.send(download(request, &cancel, base.path())).unwrap();
+                    tx.send(download(request, &cancel, base.path(), "virage-v1.1.2-win-x64", &"0".repeat(64))).unwrap();
                 });
                 let (mut socket, _) = server.accept().unwrap();
                 let mut buf = [0; 1024];
@@ -1543,7 +1959,6 @@ mod tests {
                 );
             });
             assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
-            assert!(install(base.path(), &cancel).unwrap().is_none());
         }
     }
 
@@ -1567,7 +1982,7 @@ mod tests {
             message: None,
             settings: Values::new(),
             vodka: "test".into(),
-            virage: VERSION.into(),
+            virage: "1.1.2".into(),
             adapter: None,
             totals: None,
         };
@@ -1721,8 +2136,19 @@ mod tests {
     #[ignore = "Downloads VIrage from GitHub"]
     fn the_published_package_installs() {
         let base = tempfile::tempdir().unwrap();
-        let installed = install(base.path(), &CancellationToken::new()).unwrap().unwrap();
-        assert!(complete(&installed));
+        // An older version in place, so this is an update.
+        let old = base.path().join("benchmark-tools").join(package_name("1.0.0"));
+        fs::create_dir_all(old.join("tools")).unwrap();
+        for file in FILES {
+            fs::write(old.join(file), []).unwrap();
+        }
+        let found = check_update(base.path()).unwrap();
+        assert!(found.update_available && found.installed_version.as_deref() == Some("1.0.0"));
+        let version = install_latest(base.path(), Some(&found.latest_version), &CancellationToken::new()).unwrap().unwrap();
+        assert_eq!(version, found.latest_version);
+        let (_, installed) = installed_package(base.path()).unwrap();
+        assert!(complete(&installed) && !old.exists());
+        assert!(!check_update(base.path()).unwrap().update_available);
         for track in TRACKS {
             assert!(["tracks", "tracks/zones"].iter().any(|dir| installed.join(dir).join(format!("{track}.toml")).is_file()), "{track}");
         }

@@ -14,7 +14,7 @@ function load(file, bindings, result) {
 
 function fixture(overrides = {}) {
   const calls = []
-  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '1.0.0', runs: [] }
+  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: true, virageVersion: '1.1.2', runs: [] }
   const options = modules.find(module => module.fileName === 'render.ts').statements
     .find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'resolutionOptions')
   const resolutionOptions = runInNewContext(launcherScript(options.getText() + '\n;resolutionOptions'), {
@@ -22,16 +22,20 @@ function fixture(overrides = {}) {
   })
   const api = load('pages/benchmark.ts', {
     resolutionOptions,
-    esc: String, t: String, tx: String, formatChoiceLabel: String, getLanguage: () => 'en',
+    esc: String, t: String, tx: (source, ...args) => args.reduce((text, arg, i) => text.replace(`{${i}}`, arg), source),
+    formatChoiceLabel: String, getLanguage: () => 'en',
     isBusyProcess: () => false, shadersReady: () => true, icons: {}, virageIcon: '',
     config: { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x' } },
     values: {}, confirmAction: async () => true,
     openBenchmarkRun: async id => calls.push(['open', id]),
     deleteBenchmarkRun: async id => calls.push(['delete', id]),
+    checkVirageUpdate: async () => { calls.push(['check']); return { installedVersion: '1.0.0', latestVersion: '1.1.2', sizeBytes: 11643017, updateAvailable: true } },
+    installVirage: async version => { calls.push(['install', version]); return version },
+    removeVirage: async () => calls.push(['remove']),
     benchmarkHistory: async () => idle, updateChrome() {}, definitions: new Map(),
     flushPendingWrites: async () => calls.push('flush'), startBenchmark: async () => calls.push('start'),
     ...overrides,
-  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start, selectable, unavailableReason, reportRuns })')
+  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start, checkUpdate, installOrUpdate, uninstall, selectable, unavailableReason, reportRuns })')
   api.page.history = { ...idle }
   return { ...api, calls }
 }
@@ -46,16 +50,68 @@ test('Benchmark variants show all output groups and keep the selected size', () 
   assert.match(select, /value="2160x1440" selected/)
 })
 
-test('Benchmark explains the initial download and distinguishes it from running and stopping', () => {
-  const { page, renderBenchmark } = fixture()
-  assert.match(renderBenchmark(), /First run downloads VIrage/)
+test('VIrage is optional and can be installed, checked, updated, and removed', async () => {
+  const { page, renderBenchmark, checkUpdate, installOrUpdate, uninstall, start, calls } = fixture()
+  Object.assign(page.history, { virageInstalled: false, virageVersion: null })
+  let html = renderBenchmark()
+  assert.match(html, /data-bench-install/)
+  assert.match(html, /data-bench-start disabled/)
+  assert.match(html, /optional download from GitHub/)
+  await start()
+  assert.deepEqual(calls, [])
+
+  await installOrUpdate(false)
+  assert.deepEqual(calls, [['check'], ['install', '1.1.2']])
+
   Object.assign(page.history, { active: true, downloading: true })
   assert.match(renderBenchmark(), /Downloading VIrage…/)
-  assert.doesNotMatch(renderBenchmark(), /First run downloads/)
-  Object.assign(page.history, { downloading: false, virageInstalled: true })
+  Object.assign(page.history, { active: false, downloading: false, virageInstalled: true, virageVersion: '1.0.0' })
+  assert.match(renderBenchmark(), /Check for updates/)
+  assert.match(renderBenchmark(), /data-bench-uninstall/)
+
+  await checkUpdate()
+  html = renderBenchmark()
+  assert.match(html, /Update to 1\.1\.2/)
+  assert.match(html, /VIrage 1\.1\.2 is available/)
+  await installOrUpdate(true)
+  assert.deepEqual(calls.at(-1), ['install', '1.1.2'])
+
+  await uninstall()
+  assert.deepEqual(calls.at(-1), ['remove'])
+
+  Object.assign(page.history, { active: true, downloading: false })
   assert.match(renderBenchmark(), /Running…/)
   page.stopping = true
   assert.match(renderBenchmark(), /Stopping…/)
+})
+
+test('A failed VIrage check or update says why and keeps the installed version usable', async () => {
+  const failures = { check: 'Could not download release metadata. Connection failed.', install: 'SHA-256 mismatch' }
+  const { page, renderBenchmark, checkUpdate, installOrUpdate } = fixture({
+    backendText: String,
+    checkVirageUpdate: async () => { throw failures.check },
+    installVirage: async () => { throw failures.install },
+  })
+  assert.equal(await checkUpdate(), undefined)
+  let html = renderBenchmark()
+  assert.match(html, /role="alert">Could not download release metadata/)
+  assert.doesNotMatch(html, /data-bench-start disabled/)
+  page.updateError = ''
+  page.update = { installedVersion: '1.1.1', latestVersion: '1.1.2', sizeBytes: 1, updateAvailable: true }
+  await installOrUpdate(true)
+  assert.equal(page.installing, false)
+  html = renderBenchmark()
+  assert.match(html, /SHA-256 mismatch/)
+  assert.match(html, /data-bench-update/)
+  assert.doesNotMatch(html, /data-bench-start disabled/)
+
+  // Offline without VIrage: the reason shows beside the Install button.
+  Object.assign(page, { error: '', update: undefined })
+  Object.assign(page.history, { virageInstalled: false, virageVersion: null })
+  await installOrUpdate(false)
+  html = renderBenchmark()
+  assert.match(html, /role="alert">Could not download release metadata/)
+  assert.equal(html.match(/data-bench-install/g).length, 1)
 })
 
 test('Native needs its own preparation and labels runs independently of the current selection', async () => {
@@ -74,7 +130,7 @@ test('Native needs its own preparation and labels runs independently of the curr
   const preparation = prepare()
   const { page, refresh, renderBenchmark, renderDetail } = fixture({
     config, shadersReady: preparation.shadersReady,
-    benchmarkHistory: async () => ({ active: false, cacheReady: true, runs: [] }),
+    benchmarkHistory: async () => ({ active: false, cacheReady: true, virageInstalled: true, virageVersion: '1.1.2', runs: [] }),
   })
   await refresh()
   assert.match(renderBenchmark(), /Benchmark · Native/)
@@ -101,7 +157,7 @@ test('Native needs its own preparation and labels runs independently of the curr
 test('A populated cache unlocks a restarted launcher and profile changes only add a hint', async () => {
   const { page, renderBenchmark, refresh } = fixture({
     shadersReady: () => false,
-    benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', runs: [] }),
+    benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', virageInstalled: true, virageVersion: '1.1.2', runs: [] }),
   })
   assert.match(renderBenchmark(), /data-bench-start disabled/)
   await refresh()
