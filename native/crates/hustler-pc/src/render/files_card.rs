@@ -201,6 +201,36 @@ struct Like {
     small: bool,
 }
 
+impl Like {
+    fn of(key: &Key, layout: &Layout, base: u32) -> Self {
+        let l = &layout.desc;
+        let depth = if tiles::volume(layout) { l.depth >> base } else { l.depth };
+        Self {
+            dimension: key[0] as i32,
+            width: u64::from((l.width >> base).max(1)),
+            height: (l.height >> base).max(1),
+            depth: depth.max(1) as u16,
+            levels: (l.mips - base) as u16,
+            format: pc_format(key[8]) as i32,
+            small: Rows::of(layout, base, 1).bytes() <= STEP[1],
+        }
+    }
+
+    fn desc(self) -> D3D12_RESOURCE_DESC1 {
+        D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION(self.dimension),
+            Width: self.width,
+            Height: self.height,
+            DepthOrArraySize: self.depth,
+            MipLevels: self.levels,
+            Format: DXGI_FORMAT(self.format),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        }
+    }
+}
+
 /// Textures nobody has any more, with their memory, by what they were made by. (Each has a number: they go up in the order they came.)
 struct Spares {
     all: HashMap<Like, VecDeque<(u64, ID3D12Resource)>>,
@@ -356,10 +386,8 @@ pub(super) struct Tex {
     pub(super) name: Option<super::files::Name>,
     me: Weak<Tex>,
     card: Arc<Card>,
-    desc: D3D12_RESOURCE_DESC1,
+    like: Like,
     casts: &'static [DXGI_FORMAT],
-    /// Bytes of its finest level.
-    finest: u64,
     /// The file's level that is its first one, the first of the file's that is filled, and how many it has.
     pub(super) base: u32,
     pub(super) held: u32,
@@ -388,27 +416,13 @@ impl Tex {
         // (Some cards want whole blocks in the first level.)
         let broken = l.block > 1 && (!top(l.width).is_multiple_of(l.block) || !top(l.height).is_multiple_of(l.block));
         let base = if broken && !card.broken_blocks { 0 } else { held };
-        let format = pc_format(key[8]);
-        let depth = if tiles::volume(layout) { (l.depth >> base).max(1) } else { l.depth.max(1) };
-        let desc = D3D12_RESOURCE_DESC1 {
-            Dimension: D3D12_RESOURCE_DIMENSION(key[0] as i32),
-            Width: u64::from((l.width >> base).max(1)),
-            Height: (l.height >> base).max(1),
-            DepthOrArraySize: depth as u16,
-            MipLevels: (l.mips - base) as u16,
-            Format: DXGI_FORMAT(format as i32),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            ..Default::default()
-        };
-        let finest = Rows::of(layout, base, 1).bytes();
+        let like = Like::of(key, layout, base);
         Arc::new_cyclic(|me| Tex {
             name,
             me: me.clone(),
             card: card.clone(),
-            desc,
-            casts: cast_formats(format),
-            finest,
+            like,
+            casts: cast_formats(like.format as u32),
             base,
             held,
             levels: l.mips - base,
@@ -466,21 +480,16 @@ impl Tex {
         made.map(Arc::new)
     }
 
-    fn like(&self) -> Like {
-        let d = &self.desc;
-        let (dimension, format, small) = (d.Dimension.0, d.Format.0, self.finest <= STEP[1]);
-        Like { dimension, width: d.Width, height: d.Height, depth: d.DepthOrArraySize, levels: d.MipLevels, format, small }
-    }
-
     fn placed(&self, from: Option<&Place>) -> Result<Option<Made>, (Stand, String)> {
-        let like = self.like();
+        let like = self.like;
         if let Some((resource, place)) = self.card.spare(&like, &self.me) {
             self.card.counts.again.fetch_add(1, Relaxed);
             return Ok(Some(Made { card: self.card.clone(), resource, place, like }));
         }
         let device = &self.card.device;
+        let original = like.desc();
         let ask = |alignment: u64| {
-            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
+            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..original };
             // SAFETY: a plain query.
             (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
         };
@@ -488,7 +497,7 @@ impl Tex {
         let kind = usize::from(small.is_none());
         let (info, desc) = small.unwrap_or_else(|| ask(0));
         if info.SizeInBytes == u64::MAX {
-            return Err((Stand::Never, format!("{:?}: no texture of a card's", self.desc)));
+            return Err((Stand::Never, format!("{:?}: no texture of a card's", original)));
         }
         let Some((heap, place)) = self.card.take(kind, info.SizeInBytes, &self.me, from).map_err(|why| (Stand::New, why))? else {
             return Ok(None);
@@ -503,7 +512,7 @@ impl Tex {
                 self.card.give(place);
                 let short = created.as_ref().is_err_and(|e| e.code() == E_OUTOFMEMORY);
                 self.card.full.fetch_or(short, Relaxed);
-                Err((if short { Stand::New } else { Stand::Never }, format!("{:?}: {created:?}", self.desc)))
+                Err((if short { Stand::New } else { Stand::Never }, format!("{:?}: {created:?}", original)))
             }
         }
     }
@@ -511,15 +520,15 @@ impl Tex {
     /// The number the card has for a level (the file's) of a slice.
     fn part(&self, level: u32, slice: u32) -> Option<u32> {
         let own = level.checked_sub(self.base).filter(|&l| l < self.levels)?;
-        let slices = if self.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(self.desc.DepthOrArraySize) };
+        let slices = if D3D12_RESOURCE_DIMENSION(self.like.dimension) == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(self.like.depth) };
         (slice < slices).then_some(own + slice * self.levels)
     }
 
     /// A view's words (`None`: of all there is) with the levels as this texture has them. `None`: the card has no such view of it.
     pub(super) fn view(&self, words: Option<&[u32; 10]>) -> Option<[u32; 10]> {
-        let (dimension, depth) = (self.desc.Dimension, u32::from(self.desc.DepthOrArraySize));
+        let (dimension, depth) = (D3D12_RESOURCE_DIMENSION(self.like.dimension), u32::from(self.like.depth));
         let volume = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        let own = self.desc.Format.0 as u32;
+        let own = self.like.format as u32;
         let mut w = words.copied().unwrap_or_else(|| {
             let mut w = [0u32; 10];
             (w[2], w[5]) = (D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, u32::MAX);
@@ -1112,7 +1121,7 @@ impl Card {
         for ((&(level, slice), (from, r)), ok) in pieces.iter().zip(&rows).zip(laid) {
             if let Some((part, size)) = accepted(ok, to.part(level, slice), r) {
                 payload += size;
-                parts.push((part, r.footprint(to.desc.Format, at + from)));
+                parts.push((part, r.footprint(DXGI_FORMAT(to.like.format), at + from)));
                 done.push((level, slice));
             }
         }
@@ -1125,7 +1134,7 @@ impl Card {
         let (chunk, at) = self.room(most, false).map_err(|why| self.failed(&why)).ok()?;
         // SAFETY: as in `lay`.
         unsafe { std::ptr::write_bytes((chunk.cpu + at as usize) as *mut u8, 0, most as usize) };
-        let part = |&(level, slice): &(u32, u32)| Some((to.part(level, slice)?, Rows::of(layout, level, PITCH).footprint(to.desc.Format, at)));
+        let part = |&(level, slice): &(u32, u32)| Some((to.part(level, slice)?, Rows::of(layout, level, PITCH).footprint(DXGI_FORMAT(to.like.format), at)));
         // Zero-fill supplies no bytes from the title.
         Some(Upload { chunk, parts: pieces.iter().filter_map(part).collect(), bytes: most, payload: 0 })
     }
@@ -1217,7 +1226,7 @@ impl Card {
                 let (_allocator, list) = self.list()?;
                 for slice in 0..slices {
                     let part = from.part(level, slice).ok_or("a level it does not have")?;
-                    let rows = r.footprint(from.desc.Format, step * u64::from(slice));
+                    let rows = r.footprint(DXGI_FORMAT(from.like.format), step * u64::from(slice));
                     list.CopyTextureRegion(&of_rows(&to, rows), 0, 0, 0, &of_part(texture, part), None);
                 }
                 list.Close().map_err(err("a list that reads"))?;
@@ -1674,6 +1683,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matching_descriptions_keep_the_original_small_placement_rule() {
+        let make = |format| {
+            let mut key = described(3, 128, 256, 1, 1, format);
+            key[11] = 1;
+            Like::of(&key, &tiles::layout(&key).unwrap(), 0)
+        };
+        let (a, b) = (make(118), make(20));
+        assert!(a.small && !b.small);
+        assert_ne!(a, b);
+        assert_eq!(a.desc(), b.desc());
+    }
+
+    #[test]
+    fn file_texture_descriptions_keep_array_layers_and_reduce_volume_depth() {
+        for (dimension, slices) in [(3, 8), (4, 2)] {
+            let key = described(dimension, 128, 64, 8, 4, 28);
+            let layout = tiles::layout(&key).unwrap();
+            let d = Like::of(&key, &layout, 2).desc();
+            assert_eq!((d.Width, d.Height, d.DepthOrArraySize, d.MipLevels), (32, 16, slices, 2));
+            assert_eq!((d.Alignment, d.SampleDesc.Count, d.SampleDesc.Quality), (0, 1, 0));
+            assert_eq!(d.Layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+            assert_eq!(d.Dimension.0, dimension as i32);
+            assert_eq!(d.Format, DXGI_FORMAT(28));
+        }
+    }
+
+    #[test]
     fn file_texture_casts_match_the_ordered_family_and_share_their_storage() {
         for key in (0..=255).chain([1024, u32::MAX]) {
             let format = pc_format(key);
@@ -1954,7 +1990,7 @@ mod tests {
         let (b, second) = make(128);
         let (c, third) = make(64);
         let (d, fourth) = make(64);
-        let like = d.like();
+        let like = d.like;
         drop((a, b, c, d));
         Worker::default().turn(&card, &mut |_| ());
         {
