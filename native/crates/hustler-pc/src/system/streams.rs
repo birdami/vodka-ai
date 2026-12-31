@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Count stream pieces without collecting read descriptors.
 //! The engine's streams of reads (docs/PC_SYSTEM.md, "Files"): it puts reads into one, hands them in together, and asks now and then whether all
 //! of them are done. Each was a queue of the console's storage service. The engine only ever calls a stream's functions, so what a stream is made
 //! of is ours.
@@ -246,7 +247,7 @@ extern "system" fn read_many(
 /// How many reads that takes.
 extern "system" fn reads_for(_device: usize, _stream: *mut Stream, file: *const GameFile, at: u64, bytes: u64) -> u64 {
     // SAFETY: the engine's object of a file.
-    unsafe { &*file }.reads(at, 0, bytes).map_or(0, |reads| reads.len() as u64)
+    unsafe { &*file }.read_count(at, bytes).unwrap_or(0) as u64
 }
 
 extern "system" fn hand_in(_device: usize, this: *mut Stream) -> u64 {
