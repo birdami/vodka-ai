@@ -1006,13 +1006,14 @@ impl Shared {
 
     fn for_programs(&self, of: &Pipeline, quad: bool, programs: Programs) -> Result<(Arc<Plan>, Recipe), String> {
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
-        let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
-        match &programs.pixel {
-            Pixel::None => {}
-            Pixel::Of(p) => stages.push((p.stage, &p.bindings)),
-            Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
-        }
-        let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
+        // VODKA Continued, 2026-12-31. At most two stages need to live through signature lookup and the sampler check.
+        let first = (programs.first.stage, &*programs.first.bindings);
+        let stages: &[(Stage, &Bindings)] = match &programs.pixel {
+            Pixel::None => &[first],
+            Pixel::Of(p) => &[first, (p.stage, &p.bindings)],
+            Pixel::MaskAlone => &[first, (Stage::Quad, &QUAD_MASK_BINDINGS)],
+        };
+        let rootsig::Signature { bytes, plan } = rootsig::build(stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
         let name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };

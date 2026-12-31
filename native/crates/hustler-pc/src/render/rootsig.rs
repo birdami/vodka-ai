@@ -96,12 +96,24 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     if dwords > MOST_WORDS {
         return Err(format!("its bindings take {dwords} words of a root signature, with the constants out of it already"));
     }
-    let mut slot_entries: Vec<(u8, u32)> = stages.iter().flat_map(|s| s.1.slot_entries.iter().copied()).collect();
-    slot_entries.sort_unstable();
-    slot_entries.dedup();
+    let slot_entries = slot_entries(stages);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
     Ok(Signature { bytes, plan: Plan { slot_entries, system, stages: plans, dwords, inputs } })
+}
+
+// VODKA Continued, 2026-12-31. Copy a single table once, including when both stages name the same entries.
+// Keep sorting and removing duplicates even for callers that supply their own binding lists.
+fn slot_entries(stages: &[(Stage, &Bindings)]) -> Vec<(u8, u32)> {
+    let mut entries = match stages {
+        [(_, b)] => b.slot_entries.clone(),
+        [(_, a), (_, b)] if a.slot_entries.is_empty() => b.slot_entries.clone(),
+        [(_, a), (_, b)] if b.slot_entries.is_empty() || a.slot_entries == b.slot_entries => a.slot_entries.clone(),
+        _ => stages.iter().flat_map(|s| s.1.slot_entries.iter().copied()).collect(),
+    };
+    entries.sort_unstable();
+    entries.dedup();
+    entries
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.
@@ -577,6 +589,22 @@ pub(crate) mod tests {
         // Of two of a length the first; and both when one is not enough.
         assert_eq!(at(&with_buffers(VERTEX, 24, 7), &with_buffers(PIXEL, 24, 7)), (vec![true, false], 54));
         assert_eq!(at(&with_buffers(VERTEX, 20, 14), &with_buffers(PIXEL, 24, 14)), (vec![true, true], 60));
+    }
+
+    #[test]
+    fn plan_entries_are_unique_with_shared_or_unsorted_tables() {
+        let mut a = Data::of(VERTEX).read().unwrap();
+        let mut b = Data::of(PIXEL).read().unwrap();
+        a.slot_entries = vec![(3, 5), (1, 2), (3, 5)];
+        let first = (Stage::Vertex, &a);
+        let expected = [(1, 2), (3, 5)];
+        assert_eq!(slot_entries(&[first]), expected);
+        assert_eq!(slot_entries(&[first, (Stage::Pixel, &b)]), expected);
+        assert_eq!(slot_entries(&[(Stage::Pixel, &b), first]), expected);
+        b.slot_entries = a.slot_entries.clone();
+        assert_eq!(slot_entries(&[first, (Stage::Pixel, &b)]), expected);
+        b.slot_entries = vec![(3, 5), (3, 4)];
+        assert_eq!(slot_entries(&[first, (Stage::Pixel, &b)]), [(1, 2), (3, 4), (3, 5)]);
     }
 
     #[test]
