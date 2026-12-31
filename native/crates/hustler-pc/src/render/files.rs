@@ -4,6 +4,7 @@
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2680913f08802b6197baf8ebafe19e75e0bd5109
 // VODKA Continued, 2026-12-29. Reserve one change for a streamed whole range.
 // VODKA Continued, 2026-12-30. Keep only unfinished image slices and share the completed readback.
+// VODKA Continued, 2026-12-31. Bound upload storage for the last issued texture reads.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -435,6 +436,14 @@ struct Change {
     /// Its texture was on the card already.
     found: bool,
     since: Option<Instant>,
+}
+
+fn push_upload<T>(uploads: &mut Vec<T>, upload: T, issued: bool, open: u32) {
+    // Once issued, each open read (including this one) can add one upload, and complete can add one blank.
+    if issued && (1..=2).contains(&open) && uploads.is_empty() {
+        uploads.reserve_exact(open as usize + 1);
+    }
+    uploads.push(upload);
 }
 
 /// What a loaded texture has beside the others: it came whole with its resource and never changes.
@@ -1099,7 +1108,7 @@ impl Files {
         }
         let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
         if let Some((upload, done)) = laid {
-            c.uploads.push(upload);
+            push_upload(&mut c.uploads, upload, c.issued, c.open);
             c.done.extend(done);
         }
         if new.1 > c.new.1 && (new.0..new.1).all(|level| (0..tiles::slices(&layout)).all(|s| c.done.contains(&(level, s)))) {

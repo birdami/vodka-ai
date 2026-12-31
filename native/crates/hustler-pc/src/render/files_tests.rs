@@ -3,6 +3,7 @@
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-29. Check initial change capacity by texture kind.
+// VODKA Continued, 2026-12-31. Check upload capacity after the last reads are issued.
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
 use std::sync::atomic::AtomicBool;
@@ -977,6 +978,27 @@ fn streamed_layout_identity_matches_the_full_key_except_for_padding() {
     assert!(!Arc::ptr_eq(&layout, &distinct));
     assert!(shared_layout(&mut all, &[0; 14], || {}).is_none());
     assert!(shared_layout(&mut all, &[0; 14], || panic!()).is_none());
+}
+
+#[test]
+fn issued_reads_leave_room_for_one_blank_upload() {
+    for open in [1, 2] {
+        let mut uploads = Vec::new();
+        for left in (1..=open).rev() {
+            push_upload(&mut uploads, left, true, left);
+            assert_eq!(uploads.capacity(), open as usize + 1);
+        }
+        uploads.extend(Some(0));
+        assert_eq!(uploads.len(), uploads.capacity());
+        assert!(uploads.into_iter().eq((0..=open).rev()));
+    }
+    for (issued, open) in [(false, 1), (false, 2), (true, 3), (true, u32::MAX)] {
+        let mut uploads = Vec::new();
+        push_upload(&mut uploads, open, issued, open);
+        let mut ordinary = Vec::new();
+        ordinary.push(open);
+        assert_eq!(uploads.capacity(), ordinary.capacity());
+    }
 }
 
 #[test]
