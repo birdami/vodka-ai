@@ -337,6 +337,8 @@ unsafe fn sum(address: u64, size: u32) -> u64 {
 enum Keep {
     Ours(Arc<Tex>, How),
     File(FileTexture),
+    /// A registered file slot showing a null SRV of this dimension.
+    Pending(u32),
 }
 
 /// How a slot shows a texture of ours: the view's words as the card takes them, and which plane they are of.
@@ -645,6 +647,9 @@ impl Views {
 
     /// Keeps something until no list reads it.
     fn past(&self, k: Keep) {
+        if matches!(k, Keep::Pending(_)) {
+            return;
+        }
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
     }
 
@@ -1072,7 +1077,7 @@ impl Views {
         };
         drop(shard);
         if let Some(k) = before {
-            self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+            self.past(k);
         }
         turn
     }
@@ -1115,11 +1120,11 @@ impl Views {
                         self.says(place, 0, 0, 0, 0);
                     }
                     self.tell(place);
+                    self.turn(place, None);
                     drop(making);
                     // (Its own slot shows nothing any more: neither to those that borrowed that.)
                     // SAFETY: the caller's.
                     unsafe { self.give_views(place, 0, record) };
-                    self.turn(place, None);
                 }
                 return;
             }
@@ -1232,7 +1237,7 @@ impl Views {
         }
         let replacement = |k: &Keep| match k {
             Keep::Ours(t, how) => moved.get(&t.id).map(|new| (new.clone(), *how)),
-            Keep::File(_) => None,
+            Keep::File(_) | Keep::Pending(_) => None,
         };
         for shard in &self.keeps {
             let slots = shard.0.lock().unwrap_or_else(|e| e.into_inner()).iter()
@@ -1309,7 +1314,7 @@ impl Views {
                         if let Some(tex) = self.textures.get(resource.object) {
                             self.own_with(slot, resource.object, &shape, desc.as_ref(), false, Some(tex));
                         } else if files::is_handle(address) {
-                            self.streamed(slot, address, desc.as_ref());
+                            self.streamed(slot, address, &shape, desc.as_ref());
                         } else {
                             self.in_memory(slot, address, &shape, desc.as_ref());
                         }
@@ -1346,7 +1351,7 @@ impl Views {
                     self.note(slot, address, r);
                     match self.textures.copied_at(address).map(|o| (o, resources::what(o))) {
                         Some((object, Some(What::Texture { desc: shape, .. }))) => self.own(slot, object, &shape, Some(&words), false),
-                        _ if files::is_handle(address) => self.streamed(slot, address, Some(&words)),
+                        _ if files::is_handle(address) => self.streamed(slot, address, resource, Some(&words)),
                         _ => self.in_memory(slot, address, resource, Some(&words)),
                     }
                 }
@@ -1552,9 +1557,10 @@ impl Views {
             return None;
         }
         let shard = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
-        shard.get(&slot).map(|k| match k {
-            Keep::Ours(t, _) => format!("tex{}", t.id),
-            Keep::File(t) => super::listing::file(t),
+        shard.get(&slot).and_then(|k| match k {
+            Keep::Ours(t, _) => Some(format!("tex{}", t.id)),
+            Keep::File(t) => Some(super::listing::file(t)),
+            Keep::Pending(_) => None,
         })
     }
 
@@ -1711,8 +1717,10 @@ impl Views {
 
     /// A view of a texture the title streams or loads, by its handle: what there is of it now, and what comes. (Whoever writes a persistent slot has
     /// [`Places::making`] of it, and whoever brings a texture waits for that.)
-    fn streamed(&self, slot: u32, handle: u64, words: Option<&[u32; 10]>) {
+    fn streamed(&self, slot: u32, handle: u64, shape: &[u32; 14], words: Option<&[u32; 10]>) {
         self.counts.files.fetch_add(1, Relaxed);
+        let shape = Shape::of(shape);
+        let dimension = words.map_or_else(|| shape.view_dimension(), |w| w[1].clamp(2, 10));
         let no_view = || self.why_of("a view the file's texture does not have", || format!("slot {slot}: {words:?} of {handle:#x}"));
         if Self::of_ring(slot) {
             match self.files.now(handle, words, BRING) {
@@ -1722,7 +1730,7 @@ impl Views {
                 }
                 None => {
                     no_view();
-                    self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
+                    self.null(slot, dimension);
                 }
             }
             return;
@@ -1733,30 +1741,43 @@ impl Views {
         if matches!(now, Seen::Here { what: None, .. }) {
             no_view();
         }
-        self.see(slot, now);
+        let format = words.map_or(0, |w| w[0]);
+        let format = decode::pc_format(if format == 0 { shape.format } else { format });
+        self.see(slot, now, Some((format, dimension)));
     }
 
-    /// The slot shows what there is of its texture just now, or waits for it.
-    fn see(&self, slot: u32, now: Seen) {
+    /// A new record names its format and dimension. An arrival keeps the registered view's dimension.
+    fn see(&self, slot: u32, now: Seen, requested: Option<(u32, u32)>) {
+        let keep = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
+        let current = keep.get(&slot);
         let (what, coming) = match now {
             Seen::Here { what, coming } => (what, coming),
-            Seen::Coming => return self.waits_for(slot, true),
+            Seen::Coming => {
+                // A compatible coarse mip can stand in for the finer levels.
+                if requested.is_none() || matches!(current, Some(Keep::File(t)) if requested == Some((t.words[0], t.words[1]))) {
+                    return self.waits_for(slot, true);
+                }
+                (None, true)
+            }
             Seen::Nothing => (None, false),
         };
-        // Places::making protects the slot between this check and the write.
-        let same = self.file_copies[slot as usize].load(Relaxed) != 0 && {
-            let keep = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
-            match (keep.get(&slot), &what) {
-                (Some(Keep::File(old)), Some(new)) => old.same_view(new),
-                (None, None) => true,
-                _ => false,
-            }
+        let dimension = match (requested, current) {
+            (Some((_, d)), _) => d,
+            (_, Some(Keep::Pending(d))) => *d,
+            (_, Some(Keep::File(t))) => t.words[1],
+            _ => 4,
         };
-        if same {
-            self.waits_for(slot, coming);
-        } else {
-            self.show(slot, what, coming);
+        let same = match (current, &what) {
+            (Some(Keep::File(old)), Some(new)) => old.same_view(new),
+            (Some(Keep::Pending(d)), None) => *d == dimension,
+            _ => false,
+        };
+        drop(keep);
+        // Places::making still protects this slot. Even an unchanged view completes a wait.
+        if !same {
+            self.show(slot, what, dimension);
         }
+        self.waits_for(slot, coming);
     }
 
     /// Something came to the slot: whether it waits for more.
@@ -1770,7 +1791,7 @@ impl Views {
     /// A view of a texture the title fills itself, in memory of its own.
     fn in_memory(&self, slot: u32, address: u64, shape: &[u32; 14], words: Option<&[u32; 10]>) {
         match self.files.plain(address, shape) {
-            Some(handle) => self.streamed(slot, handle, words),
+            Some(handle) => self.streamed(slot, handle, shape, words),
             None => {
                 self.turn(slot, None);
                 self.why_of("a texture in the title's memory that nobody can lay out", || format!("slot {slot}: {address:#x}, {shape:x?}"));
@@ -1779,28 +1800,18 @@ impl Views {
         }
     }
 
-    /// A slot shows this texture of the files from now on (`None`: nothing). `coming`: one it waits for is on its way.
-    fn show(&self, slot: u32, what: Option<FileTexture>, coming: bool) {
+    /// A slot shows this texture of the files from now on (`None`: nothing).
+    fn show(&self, slot: u32, what: Option<FileTexture>, dimension: u32) {
         match &what {
             Some(t) => self.texture(slot, t.resource(), Some(&t.words), false),
-            None => self.null(slot, 4),
+            None => self.null(slot, dimension),
         }
         let before = {
             let mut shard = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
-            match what {
-                Some(t) => {
-                    self.set_kept(slot, true);
-                    shard.insert(slot, Keep::File(t))
-                }
-                None => {
-                    let before = shard.remove(&slot);
-                    self.set_kept(slot, false);
-                    before
-                }
-            }
+            self.set_kept(slot, true);
+            shard.insert(slot, what.map_or(Keep::Pending(dimension), Keep::File))
         };
         self.file_copies[slot as usize].store(UNCOPIED, Release);
-        self.waits_for(slot, coming);
         if let Some(k) = before {
             self.past(k);
         }
@@ -2023,7 +2034,7 @@ impl Shows for Views {
             if matches!(now, Seen::Here { what: None, .. }) {
                 self.why("a view the file's texture does not have, now that it is there");
             }
-            self.see(slot, now);
+            self.see(slot, now, None);
         }
         self.counts.files_shown.fetch_add(1, Relaxed);
         self.tell_borrowers(slot);
@@ -2637,6 +2648,13 @@ mod tests {
         let coarse = brought(3);
         v.describe(50, &record(coarse, 3));
         assert!(v.is_coming(50));
+        let pending = v.file_slot(50, 0, || Views::ring_slot(0, 1));
+        v.describe(50, &record(coarse, 3));
+        assert_eq!(v.file_slot(50, 0, || unreachable!()), pending);
+        v.describe(55, &record(coarse, 3));
+        let mut heap = [[0u32; 8]; 56];
+        // SAFETY: this record has no borrowers and the test owns the heap.
+        unsafe { v.given_back(55, heap[55].as_mut_ptr() as u64) };
         std::thread::scope(|s| {
             s.spawn(|| {
                 std::thread::sleep(Duration::from_millis(5));
@@ -2645,12 +2663,16 @@ mod tests {
             v.bring(50);
         });
         assert_eq!((v.is_coming(50), counts(), reads(50)), (false, [1, 0], row(3)));
+        let low = v.file_slot(50, 0, || Views::ring_slot(0, 2));
+        assert_eq!((reads(pending), reads(low)), (vec![0; 16], row(3)));
+        assert_eq!(reads(55), vec![0; 16], "returning a pending slot cancels its arrival");
         // A finer one is on its way: until it is there the slot shows what it did.
         let fine = brought(0);
         v.describe(50, &record(fine, 0));
         assert_eq!((v.is_coming(50), reads(50)), (true, row(3)));
+        assert_eq!(v.file_slot(50, 0, || unreachable!()), low);
         files.settle();
-        assert_eq!((v.is_coming(50), reads(50)), (false, row(0)));
+        assert_eq!((v.is_coming(50), reads(50), reads(low)), (false, row(0), row(3)));
         // It is there: seen at once, by a draw's own view as well, from the level each asks for.
         v.describe(51, &record(fine, 2));
         v.describe(Views::ring_slot(0, 0), &record(fine, 1));
