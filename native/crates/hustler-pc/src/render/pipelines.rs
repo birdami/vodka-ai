@@ -942,20 +942,21 @@ impl Pipelines {
     }
 }
 
+// VODKA Continued, 2026-12-31. Move pending queues out together without copying their entries.
 impl Drop for Pipelines {
     /// What is being made is waited for, what is not begun is given up.
     fn drop(&mut self) {
-        let left: Vec<Arc<Made>> = {
+        let (now, soon, ahead) = {
             let mut q = lock(&self.shared.queues);
             q.over = true;
             let Queues { now, soon, ahead, .. } = &mut *q;
-            now.drain(..).chain(soon.drain(..)).chain(ahead.drain(..)).collect()
+            (std::mem::take(now), std::mem::take(soon), std::mem::take(ahead))
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
-        for made in left {
+        for made in now.into_iter().chain(soon).chain(ahead) {
             if made.begin().is_some() {
                 made.finish(Err("given up: the renderer ends".to_owned()));
             }
