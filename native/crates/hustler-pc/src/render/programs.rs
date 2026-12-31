@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Release the empty startup queue after its producer finishes.
 // VODKA Continued, 2026-12-27. Expose pipeline counts to the F9 worker.
 // VODKA Continued, 2026-12-27. Share processed and pending pipeline counts with the progress bar.
 // VODKA Continued, 2026-12-27. Sample advisor backlog without traversing the signature cache.
@@ -149,6 +150,7 @@ impl Programs {
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
         before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        self.pipelines.startup_queued();
     }
 
     /// The engine created an object with these words during play: its pipeline is made at once, before a draw waits for it.

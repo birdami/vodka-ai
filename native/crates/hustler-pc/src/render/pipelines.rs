@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Release the empty startup queue after its producer finishes.
 // VODKA Continued, 2026-12-31. Size pipeline keys for compute, empty and long input layouts.
 // VODKA Continued, 2026-12-28. Notify the adaptive cache worker of uncached builds, pressure and long waits.
 // VODKA Continued, 2026-12-28. Adapt skuzadev's background worker limits and feedback (3b8f25be, 47fa12ac).
@@ -529,6 +530,7 @@ struct Shared {
     activity: Activity,
     /// The log has the first pipeline that cannot be kept.
     said: AtomicBool,
+    release_startup: AtomicBool,
     /// Those a draw waited [`LONG`] for.
     long: AtomicU64,
     /// Goes up with [`Pipelines::turn`]. Begins with 1.
@@ -553,6 +555,21 @@ struct Queues {
 }
 
 impl Queues {
+    /// The startup producer has finished. An empty queue during production could still be refilled.
+    fn release_startup(queues: &Mutex<Queues>, finished: &AtomicBool) {
+        if !finished.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut q) = queues.try_lock() else { return };
+        if !q.ahead.is_empty() {
+            return;
+        }
+        let empty = std::mem::take(&mut q.ahead);
+        finished.store(false, Ordering::Relaxed);
+        drop(q);
+        drop(empty);
+    }
+
     fn report_waiting(warning: &AtomicU32, pressure: Option<Pressure>) {
         let next = pressure.map_or(0, Pressure::encode);
         if warning.swap(next, Ordering::Release) != next && pressure.is_some_and(|p| !p.commit && p.slots == 1) {
@@ -665,6 +682,7 @@ impl Pipelines {
             from_disk_micros: AtomicU64::new(0),
             activity: Activity::default(),
             said: AtomicBool::new(false),
+            release_startup: AtomicBool::new(false),
             long: AtomicU64::new(0),
             turn: PaddedTurn(AtomicU32::new(1)),
             there: Mutex::default(),
@@ -709,6 +727,10 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD)
+    }
+
+    pub(super) fn startup_queued(&self) {
+        self.shared.release_startup.store(true, Ordering::Release);
     }
 
     // The advisor samples off the renderer. A queue count must not lock
@@ -859,6 +881,7 @@ impl Pipelines {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
+        Queues::release_startup(&s.queues, &s.release_startup);
         let now = s.turn.0.fetch_add(1, Ordering::SeqCst) + 1;
         let free: Vec<_> = {
             let mut going = lock(&s.going);
@@ -1662,6 +1685,34 @@ pub(crate) mod tests {
         assert!(refused.request(AHEAD, &asked, &failed));
         assert!(refused.request(NOW, &asked, &failed));
         assert_eq!((asked.load(Ordering::Acquire), failed.load(Ordering::Acquire)), (3, 2));
+    }
+
+    #[test]
+    fn only_release_the_drained_startup_queue_after_the_last_request() {
+        let queues = Mutex::new(Queues::default());
+        let finished = AtomicBool::new(false);
+        let cap = || lock(&queues).ahead.capacity();
+        lock(&queues).ahead.reserve(32);
+        let full = cap();
+        Queues::release_startup(&queues, &finished);
+        assert_eq!(cap(), full);
+        lock(&queues).ahead.push_back(queued_job(1));
+        finished.store(true, Ordering::Release);
+        Queues::release_startup(&queues, &finished);
+        assert_eq!(cap(), full);
+        let job = {
+            let mut q = lock(&queues);
+            let job = q.ahead.pop_front().unwrap();
+            q.soon.push_back(queued_job(2));
+            Queues::release_startup(&queues, &finished);
+            assert_eq!(q.ahead.capacity(), full);
+            job
+        };
+        Queues::release_startup(&queues, &finished);
+        assert_eq!(cap(), 0);
+        assert_eq!(job.name, 1);
+        assert_eq!(lock(&queues).soon.front().unwrap().name, 2);
+        assert!(!finished.load(Ordering::Relaxed));
     }
 
     #[test]
