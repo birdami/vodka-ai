@@ -303,7 +303,8 @@ pub(super) struct FileOwner {
 
 impl FileOwner {
     fn matches(self, other: Self) -> bool {
-        self.record == other.record || (self.source != 0 && self.source == other.source)
+        // A record can be reused or copied. When both packed sources are known they identify the unpack.
+        if self.source != 0 && other.source != 0 { self.source == other.source } else { self.record == other.record }
     }
 }
 

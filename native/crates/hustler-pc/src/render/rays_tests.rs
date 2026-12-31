@@ -23,6 +23,17 @@ fn rays() -> Option<(Gpu, Rays)> {
 }
 
 #[test]
+fn packed_sources_distinguish_reused_file_records() {
+    let live = FileOwner { record: 22, source: 200 };
+    assert!(!live.matches(FileOwner { record: 22, source: 100 }));
+    assert!(live.matches(FileOwner { record: 11, source: 200 }), "a copied record");
+    // Registration checks the record alone. A missing source is never evidence of a match.
+    let registration = FileOwner { record: 22, source: 0 };
+    assert!(registration.matches(live) && live.matches(registration));
+    assert!(!registration.matches(FileOwner { record: 11, source: 0 }));
+}
+
+#[test]
 fn memory_goes_to_who_gives_it_back() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some((gpu, r)) = rays() else { return };

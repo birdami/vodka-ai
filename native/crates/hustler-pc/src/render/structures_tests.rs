@@ -305,15 +305,16 @@ fn a_reused_file_destination_traces_only_its_new_geometry() {
     (0..8).for_each(|_| rays.frame());
     let to = rays.take_for(bytes, Some(FileOwner { record: second, source: 2 })).unwrap();
     assert_eq!(to, old);
-    // SAFETY: live records of the fixture. A late unpack must not even leave an empty build in the new allocation.
-    unsafe { s.d.rec.unpack(&[1], &[old], &[first]) };
+    // The old source must fail both with the old record and when the record address has been reused.
+    // SAFETY: both records are live in the fixture.
+    unsafe { s.d.rec.unpack(&[1, 1], &[old, old], &[first, second]) };
     assert_eq!(rays.at(to), Some((bytes, None)));
-    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure without memory of ours"), Some(1));
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure without memory of ours"), Some(2));
     // SAFETY: the matching record is still live.
     unsafe { s.d.rec.unpack(&[2], &[to], &[second]) };
     s.top(&[(0.0, 7, to)]);
     assert_eq!(s.hits()[0], hit(70000, 7.0, 1, 0.0));
-    assert!(s.d.r.rays.line().contains("missing ray destinations: 1 file, 0 other"));
+    assert!(s.d.r.rays.line().contains("missing ray destinations: 2 file, 0 other"));
     s.d.quiet();
 }
 
