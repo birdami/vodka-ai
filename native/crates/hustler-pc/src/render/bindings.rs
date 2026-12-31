@@ -146,7 +146,7 @@ impl Bindings {
         let user_data = r.rows::<4>()?;
         let _console_samplers = r.row_bytes::<4>()?;
         let static_samplers = r.rows::<10>()?.into_iter().map(static_sampler).collect();
-        let [root_cbvs, root_srvs, root_uavs] = [r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec()];
+        let [root_cbvs, root_srvs, root_uavs] = [r.bytes()?, r.bytes()?, r.bytes()?];
         if !r.row_bytes::<5>()?.is_empty() {
             return Err("a view chosen by a root constant".to_owned());
         }
@@ -185,12 +185,17 @@ impl Bindings {
             .map(|&[t, slot, entry, max_bytes]| Ok(RawBuffer { register: byte(t, "a register")?, slot: byte(slot, "a table")?, entry, max_bytes }))
             .collect::<Result<Vec<_>, String>>()?;
         let root_cbvs = without_taken_out(root_cbvs, cbvs.iter().map(|c| c.register), u8::MAX, "b")?;
-        let root_srvs = without_taken_out(root_srvs, raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)), FIRST_SYSTEM - 1, "t")?;
+        let mut root_srvs = without_taken_out(root_srvs, raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)), FIRST_SYSTEM - 1, "t")?;
         let looked_up = structures.iter().filter(|s| s.places).map(|s| s.register);
         let pool = structures.iter().any(|s| s.places).then_some(POOL);
         let root_uavs = without_taken_out(root_uavs, looked_up.chain(pool), u8::MAX, "u")?;
-        let system = root_srvs.iter().any(|&t| t >= FIRST_SYSTEM);
-        let root_srvs: Vec<u8> = root_srvs.into_iter().filter(|&t| t < FIRST_SYSTEM).collect();
+        // VODKA Continued, 2026-12-31. The shared tables need only a flag once their register numbers are checked.
+        let total = root_srvs.len();
+        root_srvs.retain(|&t| t < FIRST_SYSTEM);
+        let system = root_srvs.len() != total;
+        if system && root_srvs.is_empty() {
+            root_srvs = Vec::new();
+        }
 
         let mut shifts = 0u32;
         for s in &raw_srvs {
@@ -282,18 +287,30 @@ fn static_sampler([filter, u, v, w, lod_bias, max_anisotropy, comparison, border
 }
 
 /// `registers` of space 1 less those `taken_out` of a table, which must be the ones from [`FIRST_TAKEN_OUT`] to `last`, each once.
-fn without_taken_out(registers: Vec<u8>, taken_out: impl Iterator<Item = u8>, last: u8, what: &str) -> Result<Vec<u8>, String> {
-    let (mut named, own): (Vec<u8>, Vec<u8>) = registers.into_iter().partition(|r| (FIRST_TAKEN_OUT..=last).contains(r));
+fn without_taken_out(registers: &[u8], taken_out: impl Iterator<Item = u8>, last: u8, what: &str) -> Result<Vec<u8>, String> {
     let mut entries: Vec<u8> = taken_out.collect();
+    // VODKA Continued, 2026-12-31. Each promoted register has one entry. Reserve only the rest for the cached list.
+    let mut own = Vec::with_capacity(registers.len().saturating_sub(entries.len()));
+    let mut named = Vec::new();
+    for &r in registers {
+        if (FIRST_TAKEN_OUT..=last).contains(&r) {
+            named.push(r);
+        } else {
+            own.push(r);
+        }
+    }
     named.sort_unstable();
     entries.sort_unstable();
     if named != entries || named.windows(2).any(|p| p[0] == p[1]) {
         return Err(format!("registers {what}{named:?} of space 1 with entries for {entries:?}"));
     }
-    let mut each = own.clone();
-    each.sort_unstable();
-    if each.windows(2).any(|p| p[0] == p[1]) {
-        return Err(format!("a register of {what}{each:?} in space 1 twice"));
+    let mut seen = [false; 256];
+    for &r in &own {
+        if std::mem::replace(&mut seen[r as usize], true) {
+            let mut each = own;
+            each.sort_unstable();
+            return Err(format!("a register of {what}{each:?} in space 1 twice"));
+        }
     }
     Ok(own)
 }
@@ -516,6 +533,22 @@ pub(crate) mod tests {
                 assert!(data.read().unwrap_err().contains("half view at word 7"));
             }
         }
+    }
+
+    #[test]
+    fn system_registers_are_checked_before_being_removed() {
+        let mut data = Data::of(COMPUTE);
+        data.roots[1] = vec![255, 252, 254, 253];
+        let b = data.read().unwrap();
+        assert!(b.system && b.root_srvs.is_empty());
+        data.roots[1] = vec![255, 3, 252, 1, 2];
+        let b = data.read().unwrap();
+        assert!(b.system);
+        assert_eq!(b.root_srvs, [3, 1, 2]);
+        data.roots[1].push(252);
+        assert_eq!(data.read().unwrap_err(), "a register of t[1, 2, 3, 252, 252, 255] in space 1 twice");
+        data.roots[1] = vec![255, 3, 128, 3];
+        assert_eq!(data.read().unwrap_err(), "registers t[128] of space 1 with entries for []");
     }
 
     #[test]
