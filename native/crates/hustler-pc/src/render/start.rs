@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Check for detached buffer heaps on a quiet pipeline turn.
 // VODKA Continued, 2026-12-28. Scope skuzadev's cache notice (2c71b272) to the startup probe.
 // VODKA Continued, 2026-12-28. Start adaptive cache checks after the optional probe has returned.
 // VODKA Continued, 2026-12-28. Start explicit NVIDIA cache checks independently of pipeline work.
@@ -223,6 +224,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     {
         let (r, lists) = (r.clone(), lists.clone());
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
+        let mut previous = None;
         let turns = move || {
             loop {
                 std::thread::sleep(TURN);
@@ -234,6 +236,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
                 r.rays.retire_unmapped(|| lists.idle());
+                let frame = r.space.frames();
+                if previous.replace(frame) == Some(frame) {
+                    r.space.retire_unmapped(|| lists.idle());
+                }
             }
         };
         thread("pc-pipelines".into(), Box::new(turns))?;

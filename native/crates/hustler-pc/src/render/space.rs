@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Retire one completed in-place buffer heap between frames.
 // VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
 // VODKA Continued, 2026-12-26. Reuse the granule's block on native buffer registration.
 // VODKA Continued, 2026-12-27. Heaps tried for the arena and dropped are not counted any more, after Darner ee2db096 by dude-VIctory-lmao (GPL-3.0-or-later).
@@ -432,6 +433,8 @@ struct Backing {
     empty: VecDeque<(u64, u32, Instant)>,
     /// Heaps nothing leads to any more once the queue has come so far.
     gone: VecDeque<(u64, Heap)>,
+    /// Number removed from the front. Distinguishes successive heaps with the same ticket.
+    first: u64,
     /// What each place in the windows shows that was ever mapped: heap and tile.
     shown: Map<Place, (u32, u32)>,
     /// Tiles with nothing in them, grouped by heap occupancy.
@@ -590,6 +593,8 @@ pub(crate) struct Space {
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
+    /// Hint only. Check the detached queue under the backing lock.
+    retiring: AtomicBool,
     called: Condvar,
     /// Where the stretch of second addresses begins (0: there is none).
     second_from: u64,
@@ -872,6 +877,7 @@ impl Space {
                 vacant: BTreeSet::new(),
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
+                first: 0,
                 shown: Map::default(),
                 free: FreeTiles::new(),
                 places: Map::default(),
@@ -882,6 +888,7 @@ impl Space {
             }),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
+            retiring: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
@@ -1649,6 +1656,40 @@ impl Space {
         Ok(true)
     }
 
+    /// One completed in-place unmap can miss the memory worker's last check before a pause.
+    pub(super) fn retire_unmapped(&self, idle: impl FnOnce() -> bool) {
+        if !self.retiring.load(Relaxed) || !self.worker.load(Acquire) || self.mapper.twins.is_some() {
+            return;
+        }
+        let (first, ticket) = {
+            let Ok(b) = self.backing.try_lock() else { return };
+            let Some((ticket, heap)) = b.gone.front() else { return };
+            if b.free.len() < LOW || *ticket == 0 || !heap.on_card || heap.twin.is_some() {
+                return;
+            }
+            (b.first, *ticket)
+        };
+        if self.mapper.completed_unmaps().is_none_or(|done| done < ticket) || !idle() {
+            return;
+        }
+        // SAFETY: the device belongs to this space.
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            return;
+        }
+        let Ok(mut b) = self.backing.try_lock() else { return };
+        // More than one heap can have the same ticket. Defer if the worker got there first.
+        if b.first != first || b.free.len() < LOW {
+            return;
+        }
+        let Some((_, heap)) = b.gone.pop_front() else { return };
+        b.first = b.first.wrapping_add(1);
+        self.retiring.store(!b.gone.is_empty(), Relaxed);
+        drop(b);
+        self.counts.heaps.fetch_sub(HEAP, Relaxed);
+        self.counts.heaps_gone.fetch_add(1, Relaxed);
+        drop(heap);
+    }
+
     /// Heaps nothing leads to any more, out of the books.
     fn past(&self, b: &mut Backing) -> Vec<Heap> {
         if b.gone.is_empty() {
@@ -1656,6 +1697,10 @@ impl Space {
         }
         let done = self.mapper.done();
         let count = b.gone.iter().take_while(|(sent, _)| *sent <= done).count();
+        if count != 0 {
+            b.first = b.first.wrapping_add(count as u64);
+            self.retiring.store(count != b.gone.len(), Relaxed);
+        }
         b.gone.drain(..count).map(|(_, h)| h).collect()
     }
 
@@ -1705,6 +1750,7 @@ impl Space {
         if !going.is_empty() {
             let after = self.mapper.sent();
             b.gone.extend(going.into_iter().map(|h| (after, h)));
+            self.retiring.store(true, Relaxed);
         }
     }
 
@@ -2930,6 +2976,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         space.frame();
         assert_eq!(now(), [2 * low, 1, 0]);
+        space.retire_unmapped(|| false);
+        assert_eq!(now(), [2 * low, 1, 0]);
+        space.retire_unmapped(|| true);
+        assert_eq!(now(), [2 * low, 1, u64::from(in_place(&gpu.device))]);
         work();
         assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE as u64]);
         assert_eq!(c.heaps.load(Relaxed), SPARE as u64 * HEAP);
