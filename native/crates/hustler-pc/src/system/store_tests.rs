@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Cover directory offsets above four GiB and on-disk limits.
 // VODKA Continued, 2026-12-31. Check cache header damage and repair.
 // VODKA Continued, 2026-12-29. Keep record order and tail recovery across index batches.
 // VODKA Continued, 2026-12-27. Cover exact fits and full cache queue behavior.
@@ -23,22 +24,34 @@ fn there(store: &Store, i: u32, n: usize) -> bool {
 
 #[test]
 fn index_batches_preserve_the_last_valid_duplicate_and_the_furthest_end() {
-    let first = Place { at: 800, name: 12, bytes: 32, sum: 1 };
-    let last = Place { at: 100, sum: 2, ..first };
-    let end = first.at + first.all() as u64;
+    let first = Place { offset: 800u64.to_le_bytes(), name: 12, bytes: 32, sum: 1 };
+    let last = Place { offset: 100u64.to_le_bytes(), sum: 2, ..first };
+    let end = first.at() + first.all() as u64;
     let mut index = first.entry(&key(1)).repeat((1 << 20) / ENTRY);
     index.extend(last.entry(&key(1)));
     let mut bad = first.entry(&key(1));
     bad[ENTRY - 1] ^= 1;
     index.extend(bad);
     for at in [0, end, u64::MAX] {
-        index.extend(Place { at, ..first }.entry(&key(1)));
+        index.extend(Place { offset: at.to_le_bytes(), ..first }.entry(&key(1)));
     }
     let whole = (START + index.len()) as u64;
     index.extend(&bad[..ENTRY - 1]);
     let mut known = HashMap::new();
     assert_eq!(restore_index(index.as_slice(), index.len() as u64, end, &mut known).unwrap(), [end, whole]);
     assert_eq!(known, HashMap::from([(key(1), last)]));
+}
+
+#[test]
+fn a_cache_entry_preserves_the_full_file_offset() {
+    let key = key(9);
+    for at in [0, 1u64 << 32, (1 << 40) + 3, u64::MAX] {
+        let place = Place { offset: at.to_le_bytes(), name: u32::MAX, bytes: 65537, sum: 43 };
+        let entry = place.entry(&key);
+        assert_eq!(&entry[KEY..KEY + 8], &at.to_le_bytes());
+        let (found, decoded) = Place::of(&entry).unwrap();
+        assert_eq!((found, decoded, decoded.at()), (key, place, at));
+    }
 }
 
 #[test]
@@ -102,7 +115,7 @@ fn the_queued_record_is_the_data_on_disk_and_only_the_payload_is_counted() {
     let store = Store::open(&folder.0, 8192).unwrap();
     let name = "g:\\é.x";
     let mut payload = [1, 2, 3, 4];
-    let place = Place { at: START as u64, name: 7, bytes: 4, sum: crc32(0, &payload) };
+    let place = Place { offset: (START as u64).to_le_bytes(), name: 7, bytes: 4, sum: crc32(0, &payload) };
     let expected = [b"LDSR\x07\x00\x00\x00".as_slice(), &key(1).0, name.as_bytes(), &payload].concat();
     lock(&store.queue).bytes = WAITING - payload.len();
     store.keep(key(1), name, &payload);
@@ -189,12 +202,12 @@ fn a_late_failure_preserves_a_repaired_record_at_the_limit() {
     let store = Store::open(&folder.0, limit).unwrap();
     store.write(&[first]).unwrap();
     let old = store.known.read().unwrap()[&key(1)];
-    let at = old.at + old.all() as u64 - 1;
+    let at = old.at() + old.all() as u64 - 1;
     write_at(&lock(&store.files).data, &[!bytes(1024, 1)[1023]], at).unwrap();
     assert!(!there(&store, 1, 1024));
     store.write(&[new(1, 1024)]).unwrap();
     assert_eq!(store.remaining.load(Relaxed), 0);
-    assert_ne!(store.known.read().unwrap()[&key(1)].at, old.at);
+    assert_ne!(store.known.read().unwrap()[&key(1)].at(), old.at());
     store.forget(&key(1), old);
     assert!(there(&store, 1, 1024));
 }
@@ -212,7 +225,7 @@ fn a_damaged_cache_header_never_reaches_the_destination() {
         assert_eq!(store.get(&key(1), name, &mut out, &mut probe), Some(3));
         assert_eq!(out, [4, 5, 6, 0]);
         let place = store.known.read().unwrap()[&key(1)];
-        write_at(&lock(&store.files).data, &[!expected.record[byte]], place.at + byte as u64).unwrap();
+        write_at(&lock(&store.files).data, &[!expected.record[byte]], place.at() + byte as u64).unwrap();
         out.fill(9);
         assert_eq!(store.get(&key(1), name, &mut out, &mut probe), None);
         assert_eq!(out, [9; 4]);
@@ -226,7 +239,7 @@ fn wrong_bytes_are_found() {
     let store = Store::open(&folder.0, 1 << 30).unwrap();
     store.write(&[new(1, 1000), new(2, 2000)]).unwrap();
     let place = store.known.read().unwrap()[&key(1)];
-    write_at(&lock(&store.files).data, &[!bytes(1000, 1)[500]], place.at + place.all() as u64 - 500).unwrap();
+    write_at(&lock(&store.files).data, &[!bytes(1000, 1)[500]], place.at() + place.all() as u64 - 500).unwrap();
     assert!(!there(&store, 1, 1000) && there(&store, 2, 2000) && !store.known.read().unwrap().contains_key(&key(1)));
     store.write(&[new(1, 1000)]).unwrap();
     assert!(there(&store, 1, 1000));
@@ -283,7 +296,7 @@ fn earlier_versions_kept_the_same() {
     let mut formats = [0; 8];
     for (key, place) in entries.iter().step_by((entries.len() / 1500).max(1)) {
         let mut all = vec![0; place.all()];
-        data.seek_read(&mut all, place.at).unwrap();
+        data.seek_read(&mut all, place.at()).unwrap();
         let name = String::from_utf8(all[HEAD..HEAD + place.name as usize].to_vec()).unwrap();
         assert!(all.starts_with(&record(key, &name, &[])));
         let file = files.entry(name.clone()).or_insert_with(|| {
