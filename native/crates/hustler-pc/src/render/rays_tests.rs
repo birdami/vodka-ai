@@ -119,6 +119,8 @@ fn compaction_rejects_either_replaced_allocation_before_recording() {
             r.built(a, &at(a), built, 256).unwrap();
         }
         let (src, dst) = r.endpoints(from, to).unwrap();
+        assert!(!r.piece(replaced + ALIGN, ALIGN), "a shifted start cannot alias a live endpoint");
+        assert!(!r.piece(from, 4096 + ALIGN), "a replacement cannot grow across its neighbour");
         assert!(r.piece(replaced, 4096));
         r.built(replaced, &at(replaced), built, 512).unwrap();
         let before = [from, to].map(|a| at(a).beside);

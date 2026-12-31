@@ -16,14 +16,14 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -386,6 +386,13 @@ pub(crate) struct Counts {
     allowed: AtomicU64,
 }
 
+#[derive(Default)]
+struct Reservations {
+    stretches: Vec<(u64, u64)>,
+    /// Disjoint arena pieces by start, with their exclusive ends. A shifted reuse must not leave an old start live.
+    live: BTreeMap<u64, u64>,
+}
+
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
@@ -399,8 +406,7 @@ pub(crate) struct Rays {
     taken: RwLock<Map<u64, Taken>>,
     /// Bumped on every mutation to `taken` so per-recorder inline caches can validate lock-free.
     generation: AtomicU64,
-    /// The stretch the engine deals out by itself.
-    dealt: Mutex<Vec<(u64, u64)>>,
+    reservations: Mutex<Reservations>,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
     /// A structure with no instances, for programs whose own is not there.
@@ -585,7 +591,7 @@ impl Rays {
             places,
             taken: RwLock::default(),
             generation: AtomicU64::new(1),
-            dealt: Mutex::default(),
+            reservations: Mutex::default(),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -628,6 +634,10 @@ impl Rays {
             return None;
         }
         self.taken_read().get(&(address - self.structures.va)).map(|t| (matches!(t.built, Some(Built { top: true, .. })), t.beside.map(|(place, _)| place)))
+    }
+
+    fn reservations(&self) -> MutexGuard<'_, Reservations> {
+        self.reservations.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -702,7 +712,7 @@ impl Rays {
     /// A stretch the engine deals out by itself: memory comes behind the pieces.
     pub(crate) fn take_stretch(&self, bytes: u64) -> Option<u64> {
         let at = self.structures.take_bare(bytes)?;
-        self.dealt.lock().unwrap_or_else(|e| e.into_inner()).push((at, bytes));
+        self.reservations().stretches.push((at, bytes));
         Some(self.structures.va + at)
     }
 
@@ -712,16 +722,21 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
-        let stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
-        if !at.is_multiple_of(ALIGN) || !stretches.iter().any(|&(base, len)| bytes <= len && at.wrapping_sub(base) <= len - bytes) {
+        let mut held = self.reservations();
+        if !at.is_multiple_of(ALIGN) || !held.stretches.iter().any(|&(base, len)| bytes <= len && at.wrapping_sub(base) <= len - bytes) {
             return false;
         }
-        if self.structures.back(at, bytes).is_err() {
+        // Only the last piece beginning before the new end can overlap. The engine may replace a piece at its own start.
+        let end = at + bytes;
+        if held.live.range(..end).next_back().is_some_and(|(&start, &until)| start != at && at < until)
+            || self.structures.back(at, bytes).is_err()
+        {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
         let generation = self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
+        held.live.insert(at, end);
         let mut taken = self.taken_write();
         let before = taken.insert(at, Taken { generation, len: bytes, dealt: true, ..Default::default() });
         self.generation.fetch_add(1, Release);
@@ -748,17 +763,20 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
-        let now = self.frame.load(Relaxed);
         // The first piece and its stretch have the same address. Serialize the decision with piece(), in the same lock order.
-        let stretches = (!file).then(|| self.dealt.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut held = (!file).then(|| self.reservations());
         // A stale callback must neither retire a different kind of allocation nor pass a GPU address to the engine.
         let mut taken = self.taken_write();
+        let now = self.frame.load(Relaxed);
         if let std::collections::hash_map::Entry::Occupied(entry) = taken.entry(at) {
             if entry.get().file.is_some() != file {
                 return true;
             }
             let t = entry.remove();
             self.generation.fetch_add(1, Release);
+            if t.dealt {
+                held.as_mut().expect("arena release").live.remove(&at);
+            }
             self.notes(why, at, 0);
             if let Some(owner) = t.file {
                 self.file_event(why, owner, 0, address);
@@ -766,12 +784,14 @@ impl Rays {
             self.leaves(at, &t, now);
             return !t.dealt;
         }
-        let Some(mut stretches) = stretches else { return true };
+        let Some(mut held) = held else { return true };
+        let stretches = &mut held.stretches;
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             self.notes(why, at, 0);
             let (at, bytes) = stretches.swap_remove(i);
             for (place, t) in taken.extract_if(|a, _| (at..at + bytes).contains(a)) {
                 self.generation.fetch_add(1, Release);
+                held.live.remove(&place);
                 self.leaves(place, &t, now);
             }
             self.structures.leave_bare(at, bytes, now);
@@ -1002,7 +1022,7 @@ impl Rays {
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
-        let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
+        let stretch: u64 = self.reservations().stretches.iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
