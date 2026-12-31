@@ -16,6 +16,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -392,6 +393,7 @@ fn copy_description(mut desc: D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_DESC {
 struct CopySlot {
     made_for: [D3D12_RESOURCE_DESC; 2],
     copies: Arc<Copies>,
+    last_used: Instant,
 }
 
 #[derive(Default)]
@@ -407,12 +409,22 @@ impl Sets {
         create: impl Fn(&D3D12_RESOURCE_DESC) -> Result<ID3D12Resource, String>,
     ) -> Result<Arc<Copies>, String> {
         let idle = |slot: &CopySlot| Arc::strong_count(&slot.copies) == 1;
-        if let Some(slot) = self.all.iter().find(|slot| idle(slot) && slot.made_for == made_for) {
-            return Ok(slot.copies.clone());
+        // Give alternating shapes a chance to return, but release cold sizes after a resize.
+        self.all.retain(|slot| !idle(slot) || slot.made_for == made_for || !super::card::is_done_with(slot.last_used));
+        let mut oldest = None;
+        for (index, slot) in self.all.iter_mut().enumerate() {
+            if !idle(slot) { continue; }
+            if slot.made_for == made_for {
+                slot.last_used = Instant::now();
+                return Ok(slot.copies.clone());
+            }
+            if oldest.is_none_or(|(_, used)| slot.last_used < used) {
+                oldest = Some((index, slot.last_used));
+            }
         }
-        // Lists and presents count against the same limit across resizes.
+        // The most recently returned pair may be the next one needed when shapes alternate.
         if self.all.len() == KEPT + SETS {
-            let index = self.all.iter().position(idle).ok_or("all depth and motion copies are still in use")?;
+            let (index, _) = oldest.ok_or("all depth and motion copies are still in use")?;
             self.all.swap_remove(index);
         }
         let copies = Arc::new(Copies {
@@ -421,7 +433,7 @@ impl Sets {
             sizes: made_for.map(|desc| (desc.Width, desc.Height)),
             resolve: Default::default(),
         });
-        self.all.push(CopySlot { made_for, copies: copies.clone() });
+        self.all.push(CopySlot { made_for, copies: copies.clone(), last_used: Instant::now() });
         Ok(copies)
     }
 }
@@ -935,7 +947,11 @@ mod tests {
         let mut leased: Vec<_> = (0..KEPT + SETS).map(|i| sets.acquire(shapes[i % 2], create).unwrap()).collect();
         assert!(sets.acquire(shapes[0], |_| panic!("pool is full")).is_err());
 
-        let depth = leased.swap_remove(0).depth.clone();
+        // Return two pairs. A third shape must displace the older one, even if it comes second.
+        let depth = leased[0].depth.clone();
+        drop(leased.drain(..2));
+        sets.all[1].last_used -= std::time::Duration::from_secs(1);
+        let _third = sets.acquire([copy_source(41, 3, 1), shapes[0][1]], create).unwrap();
         assert_eq!(sets.acquire(shapes[0], |_| panic!("idle match")).unwrap().depth, depth);
         let failed = sets.acquire(shapes[1], |desc| {
             if desc == &shapes[1][1] { Err("motion".into()) } else { create(desc) }
@@ -945,6 +961,31 @@ mod tests {
         let replacement = sets.acquire(shapes[1], create).unwrap();
         assert_ne!(replacement.depth, depth);
         assert!(sets.acquire(shapes[0], |_| panic!("pool is full")).is_err());
+    }
+
+    #[test]
+    fn copy_pool_trims_only_idle_mismatches_on_expiry_or_pressure() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let mut sets = Sets::default();
+        let create = |desc: &D3D12_RESOURCE_DESC| texture(&gpu.device, desc, REST);
+        let [a, b] = [1, 2].map(|mips| [copy_source(41, mips, 1), copy_source(34, 1, 1)]);
+        let leased = sets.acquire(a, create).unwrap();
+        drop(sets.acquire(a, create).unwrap());
+        let depth = sets.acquire(b, create).unwrap().depth.clone();
+        for slot in &mut sets.all {
+            slot.last_used -= std::time::Duration::from_secs(60);
+        }
+        assert_eq!(sets.acquire(b, create).unwrap().depth, depth);
+        assert_eq!(sets.all.len(), 2);
+        let original = leased.depth.clone();
+        drop(leased);
+
+        crate::render::card::PRETEND_SHORT.set(true);
+        let result = sets.acquire(a, create);
+        crate::render::card::PRETEND_SHORT.set(false);
+        assert_eq!(result.unwrap().depth, original);
+        assert_eq!(sets.all.len(), 1);
     }
 
     #[test]
