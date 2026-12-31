@@ -49,6 +49,7 @@ impl Renderer {
 }
 
 // VODKA Continued, 2026-12-31. Use less padding on dedicated color uploads when the device allows it.
+// VODKA Continued, 2026-12-31. Check the padded upload size at the pool boundary.
 /// Keep 64-byte row alignment for CPU writes. Both layouts must use a dedicated buffer at offset zero.
 fn upload_pitch(unrestricted: bool, format: u32, width: u32, row: u64, rows: u32, layers: u32) -> u64 {
     if unrestricted
@@ -58,7 +59,7 @@ fn upload_pitch(unrestricted: bool, format: u32, width: u32, row: u64, rows: u32
             DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
         )
         && row == u64::from(width) * 4
-        && row * u64::from(rows) > CHUNK
+        && row.next_multiple_of(64) * u64::from(rows) > CHUNK
     {
         row.next_multiple_of(64)
     } else {
@@ -72,8 +73,12 @@ fn only_supported_dedicated_color_uploads_use_less_padding() {
         assert_eq!(upload_pitch(true, format, 1025, 4100, 1024, 1), 4160);
         assert_eq!(upload_pitch(false, format, 1025, 4100, 1024, 1), 4352);
     }
-    // The padded size crosses the chunk boundary. Keep this request out of the pool.
-    assert_eq!(upload_pitch(true, 28, 1025, 4100, 1023, 1), 4352);
+    // The payload fits in a chunk, but even the shorter padded rows still need a dedicated upload.
+    assert_eq!(upload_pitch(true, 28, 1025, 4100, 1023, 1), 4160);
+    assert_eq!(upload_pitch(true, 28, 1365, 5460, 768, 1), 5504);
+    assert_eq!(upload_pitch(false, 28, 1365, 5460, 768, 1), 5632);
+    // Keep the original pitch if shorter rows would move a dedicated upload into the pool.
+    assert_eq!(upload_pitch(true, 28, 976, 3904, 1040, 1), 4096);
     assert_eq!(upload_pitch(true, 28, 1025, 4100, 256, 1), 4352);
     assert_eq!(upload_pitch(true, 28, 1025, 4100, 1024, 2), 4352);
     assert_eq!(upload_pitch(true, 28, 1025, 4112, 1024, 1), 4352);
