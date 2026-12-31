@@ -101,6 +101,11 @@ impl FileTexture {
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.there.resource
     }
+
+    /// Each placement owns one resource. Moving a texture replaces the placement.
+    pub(super) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.there, &other.there) && self.words == other.words
+    }
 }
 
 /// Who writes the views of the files' textures into slots. A slot has a turn, which ends when something else is written into it.

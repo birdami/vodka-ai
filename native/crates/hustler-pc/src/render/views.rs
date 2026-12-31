@@ -1738,11 +1738,24 @@ impl Views {
 
     /// The slot shows what there is of its texture just now, or waits for it.
     fn see(&self, slot: u32, now: Seen) {
-        match now {
-            Seen::Here { what, coming } => self.show(slot, what, coming),
-            // (Until then it shows what it did: as a rule the same texture with fewer levels.)
-            Seen::Coming => self.waits_for(slot, true),
-            Seen::Nothing => self.show(slot, None, false),
+        let (what, coming) = match now {
+            Seen::Here { what, coming } => (what, coming),
+            Seen::Coming => return self.waits_for(slot, true),
+            Seen::Nothing => (None, false),
+        };
+        // Places::making protects the slot between this check and the write.
+        let same = self.file_copies[slot as usize].load(Relaxed) != 0 && {
+            let keep = self.keeps[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
+            match (keep.get(&slot), &what) {
+                (Some(Keep::File(old)), Some(new)) => old.same_view(new),
+                (None, None) => true,
+                _ => false,
+            }
+        };
+        if same {
+            self.waits_for(slot, coming);
+        } else {
+            self.show(slot, what, coming);
         }
     }
 
@@ -2640,7 +2653,25 @@ mod tests {
         assert_eq!((v.is_coming(51), reads(51), reads(Views::ring_slot(0, 0))), (false, row(2), row(1)));
         // A recorded descriptor and a run assembled from it still show the earlier level.
         let saved = v.file_slot(51, 0, || Views::ring_slot(0, 3));
+        v.describe(51, &record(fine, 2));
         assert_eq!(v.file_slot(51, 0, || unreachable!()), saved);
+        // An identical worker result still counts as an arrival, including when more writes follow.
+        let Some(Keep::File(current)) = v.keeps[51 % SHARDS].0.lock().unwrap().get(&51).cloned() else { panic!() };
+        let turn = v.turns[51].load(Relaxed);
+        v.awaited(51, turn, &|| true);
+        let first = v.waits[51].load(Acquire) / CAME;
+        for (i, coming) in [true, false].into_iter().enumerate() {
+            v.arrived(51, turn, &|| Seen::Here { what: Some(current.clone()), coming });
+            let flags = v.waits[51].load(Acquire);
+            assert_eq!(flags / CAME, (first + i as u8 + 1) % COUNTED);
+            assert_eq!(flags % CAME, if coming { COMING | WORTH | WRITTEN } else { 0 });
+            assert_eq!(v.file_slot(51, 0, || unreachable!()), saved);
+        }
+        for i in 0..current.words.len() {
+            let mut changed = current.clone();
+            changed.words[i] ^= 1;
+            assert!(!current.same_view(&changed));
+        }
         let newer = v.file_slot(51, 1, || Views::ring_slot(0, 6));
         assert_ne!(newer, saved);
         // The previous list is still recording. It can use the newer copy without evicting it.
@@ -2648,6 +2679,7 @@ mod tests {
             assert_eq!(v.file_slot(51, frame, || unreachable!()), newer);
         }
         v.describe(51, &record(fine, 0));
+        assert_ne!(v.file_slot(51, 1, || Views::ring_slot(0, 7)), newer);
         v.copy_run(saved + 1, &[saved, 51]);
         assert_eq!((reads(saved), reads(saved + 1), reads(saved + 2)), (row(2), row(2), row(0)));
         // One that is not there, nor on its way, and one without memory.
