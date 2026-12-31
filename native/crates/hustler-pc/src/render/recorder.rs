@@ -1308,14 +1308,10 @@ impl Recorder {
                         let made = r
                             .rr
                             .raw
-                            .record(passes, &context, list, first, request, &depth, [masks[0].as_ref(), masks[1].as_ref()], &ticket, &filled)
-                            .and_then(|_| {
-                                let ordered = r.rr.raw.producers(frame, request.size).iter().all(|p| p.precedes(&ticket, false));
-                                ordered.then_some(()).ok_or("The ray producer has not reached the resolve queue.")
-                            });
+                            .record(passes, &context, list, first, request, &depth, [masks[0].as_ref(), masks[1].as_ref()], &ticket, &filled);
                         if let Err(why) = made {
                             r.why(why);
-                            super::rr::raw::State::refuse(list, &filled);
+                            super::rr::raw::State::refuse(&r.views, list, first, &filled);
                         }
                         drop(base);
                     }) as super::submit::Record);

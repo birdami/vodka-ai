@@ -347,6 +347,21 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
         let warnings = gpu.complaints();
         assert!(warnings.is_empty(), "{}", warnings.join(" | "));
     }
+    let mut refused = None;
+    let flight = dlss::raw::Flight::default();
+    gpu.run(|list| {
+        unsafe { list.SetDescriptorHeaps(&views.heaps()) };
+        let reserved = raw::State::default().reserve(&passes, Frame::now(2), size, &base, &flight.ticket).unwrap();
+        raw::State::refuse(&views, list, first, &reserved);
+        refused = Some(reserved);
+    });
+    flight.complete();
+    let guides = refused.unwrap();
+    let guide = guides.raw.as_ref().unwrap();
+    assert_ne!(mismatch(&guide.mismatch), 0);
+    assert_eq!(first_byte_at_center(&gpu, &guide.reactive, size), 0);
+    let warnings = gpu.complaints();
+    assert!(warnings.is_empty(), "{}", warnings.join(" | "));
     for (object, _) in targets {
         assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
     }

@@ -1124,6 +1124,7 @@ pub(in crate::render) struct Guide {
     pub mismatch: Scratch,
     pub evaluated: std::sync::atomic::AtomicBool,
     stamp: Scratch,
+    bias: Scratch,
     lease: Mutex<Option<gpu::Lease>>,
 }
 

@@ -207,7 +207,6 @@ struct Inputs {
 pub(super) struct Lease {
     _inputs: Inputs,
     _clock: Resource,
-    _bias: Option<Scratch>,
     _masks: [Option<Arc<Tex>>; 2],
 }
 
@@ -303,6 +302,7 @@ impl State {
             hit: output(DXGI_FORMAT_R16_FLOAT)?,
             stamp: word(D3D12_HEAP_TYPE_DEFAULT).map_err(|_| "No GPU stamp result.")?,
             mismatch: word(D3D12_HEAP_TYPE_READBACK).map_err(|_| "No stamp readback.")?,
+            bias: word(D3D12_HEAP_TYPE_DEFAULT)?,
             matrices: None,
             frame,
             evaluated: Default::default(),
@@ -311,8 +311,14 @@ impl State {
         Ok(Arc::new(Guides { size: base.size, resources: base.resources.clone(), raw: Some(raw) }))
     }
 
-    pub fn refuse(list: &List, guides: &Guides) {
+    pub fn refuse(views: &Views, list: &List, first: u32, guides: &Guides) {
         let Some(guide) = guides.raw.as_ref() else { return };
+        for (slot, target) in (first..).zip([&guide.hit, &guide.reactive]) {
+            views.texture(slot, target, None, true);
+            layouts::writable(list, &[&**target], true);
+            unsafe { views.clear(list, slot, target) };
+            layouts::writable(list, &[&**target], false);
+        }
         write(list, &guide.stamp, [1]);
         transition(list, &guide.stamp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         unsafe { list.CopyBufferRegion(&*guide.mismatch, 0, &*guide.stamp, 0, 4) };
@@ -338,6 +344,9 @@ impl State {
         let [w, h] = request.size;
         let guide = base.raw.as_ref().ok_or("No raw guide was reserved.")?;
         let inputs = self.inputs(depth, request, frame, consumer)?;
+        if !self.producers(frame, request.size).iter().all(|p| p.precedes(consumer, false)) {
+            return Err("The ray producer has not reached the resolve queue.");
+        }
         let trace = &inputs.trace;
         if !trace.depth.current(&r.views.textures) {
             return Err("The raw trace depth was recycled.");
@@ -361,10 +370,9 @@ impl State {
             Ok(Some(srv(format)))
         };
         let views = [mask_view(masks[0])?, mask_view(masks[1])?];
-        let word = |heap| passes.scratch(Key::Buffer(4, heap), consumer);
         let (reactive, hit, mismatch, read) = (&guide.reactive, &guide.hit, &guide.stamp, &guide.mismatch);
         let clock = passes.clock.clone();
-        let bias = inputs.water.as_ref().map(|_| word(D3D12_HEAP_TYPE_DEFAULT)).transpose()?;
+        let bias = inputs.water.as_ref().map(|_| &guide.bias);
         // Reserve everything before recording the first command. A later
         // allocation failure would otherwise retire already referenced buffers.
         if let (Some((water, _)), Some(bias)) = (&inputs.water, &bias) {
@@ -505,7 +513,6 @@ impl State {
         *guide.lease.lock().unwrap_or_else(PoisonError::into_inner) = Some(Lease {
             _inputs: inputs,
             _clock: clock,
-            _bias: bias,
             _masks: masks.map(|t| t.cloned()),
         });
         Ok(matrices)
