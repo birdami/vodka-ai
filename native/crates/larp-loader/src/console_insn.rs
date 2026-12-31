@@ -23,6 +23,8 @@
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
 
+#[cfg(windows)]
+use iced_x86::Instruction;
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -1194,6 +1196,255 @@ pub(crate) unsafe fn patch_clzero_loops(
     Ok(patched)
 }
 
+/// The bytes of one `insertq` thunk: its code in the first half, the bytes'
+/// places its `vpshufb` reads in the second.
+#[cfg(windows)]
+const INSERT_THUNK_SIZE: usize = 32;
+/// The page the `insertq` thunks lie in.
+#[cfg(windows)]
+const INSERT_BLOCK: usize = 4096;
+
+/// What an `insertq` of whole bytes does: the low `bytes` bytes of XMM
+/// register `src` go to `dst`, from byte `first` on.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Insert {
+    dst: u8,
+    src: u8,
+    bytes: u8,
+    first: u8,
+}
+
+/// Whether the host processor has SSE4a (CPUID leaf `0x8000_0001`, ECX bit 6).
+#[cfg(windows)]
+fn host_has_sse4a() -> bool {
+    std::arch::x86_64::__cpuid(0x8000_0000).eax >= 0x8000_0001
+        && std::arch::x86_64::__cpuid(0x8000_0001).ecx & 1 << 6 != 0
+}
+
+/// `LARP_PATCH_INSERTQ=0` leaves every `insertq` to [`emulate`].
+#[cfg(windows)]
+fn insert_patch_enabled() -> bool {
+    std::env::var_os("LARP_PATCH_INSERTQ")
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
+/// The function around an address of a mapped image: the image's exception
+/// table's start and end of it.
+#[cfg(windows)]
+fn function_around(at: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+    let mut base = 0;
+    // SAFETY: a lookup by address in the tables of the loaded images.
+    let entry = unsafe { RtlLookupFunctionEntry(at as u64, &mut base, std::ptr::null_mut()) };
+    if entry.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null entry lies in its image's exception table.
+    let entry = unsafe { &*entry };
+    Some((
+        base as usize + entry.BeginAddress as usize,
+        base as usize + entry.EndAddress as usize,
+    ))
+}
+
+/// The `insertq`s in `code`, mapped at `at`, whose fields are immediates and
+/// whole bytes: offset, length and what each does. Its few bytes also occur
+/// by chance, inside other instructions, so one counts only if decoding from
+/// the start of its function, which `function` tells, comes to it.
+#[cfg(windows)]
+fn find_inserts(
+    code: &[u8],
+    at: usize,
+    function: impl Fn(usize) -> Option<(usize, usize)>,
+) -> Vec<(usize, usize, Insert)> {
+    let mut sites = Vec::new();
+    for i in 1..code.len().saturating_sub(4) {
+        if code[i + 1] != 0x78 || code[i] != 0x0f {
+            continue;
+        }
+        let start = match (code[i - 1], i.checked_sub(2).map(|p| code[p])) {
+            (0xf2, _) => i - 1,
+            (0x40..=0x4f, Some(0xf2)) => i - 2,
+            _ => continue,
+        };
+        let Some((begin, end)) = function(at + start) else {
+            continue;
+        };
+        if begin < at || end > at + code.len() || !(begin..end).contains(&(at + start)) {
+            continue;
+        }
+        let mut decoder = Decoder::with_ip(
+            64,
+            &code[begin - at..end - at],
+            begin as u64,
+            DecoderOptions::NONE,
+        );
+        let mut ins = Instruction::default();
+        while decoder.can_decode() && decoder.ip() < (at + start) as u64 {
+            decoder.decode_out(&mut ins);
+        }
+        if decoder.ip() != (at + start) as u64 {
+            continue;
+        }
+        decoder.decode_out(&mut ins);
+        let (len, index) = (ins.immediate8(), ins.immediate8_2nd());
+        if ins.code() != Code::Insertq_xmm_xmm_imm8_imm8
+            || len == 0
+            || len % 8 != 0
+            || index % 8 != 0
+            || u32::from(len) + u32::from(index) > 64
+        {
+            continue;
+        }
+        if let (Some(dst), Some(src)) = (
+            xmm_number(ins.op0_register()),
+            xmm_number(ins.op1_register()),
+        ) {
+            let insert = Insert {
+                dst: dst as u8,
+                src: src as u8,
+                bytes: len / 8,
+                first: index / 8,
+            };
+            sites.push((start, ins.len(), insert));
+        }
+    }
+    sites
+}
+
+/// An [`Insert`] in two instructions the title's other code needs as well,
+/// and the return: the two registers' low halves side by side in `dst`, then
+/// the bytes picked out of them. The upper half, which the instruction leaves
+/// undefined, comes out zero, as from [`emulate`]; no other register changes
+/// and no flag.
+#[cfg(windows)]
+fn insert_thunk(insert: Insert) -> [u8; INSERT_THUNK_SIZE] {
+    let Insert {
+        dst,
+        src,
+        bytes,
+        first,
+    } = insert;
+    let reg = (dst >> 3 ^ 1) << 7;
+    let vvvv = (!dst & 15) << 3;
+    let rm = (src >> 3 ^ 1) << 5;
+    #[rustfmt::skip]
+    let code = [
+        0xc4, reg | 0x40 | rm | 1, vvvv | 1, 0x6c, 0xc0 | (dst & 7) << 3 | src & 7, // vpunpcklqdq dst, dst, src
+        0xc4, reg | 0x60 | 2, vvvv | 1, 0x00, (dst & 7) << 3 | 5, 2, 0, 0, 0,       // vpshufb dst, dst, [rip + 2]
+        0xc3,
+    ];
+    let mut thunk = [0xcc; INSERT_THUNK_SIZE];
+    thunk[..code.len()].copy_from_slice(&code);
+    for (i, place) in (0u8..).zip(&mut thunk[16..]) {
+        *place = match i {
+            8.. => 0x80,
+            _ if (first..first + bytes).contains(&i) => 8 + i - first,
+            _ => i,
+        };
+    }
+    thunk
+}
+
+/// On processors without SSE4a, that is all but AMD's, rewrites the title's
+/// `insertq`s into calls of thunks that do the same ([`insert_thunk`]). Its
+/// compiler packs half-precision numbers with them, about a hundred a frame
+/// in the city, and each would raise an exception. What stays (two, in
+/// functions without an entry in the exception table) goes to [`emulate`] as
+/// before.
+///
+/// # Safety
+/// `base` is the mapped image described by `info`, and no title code is
+/// running in it yet.
+#[cfg(windows)]
+pub(crate) unsafe fn patch_inserts(
+    base: usize,
+    info: &larp_pe::ImageInfo,
+) -> anyhow::Result<usize> {
+    if host_has_sse4a() || !insert_patch_enabled() {
+        return Ok(0);
+    }
+    let mut sites = Vec::new();
+    for section in info
+        .sections
+        .iter()
+        .filter(|s| s.characteristics & SCN_MEM_EXECUTE != 0)
+    {
+        let start = base + section.rva as usize;
+        // SAFETY: the section is mapped, and nothing writes to it.
+        let code = unsafe {
+            std::slice::from_raw_parts(start as *const u8, section.virtual_size as usize)
+        };
+        for (offset, len, insert) in find_inserts(code, start, function_around) {
+            sites.push((start + offset, len, insert));
+        }
+    }
+    if sites.is_empty() {
+        return Ok(0);
+    }
+    let block = crate::tls::near_block(base, info.size_of_image as usize, INSERT_BLOCK)?;
+    // SAFETY: the block is ours alone and writable.
+    unsafe { std::ptr::write_bytes(block, 0xcc, INSERT_BLOCK) };
+    let mut kinds: Vec<Insert> = Vec::new();
+    let mut calls = Vec::new();
+    for &(at, len, insert) in &sites {
+        let kind = kinds
+            .iter()
+            .position(|&k| k == insert)
+            .unwrap_or(kinds.len());
+        if kind == INSERT_BLOCK / INSERT_THUNK_SIZE {
+            continue;
+        }
+        let thunk = block as usize + kind * INSERT_THUNK_SIZE;
+        if kind == kinds.len() {
+            kinds.push(insert);
+            let bytes = insert_thunk(insert);
+            // SAFETY: `kind` is below the thunks the block has room for.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), thunk as *mut u8, bytes.len()) };
+        }
+        let Ok(rel) = i32::try_from(thunk as i64 - (at + 5) as i64) else {
+            continue;
+        };
+        let mut call = [0; 15];
+        call[0] = 0xe8;
+        call[1..5].copy_from_slice(&rel.to_le_bytes());
+        fill_nops(&mut call[5..len]);
+        calls.push((at, len, call));
+    }
+    let mut old = 0;
+    // SAFETY: the block, written above and only run and read from now on.
+    unsafe {
+        if VirtualProtect(block as _, INSERT_BLOCK, PAGE_EXECUTE_READ, &mut old) == 0 {
+            anyhow::bail!(
+                "VirtualProtect(insertq thunks) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        FlushInstructionCache(GetCurrentProcess(), block as _, INSERT_BLOCK);
+    }
+    let mut patched = 0;
+    for (at, len, call) in calls {
+        // SAFETY: one instruction of the image's code, which nothing runs
+        // yet, made writable while it changes and given its protection back.
+        unsafe {
+            if VirtualProtect(at as _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                continue;
+            }
+            std::ptr::copy_nonoverlapping(call.as_ptr(), at as *mut u8, len);
+            VirtualProtect(at as _, len, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as _, len);
+        }
+        patched += 1;
+    }
+    tracing::info!(
+        patched,
+        found = sites.len(),
+        "insertq: this processor lacks it, so the title calls thunks that do the same"
+    );
+    Ok(patched)
+}
+
 #[cfg(all(test, windows))]
 mod clzero_patch_tests {
     use super::*;
@@ -1413,5 +1664,137 @@ mod clzero_patch_tests {
             }
         }
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(all(test, windows))]
+mod insert_patch_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
+    };
+
+    /// Runs `code` with these XMM registers and gives back what they hold
+    /// then, and whether the flags came through.
+    unsafe fn run(code: *const u8, xmm: &mut [[u64; 2]; 16]) -> bool {
+        let (before, after): (u64, u64);
+        unsafe {
+            std::arch::asm!(
+                "vmovdqu xmm0, [{r} + 0]",
+                "vmovdqu xmm1, [{r} + 16]",
+                "vmovdqu xmm2, [{r} + 32]",
+                "vmovdqu xmm3, [{r} + 48]",
+                "vmovdqu xmm4, [{r} + 64]",
+                "vmovdqu xmm5, [{r} + 80]",
+                "vmovdqu xmm6, [{r} + 96]",
+                "vmovdqu xmm7, [{r} + 112]",
+                "vmovdqu xmm8, [{r} + 128]",
+                "vmovdqu xmm9, [{r} + 144]",
+                "vmovdqu xmm10, [{r} + 160]",
+                "vmovdqu xmm11, [{r} + 176]",
+                "vmovdqu xmm12, [{r} + 192]",
+                "vmovdqu xmm13, [{r} + 208]",
+                "vmovdqu xmm14, [{r} + 224]",
+                "vmovdqu xmm15, [{r} + 240]",
+                "cmp {r}, {r}",
+                "stc",
+                "pushfq",
+                "pop {b}",
+                "call {t}",
+                "pushfq",
+                "pop {a}",
+                "vmovdqu [{r} + 0], xmm0",
+                "vmovdqu [{r} + 16], xmm1",
+                "vmovdqu [{r} + 32], xmm2",
+                "vmovdqu [{r} + 48], xmm3",
+                "vmovdqu [{r} + 64], xmm4",
+                "vmovdqu [{r} + 80], xmm5",
+                "vmovdqu [{r} + 96], xmm6",
+                "vmovdqu [{r} + 112], xmm7",
+                "vmovdqu [{r} + 128], xmm8",
+                "vmovdqu [{r} + 144], xmm9",
+                "vmovdqu [{r} + 160], xmm10",
+                "vmovdqu [{r} + 176], xmm11",
+                "vmovdqu [{r} + 192], xmm12",
+                "vmovdqu [{r} + 208], xmm13",
+                "vmovdqu [{r} + 224], xmm14",
+                "vmovdqu [{r} + 240], xmm15",
+                r = in(reg) xmm.as_mut_ptr(),
+                t = in(reg) code,
+                b = out(reg) before,
+                a = out(reg) after,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _, out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+            );
+        }
+        before == after
+    }
+
+    #[test]
+    fn every_whole_byte_insert_does_what_the_emulation_does() {
+        // SAFETY: a page of ours to write code to and run it.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+        let start: [[u64; 2]; 16] = std::array::from_fn(|i| {
+            let v = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            [v, !v.rotate_left(23)]
+        });
+        for (dst, src) in (0..16u8).flat_map(|d| (0..16u8).map(move |s| (d, s))) {
+            for (first, bytes) in (0..8u8).flat_map(|f| (1..=8 - f).map(move |b| (f, b))) {
+                let thunk = insert_thunk(Insert {
+                    dst,
+                    src,
+                    bytes,
+                    first,
+                });
+                let mut xmm = start;
+                // SAFETY: the thunk fits the page and touches `dst` alone.
+                let flags = unsafe {
+                    std::ptr::copy_nonoverlapping(thunk.as_ptr(), page, thunk.len());
+                    FlushInstructionCache(GetCurrentProcess(), page as _, thunk.len());
+                    run(page, &mut xmm)
+                };
+                let mut expected = start;
+                let (d, s) = (start[usize::from(dst)][0], start[usize::from(src)][0]);
+                expected[usize::from(dst)] = [insertq(d, s, bytes * 8, first * 8), 0];
+                assert_eq!(xmm, expected, "{dst} {src} {bytes} {first}");
+                assert!(flags);
+            }
+        }
+        // SAFETY: nothing runs in the page any more.
+        unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn only_real_inserts_of_whole_bytes_are_found() {
+        #[rustfmt::skip]
+        let code = [
+            0x90, 0x90,
+            0x48, 0xb8, 0xf2, 0x0f, 0x78, 0xe3, 0x10, 0x10, 0x00, 0x00, // mov rax, with one's bytes in it
+            0xf2, 0x45, 0x0f, 0x78, 0xdc, 0x10, 0x10,                   // insertq xmm11, xmm12, 16, 16
+            0xf2, 0x0f, 0x78, 0xe3, 0x04, 0x10,                         // of four bits
+            0xf2, 0x0f, 0x78, 0xc0, 0x08, 0x18,                         // insertq xmm0, xmm0, 8, 24
+            0xc3,
+            0xf2, 0x0f, 0x78, 0xe3, 0x10, 0x10,                         // in no function
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        ];
+        let at = 0x1_4000_1000usize;
+        let found = find_inserts(&code, at, |a| (a < at + 32).then_some((at + 2, at + 32)));
+        let insert = |dst, src, bytes, first| Insert {
+            dst,
+            src,
+            bytes,
+            first,
+        };
+        assert_eq!(
+            found,
+            vec![(12, 7, insert(11, 12, 2, 2)), (25, 6, insert(0, 0, 1, 3))]
+        );
     }
 }
