@@ -898,17 +898,30 @@ impl Pipelines {
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, Instant, usize)> = there
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| Some((m.last.load(Ordering::Relaxed), m.there()?.born, i)))
-            .filter(|(last, ..)| *last <= until)
-            .collect();
+        // VODKA Continued, 2026-12-31. Release temporary lists before returning the surviving states.
+        let mut idle: Vec<(u32, Instant, usize)> = Vec::new();
+        for (i, m) in there.iter().enumerate() {
+            let last = m.last.load(Ordering::Relaxed);
+            let Some(state) = m.there() else { continue };
+            if last <= until {
+                if idle.len() == idle.capacity() && idle.len() > there.len() / 2 {
+                    idle.reserve_exact(there.len() - idle.len());
+                }
+                idle.push((last, state.born, i));
+            }
+        }
         idle.sort_unstable_by(|a, b| sooner((a.0, a.1), (b.0, b.1)));
-        let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(.., i)| Some((i, there[i].take(until)?))).unzip();
+        let (mut went, states): (Vec<usize>, Vec<_>) = idle.into_iter().take(over).filter_map(|(.., i)| Some((i, there[i].take(until)?))).unzip();
         went.sort_unstable();
-        went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
-        lock(&s.there).append(&mut there);
+        went.into_iter().rev().for_each(|i| drop(there.swap_remove(i)));
+        {
+            let mut current = lock(&s.there);
+            if current.capacity() == 0 && there.capacity() == there.len() {
+                *current = there;
+            } else {
+                current.append(&mut there);
+            }
+        }
         if !states.is_empty() {
             s.gone.fetch_add(states.len() as u64, Ordering::AcqRel);
             lock(&s.going).push_back((Instant::now(), states));
