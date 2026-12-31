@@ -17,9 +17,9 @@ Nearly all of the work written by hand is that of **recompdev/Tequila** (`shader
 
 ## How they are built
 
-`crates/hustler-pc/build.rs` compiles all 18 from the sources in this folder with the build's own dxc, like the renderer's other helper shaders. No finished
-program of theirs is kept in the repository, and none is made from the pack. `2dc364df5d3278b8` is `shaders/replace/2dc364df5d3278b8.compute.hlsl` of this repository with the
-registers of the pack.
+`crates/hustler-pc/build.rs` compiles all 21 from the sources in this folder with the build's own dxc, like the renderer's other helper shaders. No finished
+program of theirs is kept in the repository, and none is made from the pack. `191ecaed66eea3b1`, `2dc364df5d3278b8`, `b8f3f7979d6bbc50`, and `eae3498e6553afa8` are ports of `shaders/replace/<hash>.compute.hlsl` of this repository with the
+registers of the pack (`191ecaed66eea3b1` and `b8f3f7979d6bbc50` keep the console's 8-bit tile packing used by the pack).
 
 `LARP_PC_RENDER_SWAP=<folder>` tries a changed one without a build. When the translator binds a program otherwise, its registers have to be compared again and its
 mark in `by_hand.rs` renewed (`they_all_fit_the_pack` says which).
@@ -69,3 +69,11 @@ Left out because the results differ and the reason is not known: `a53a7977` (-35
 In the title, 1.1.4 beta 2 with VIrage, 1440p, FSR Quality, no frame generation, an earlier set of 24 took downtown from 21.41 to 19.72 ms and the Port Gellhorn road
 from 19.17 to 17.95 ms. Six of those are no longer here, and the 18 have not been timed in the title by themselves. More than half of the gain came from
 `39f0e9aeb156a61c`, which is here.
+
+On an NVIDIA RTX 5070 (Windows 11, 1.1.6-beta.1 pack, 2560x1440 internal render resolution via 3840x2160) across two scenes (downtown and night fog), `191ecaed66eea3b1`, `b8f3f7979d6bbc50`, and `eae3498e6553afa8` are all bit-for-bit identical to the pack (`0` differing words, zero D3D12 debug complaints):
+
+| program | what it does | downtown (pack -> here) | night fog (pack -> here) | apart |
+| --- | --- | --- | --- | --- |
+| `191ecaed66eea3b1` | tiled shadow cascades + contact shadows | 0.499 -> 0.150 ms (-70.0 %) | 1.341 -> 0.339 ms (-74.7 %) | none (bit-identical) |
+| `b8f3f7979d6bbc50` | writes 16x16 raster tile classification lists | 0.134 -> 0.005 ms (-96.5 %) | 0.134 -> 0.005 ms (-96.5 %) | none (bit-identical) |
+| `eae3498e6553afa8` | counts 16x16 raster tile classification bins | 0.133 -> 0.002 ms (-98.6 %) | 0.133 -> 0.002 ms (-98.5 %) | none (bit-identical) |
