@@ -965,13 +965,16 @@ impl<T> Recorded<T> {
                 None if self.current.is_none() && self.pending.len() == 1 && value.is_some() => {
                     return Ok(value.as_ref());
                 }
-                None if value.is_none() && std::env::var_os("LARP_RAW_SKIP_PENDING").is_some() => continue,
                 None => {
                     return Err("An indirect reflection producer is still pending.");
                 }
             }
         }
         Ok(self.current.as_ref())
+    }
+
+    fn being_taken(&self) -> bool {
+        self.pending.iter().any(|(ticket, value)| value.is_none() && ticket.ran().is_none())
     }
 
     #[track_caller]
@@ -1068,13 +1071,16 @@ impl State {
         }
     }
 
-    fn with_rays<T>(&self, key: Frame, size: Size, use_rays: impl FnOnce(&mut Recorded<Produced<Rays>>) -> Result<T>) -> Result<Option<T>> {
+    fn with_rays<T>(&self, key: Frame, size: Size, leave_taken: bool, use_rays: impl FnOnce(&mut Recorded<Produced<Rays>>) -> Result<T>) -> Result<Option<T>> {
         let mut frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
         for age in 0..=1 {
             let Some(sequence) = key.present.checked_sub(age) else { break };
             if let Some((_, _, view)) = frames.iter_mut().find(|(f, s, _)| {
                 f.present == sequence && key.accepts(*f) && *s == size
             }) && {
+                if leave_taken && view.rays.being_taken() {
+                    return Ok(None);
+                }
                 view.rays.get()?.is_some()
             } {
                 return use_rays(&mut view.rays).map(Some);
@@ -1085,14 +1091,14 @@ impl State {
 
     #[track_caller]
     pub fn take_rays(&self, key: Frame, size: Size, condition: Option<&Arc<Ticket>>) -> Result<Option<Produced<Rays>>> {
-        self.with_rays(key, size, |rays| rays.take(condition)).map(Option::flatten)
+        self.with_rays(key, size, false, |rays| rays.take(condition)).map(Option::flatten)
     }
 
     pub fn cull(
         &self, key: Frame, size: Size, list: &Arc<Ticket>, compute: bool,
         source: Option<Surface>, freeze: impl FnOnce(Surface) -> Option<Frozen>,
     ) -> Result<()> {
-        self.with_rays(key, size, |rays| {
+        self.with_rays(key, size, true, |rays| {
             let Some(original) = rays.get()? else { return Ok(()) };
             let source = source.ok_or("The culled ray output is missing.")?;
             if !source.same(&original.data.source) {

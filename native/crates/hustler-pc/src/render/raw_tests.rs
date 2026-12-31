@@ -347,6 +347,19 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
         let warnings = gpu.complaints();
         assert!(warnings.is_empty(), "{}", warnings.join(" | "));
     }
+    let state = raw::State::default();
+    let key = Frame::now(2);
+    let taken = Arc::new(dlss::raw::Ticket::default());
+    let list = Arc::new(dlss::raw::Ticket::default());
+    state.note(key, size, |seen| {
+        seen.rays.set(None, Some(Produced { ticket: list.clone(), data: raw::Rays { source: scene_depth.clone(), culled: None } }));
+    });
+    assert!(state.take_rays(key, size, Some(&taken)).unwrap().is_some());
+    state.cull(key, size, &list, false, Some(scene_depth.clone()), |_| panic!("taken rays are not culled again")).unwrap();
+    assert!(state.take_rays(key, size, None).is_err());
+    taken.finish_predicate(false);
+    assert!(state.take_rays(key, size, None).unwrap().is_some());
+
     let mut refused = None;
     let flight = dlss::raw::Flight::default();
     gpu.run(|list| {
