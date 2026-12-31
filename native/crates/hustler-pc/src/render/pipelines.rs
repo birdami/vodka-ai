@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Size pipeline keys for compute, empty and long input layouts.
 // VODKA Continued, 2026-12-28. Notify the adaptive cache worker of uncached builds, pressure and long waits.
 // VODKA Continued, 2026-12-28. Adapt skuzadev's background worker limits and feedback (3b8f25be, 47fa12ac).
 // VODKA Continued, 2026-12-28. Sample successful cache loads and new builds for skuzadev's progress card (9ae1b881).
@@ -1572,7 +1573,15 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
 /// Everything a pipeline is made of, in bytes: the same bytes are the same pipeline. The structures are taken apart without a rest, so
 /// that a field added to one of them is missed here by the compiler and not by the game.
 pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1024);
+    // Four tagged hashes and a quad byte, then 123 fixed words for graphics.
+    // Keep the single pass for ordinary layouts. Thirteen nine-byte names already cross 1 KiB.
+    let capacity = match &p.graphics {
+        None => 37,
+        Some(g) if g.inputs.is_empty() => 529,
+        Some(g) if g.inputs.len() <= 12 => 1024,
+        Some(g) => 529 + g.inputs.iter().map(|i| 28 + i.name.len().next_multiple_of(4)).sum::<usize>(),
+    };
+    let mut out = Vec::with_capacity(capacity);
     let Pipeline { compute, mesh, vertex, pixel, graphics } = p;
     out.push(u8::from(quad));
     for program in [compute, mesh, vertex, pixel] {
@@ -1811,6 +1820,28 @@ pub(crate) mod tests {
         let integer = DXGI_FORMAT_R32_UINT;
         assert_eq!(enabled(&blend(&each, &drawing_to(&[integer]))), [false, true, true, true, true, true, true, true]);
         assert_eq!(enabled(&blend(&each, &drawing_to(&[integer; 8]))), [false; 8]);
+    }
+
+    #[test]
+    fn key_capacity_tracks_small_and_long_descriptions() {
+        let compute = Pipeline { compute: Some(1), mesh: None, vertex: None, pixel: None, graphics: None };
+        let mut p = described(1, Some(2), Graphics { inputs: Vec::new(), ..state() });
+        let check = |p: &Pipeline, bytes, capacity| {
+            for quad in [false, true] {
+                let encoded = key(p, quad);
+                assert_eq!(encoded.len(), bytes);
+                assert_eq!(encoded.capacity(), capacity);
+            }
+        };
+        check(&compute, 37, 37);
+        check(&p, 529, 529);
+        let input = Input { name: b"POSITION\0".to_vec(), index: 0, format: DXGI_FORMAT_R32G32_FLOAT, slot: 0, offset: 0, per_instance: false, step: 0 };
+        p.graphics.as_mut().unwrap().inputs = vec![input.clone(); 12];
+        check(&p, 1009, 1024);
+        p.graphics.as_mut().unwrap().inputs.push(input);
+        check(&p, 1049, 1049);
+        p.graphics.as_mut().unwrap().inputs[0].name = b"TEX\0".to_vec();
+        check(&p, 1041, 1041);
     }
 
     /// Whatever is changed in a description, another pipeline comes of it.
