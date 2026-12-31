@@ -942,8 +942,9 @@ pub(crate) struct Recorder {
     copies: CopiedRuns,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
-    /// The frame in which the piece and the block of the ring were taken.
+    /// Engine frame for table contents, counted frame for descriptor retirement.
     frame: u64,
+    ring_frame: u64,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
     beside: Map<(u64, u32), (u64, u64)>,
     /// Queries that have begun in this list.
@@ -1017,6 +1018,7 @@ impl Recorder {
             copies: CopiedRuns::default(),
             went: 0,
             frame: 0,
+            ring_frame: 0,
             beside: Map::default(),
             asking: Vec::new(),
             piece: (0, PIECE),
@@ -1143,12 +1145,14 @@ impl Recorder {
         self.om_targets = None;
         self.runs.clear();
         self.beside.clear();
-        // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
-        // view was then.)
-        let frame = r.ends.all();
-        if self.frame != frame {
-            (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
+        // Runs can change every engine frame. The ring only advances when older lists are through.
+        let (frame, ring_frame) = (r.ends.all(), r.views.now());
+        if self.frame != frame || self.ring_frame != ring_frame {
+            (self.frame, self.piece.1) = (frame, PIECE);
             self.copies.clear();
+        }
+        if self.ring_frame != ring_frame {
+            (self.ring_frame, self.ring.1) = (ring_frame, BLOCK);
         }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
             self.copies.clear();
@@ -2454,7 +2458,7 @@ impl Recorder {
 
     /// A file upload may replace the original slot before this list executes.
     fn recorded_slot(&mut self, slot: u32) -> u32 {
-        self.shared().views.file_slot(slot, self.frame, || self.ring_slots(1))
+        self.shared().views.file_slot(slot, self.ring_frame, || self.ring_slots(1))
     }
 
     /// Room in the tables' buffer: its place there and where to write.
