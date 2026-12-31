@@ -59,6 +59,7 @@ pub(super) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) enum Order {
     /// Run a list of ours.
     Run(Open),
+    Late(Open, Record),
     /// Go on when the word there is at least so much.
     Wait { address: u64, value: u64 },
     /// Write it when all before is done. Others may wait for it.
@@ -66,6 +67,8 @@ pub(crate) enum Order {
     /// The same for a word nobody waits for: it may be late.
     Note { address: u64, value: u32 },
 }
+
+pub(crate) type Record = Box<dyn FnOnce(&ID3D12GraphicsCommandList7) + Send>;
 
 /// The most a thread sleeps on a word before it looks again by itself (milliseconds): should nobody wake it, that costs a moment and not the game.
 const ASLEEP: u32 = 25;
@@ -346,7 +349,19 @@ impl Submission {
         let card = &self.cards[which];
         let mut g = lock(&card.going);
         for order in orders {
+            let order = match order {
+                Order::Late(open, record) => {
+                    record(&open.list);
+                    if unsafe { open.list.Close() }.is_err() {
+                        self.lost(open, &self.counts.wrong);
+                        continue;
+                    }
+                    Order::Run(open)
+                }
+                order => order,
+            };
             match order {
+                Order::Late(..) => unreachable!(),
                 Order::Run(mut open) => {
                     let (assets, raw) = match open.assets.take() {
                         Some(Assets::Raw(work, bench)) => (bench.map(Assets::Bench), Some(work)),
@@ -665,8 +680,13 @@ impl Submission {
     /// What the engine's list had in it when it began anew.
     pub(crate) fn forgotten(&self, orders: Vec<Order>) {
         for order in orders {
-            if let Order::Run(open) = order {
-                self.lost(open, &self.counts.stale);
+            match order {
+                Order::Run(open) => self.lost(open, &self.counts.stale),
+                Order::Late(open, _) => {
+                    let _ = unsafe { open.list.Close() };
+                    self.lost(open, &self.counts.stale);
+                }
+                _ => {}
             }
         }
     }

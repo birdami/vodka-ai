@@ -69,6 +69,34 @@ impl Bench {
         Order::Run(o)
     }
 
+    fn copy_from_later(&self, from: Arc<AtomicU64>, to: u64) -> Order {
+        let open = self.s.open(false).unwrap();
+        let places = self.places.clone();
+        let between = own_buffer(&self.gpu.device, 256).unwrap();
+        Order::Late(open, Box::new(move |list| {
+            let from = from.load(Relaxed);
+            let all = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            }];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+            }];
+            unsafe {
+                list.Barrier(&group);
+                list.CopyBufferRegion(&between, 0, &places, 4 * from, 4);
+                list.Barrier(&group);
+                list.CopyBufferRegion(&places, 4 * to, &between, 0, 4);
+                list.Barrier(&group);
+            }
+            std::mem::forget(between);
+        }))
+    }
+
     /// Until `f` says so, with what the thread that follows the queues does.
     fn until(&self, what: &str, f: impl Fn() -> bool) {
         let began = Instant::now();
@@ -598,5 +626,21 @@ fn satisfied_wait_coalesces_batches_and_by_card_write_uses_event_wake() {
         assert!(wait_done.elapsed() < Duration::from_secs(5), "batch 2 did not land");
         std::thread::sleep(Duration::from_micros(200));
     }
+    b.quiet();
+}
+
+#[test]
+fn a_late_list_is_recorded_when_it_is_sent_and_runs_in_its_place() {
+    let _card = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    b.put(&[7, 0, 0, 0]);
+    let from = Arc::new(AtomicU64::new(0));
+    let late = b.copy_from_later(from.clone(), 2);
+    let first = b.copy(false, 0, 1);
+    from.store(1, Relaxed);
+    b.s.go(0, vec![first, late]);
+    b.s.sent(0);
+    b.until("the late list ran", || b.has(4)[2] == 7);
+    assert_eq!(b.has(4), [7, 7, 7, 0]);
     b.quiet();
 }
