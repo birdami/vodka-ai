@@ -161,22 +161,27 @@ impl Read<'_> {
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
         let whole = self.whole();
         // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part.
-        let mut cut: Option<(u32, Layout)> = None;
+        let mut cut = None;
+        let mut current = None;
         let mut lay = |&(level, slice): &(u32, u32), &(at, r): &(u64, Rows)| -> Result<(), String> {
             let own = level - self.shift;
             let (layout, slice) = if whole {
                 (self.image, slice)
             } else {
-                if cut.as_ref().is_none_or(|(of, _)| *of != slice) {
+                // VODKA Continued, 2026-12-31. Reuse the mip list and rewrite every offset for the new slice.
+                let l = cut.get_or_insert_with(|| {
                     let mut l = self.image.clone();
                     (l.slices, l.slice_size, l.size) = (1, self.bytes.len() as u64, self.bytes.len() as u64);
+                    l
+                });
+                if current != Some(slice) {
                     for (n, m) in l.mips.iter_mut().enumerate() {
                         let here = pieces.contains(&(n as u32 + self.shift, slice));
                         m.offset = if here { place(self.image, n as u32, slice).0 - self.offset } else { 0 };
                     }
-                    cut = Some((slice, l));
+                    current = Some(slice);
                 }
-                (&cut.as_ref().expect("just made").1, 0)
+                (&*l, 0)
             };
             let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
             layout.detile(self.bytes, own, slice, to, r.pitch as usize, r.pitch as usize * r.rows as usize).map_err(|e| format!("{e:?}"))
@@ -278,6 +283,20 @@ pub(in super::super) mod tests {
         // Of a volume a part is nothing.
         let v = layout(&described(4, 128, 128, 32, 8, 28)).expect("a volume's layout");
         assert_eq!(Read { bytes: &[0; 65536], offset: 0, image: &v, shift: 0 }.pieces((0, 8)), (vec![], true));
+    }
+
+    #[test]
+    fn a_partial_read_rebases_each_level_when_the_slice_changes() {
+        let l = layout(&described(3, 512, 512, 4, 10, 98)).unwrap();
+        let (tiled, painted) = painted(&l, 31);
+        let (from, _) = place(&l, 1, 1);
+        let (_, to) = place(&l, 1, 3);
+        let read = Read { bytes: &tiled[from as usize..to as usize], offset: from, image: &l, shift: 0 };
+        let (pieces, _) = read.pieces((0, 3));
+        assert_eq!(pieces, [(0, 1), (0, 2), (1, 1), (1, 2), (1, 3), (2, 2), (2, 3)]);
+        for (p, got) in pieces.iter().zip(laid(&read, &pieces, 256)) {
+            assert_eq!(got, painted[p], "{p:?}");
+        }
     }
 
     #[test]
