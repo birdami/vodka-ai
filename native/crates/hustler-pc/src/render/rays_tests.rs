@@ -22,6 +22,16 @@ fn rays() -> Option<(Gpu, Rays)> {
     Some((gpu, rays))
 }
 
+impl Rays {
+    fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
+        let prepared = self.prepare(address, target, built.top, beside)?;
+        let mut recording = self.recording();
+        assert!(recording.current(address, &prepared));
+        recording.publish(address, built);
+        Some(prepared.place())
+    }
+}
+
 #[test]
 fn packed_sources_distinguish_reused_file_records() {
     let live = FileOwner { record: 22, source: 200 };
@@ -103,6 +113,51 @@ fn only_geometry_can_be_an_instance() {
             assert_eq!(instances.instance_place(place), NOWHERE);
         }
     }
+}
+
+#[test]
+fn preparing_a_build_does_not_publish_it() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let address = r.take_stretch(4096).unwrap();
+    let top = Built { flags: FAST_TRACE, sum: 1, small: false, top: true };
+    assert!(r.piece(address, 4096));
+    let target = r.at_for(address, None).unwrap();
+    let pending = r.prepare(address, &target, true, 256).unwrap();
+    assert_eq!(r.shown(address), r.nothing, "before the recorder drains its batch");
+    assert!(r.piece(address, 4096));
+    assert!(!r.recording().current(address, &pending));
+    assert_eq!(r.at(address), Some((4096, None)));
+
+    let at = || r.at_for(address, None).unwrap();
+    let before = r.generation();
+    r.built(address, &at(), top, 256).unwrap();
+    assert_ne!(before, r.generation());
+    assert_eq!(r.shown(address), address);
+    let before = r.generation();
+    let pending = r.prepare(address, &at(), false, 256).unwrap();
+    assert_ne!(before, r.generation());
+    assert_eq!(r.shown(address), r.nothing, "the address no longer names a top level");
+    assert!(r.recording().current(address, &pending));
+}
+
+#[test]
+fn a_pending_update_cannot_follow_a_rebuild_or_compaction() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let at = |addr| r.at_for(addr, None).unwrap();
+    let initial = Built { flags: ALLOW_UPDATE | ALLOW_COMPACTION, sum: 1, small: false, top: false };
+    r.built(a, &at(a), initial, 256).unwrap();
+    let update = r.prepare(a, &at(a), false, 256).unwrap();
+    r.built(a, &at(a), Built { flags: ALLOW_COMPACTION, ..initial }, 256).unwrap();
+    assert!(!r.recording().current(a, &update));
+    assert!(r.prepare(a, &update, false, 256).is_none());
+
+    let pending = r.prepare(a, &at(a), false, 256).unwrap();
+    assert_eq!(r.compact(a, &at(a), b, &at(b), &mut None, || {}), Compaction::Copied);
+    assert_eq!(at(b).beside, pending.beside);
+    assert!(!r.recording().current(a, &pending));
 }
 
 #[test]

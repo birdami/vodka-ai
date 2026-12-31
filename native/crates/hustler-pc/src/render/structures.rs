@@ -79,6 +79,7 @@ struct Job {
 
 /// One of our programs, with what it reads and writes.
 struct Run {
+    build: u64,
     step: Step,
     words: Vec<u32>,
     from: [u64; 2],
@@ -99,6 +100,8 @@ struct Batch {
 
 struct Build {
     to: u64,
+    target: rays::Taken,
+    built: Built,
     of: Inputs,
     again: bool,
     /// Instances, where they are on the card.
@@ -110,10 +113,33 @@ struct Build {
 }
 
 impl Batch {
+    /// A discarded build must not write a table that compaction has moved to another structure.
+    fn retain(&mut self, mut current: impl FnMut(&Build) -> bool) {
+        for stale in self.builds.extract_if(.., |b| !current(b)) {
+            self.unpacking.retain(|r| r.build != stale.to);
+            self.beside.retain(|r| r.build != stale.to);
+        }
+    }
+
     /// Instances can reference any bottom-level structure. Finish the
     /// preceding level before reading it or rebuilding what it reads.
     fn conflicts(&self, to: u64, top: bool) -> bool {
         self.builds.first().is_some_and(|b| (b.of.kind == TOP) != top) || self.builds.iter().any(|b| b.to == to)
+    }
+}
+
+#[cfg(test)]
+fn test_build(to: u64, top: bool) -> Build {
+    Build {
+        to,
+        target: rays::Taken::default(),
+        built: Built { top, flags: 0, sum: 0, small: false },
+        of: Inputs::new(if top { TOP } else { 1 }, 0, 1, 0),
+        again: false,
+        instances: 0,
+        geometries: Vec::new(),
+        notes: 0,
+        size: None,
     }
 }
 
@@ -150,19 +176,26 @@ fn dependent_levels_need_separate_batches() {
     for top in [false, true] {
         let mut batch = Batch::default();
         assert!(!batch.conflicts(256, top));
-        batch.builds.push(Build {
-            to: 256,
-            of: Inputs::new(if top { TOP } else { 1 }, 0, 1, 0),
-            again: false,
-            instances: 0,
-            geometries: Vec::new(),
-            notes: 0,
-            size: None,
-        });
+        batch.builds.push(test_build(256, top));
         assert!(batch.conflicts(256, top));
         assert!(!batch.conflicts(512, top));
         assert!(batch.conflicts(512, !top));
     }
+}
+
+#[test]
+fn a_replaced_build_drops_only_its_own_dispatches() {
+    let mut batch = Batch::default();
+    for build in [256, 512] {
+        let run = |step| Run { build, step, words: vec![], from: [0; 2], to: 0, beside: 0, groups: 1 };
+        batch.builds.push(test_build(build, false));
+        batch.unpacking.extend([run(Step::Triangles), run(Step::Corners)]);
+        batch.beside.push(run(Step::Positions));
+    }
+    batch.retain(|b| b.to == 512);
+    assert_eq!((batch.builds.len(), batch.builds[0].to), (1, 512));
+    assert_eq!((batch.unpacking.len(), batch.beside.len()), (2, 1));
+    assert!(batch.unpacking.iter().chain(&batch.beside).all(|r| r.build == 512));
 }
 
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
@@ -300,6 +333,10 @@ impl Recorder {
             let r = self.shared();
             let mut batch = Batch::default();
             for job in jobs {
+                // An update in this batch can depend on the previous build at the same address.
+                if batch.conflicts(job.to, job.of.kind == TOP) {
+                    self.finish(&mut batch);
+                }
                 let Some(target) = r.rays.at_for(job.to, job.file) else {
                     r.rays.missing(job.to, job.file, job.of.kind == TOP, job.again);
                     r.why("a structure without memory of ours");
@@ -420,16 +457,17 @@ impl Recorder {
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
-        unsafe { self.make_room(batch, needs, job.to, top) }?;
-        let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
+        unsafe { self.make_room(batch, needs) }?;
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, top, small: again && before.is_some_and(|b| b.small) };
-        let Some(place) = all.built(job.to, target, is, kept) else {
+        let Some(target) = all.prepare(job.to, target, top, kept) else {
             // This job is obsolete. An error would ask the caller to retry the same allocation with empty geometry.
             r.why("a ray destination changed during its build");
             return Ok(());
         };
+        let place = target.place();
+        let mut build = Build { to: job.to, target, built: is, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -439,7 +477,7 @@ impl Recorder {
                 let (from, at) = split(numbers_at);
                 let end = self.end_of(g.numbers_at(), at);
                 let words = vec![g.triangles(), at, end, g.counts().1, u32::from(g.turned())];
-                batch.unpacking.push(Run { step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
+                batch.unpacking.push(Run { build: job.to, step: Step::Triangles, words, from: [from; 2], to, beside: 0, groups: g.triangles().div_ceil(THREADS * TRIANGLES_A_THREAD) });
                 numbers_at = to;
             } else if g.turned() {
                 r.why("a geometry whose triangles are turned and not packed");
@@ -449,7 +487,7 @@ impl Recorder {
                 let (from, at) = split(corners_at - SMALL_HEAD);
                 let end = self.end_of(g.corners_at() - SMALL_HEAD, at);
                 let words = vec![g.counts().1, at, end, g.stride() as u32, 0];
-                batch.unpacking.push(Run { step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
+                batch.unpacking.push(Run { build: job.to, step: Step::Corners, words, from: [from; 2], to, beside: 0, groups: g.counts().1.div_ceil(THREADS) });
                 corners_at = to;
             }
             // (Rows of four floats, in the record itself.)
@@ -476,7 +514,7 @@ impl Recorder {
                 words.extend([g.number_bytes(), numbers_from, place, triangles]);
                 let of_nothing = r.nothing.va;
                 let from = [if from == 0 { of_nothing } else { from }, if others == 0 { of_nothing } else { others }];
-                batch.beside.push(Run { step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
+                batch.beside.push(Run { build: job.to, step: Step::Positions, words, from, to: all.pool(), beside: 0, groups: here.div_ceil(THREADS).max(1) });
             }
             first += g.triangles();
         }
@@ -486,7 +524,7 @@ impl Recorder {
             let words = vec![job.of.count, at, place, low, high, entries];
             let beside = self.bench(descriptions);
             build.instances = beside;
-            batch.unpacking.push(Run { step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
+            batch.unpacking.push(Run { build: job.to, step: Step::Instances, words, from: [from, table], to: all.pool(), beside, groups: job.of.count.div_ceil(THREADS) });
         }
         build.notes = self.bench(notes);
         if job.size_to != 0 {
@@ -543,10 +581,9 @@ impl Recorder {
         (space.room(space.title_address(address)) + u64::from(at)).min(0xffff_fff0) as u32 & !3
     }
 
-    /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
-    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64, top: bool) -> Result<(), String> {
-        let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
-        if full || batch.conflicts(to, top) {
+    /// Sees to it that the bench has room for a build.
+    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64) -> Result<(), String> {
+        if self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes) {
             // SAFETY: the caller's.
             unsafe { self.finish(batch) };
         }
@@ -563,7 +600,7 @@ impl Recorder {
 
     /// Records everything of a batch.
     unsafe fn finish(&mut self, batch: &mut Batch) {
-        let batch = std::mem::take(batch);
+        let mut batch = std::mem::take(batch);
         if let Some(b) = &mut self.bench {
             b.recorded |= !batch.builds.is_empty();
             b.used = 0;
@@ -594,6 +631,9 @@ impl Recorder {
                     list.Dispatch(step.groups, 1, 1);
                 }
             };
+            let mut recording = r.rays.recording();
+            let prepared = batch.builds.len();
+            batch.retain(|b| recording.current(b.to, &b.target));
             if !batch.unpacking.is_empty() || !batch.beside.is_empty() {
                 list.SetComputeRootSignature(&r.rays.signature);
                 self.state = 0;
@@ -620,6 +660,11 @@ impl Recorder {
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
                 list.BuildRaytracingAccelerationStructure(&desc, size.as_ref().map(std::slice::from_ref));
+                recording.publish(b.to, b.built);
+            }
+            drop(recording);
+            if batch.builds.len() != prepared {
+                r.why("a ray destination changed during its build");
             }
             rays::barrier(&list);
             // The engine's processor reads the sizes some frames from now. Until then they say nothing.

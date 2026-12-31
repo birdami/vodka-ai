@@ -295,7 +295,7 @@ impl Built {
 }
 
 /// A file entry carries its record between tables. The unpack call can also identify a copy by its packed source.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FileOwner {
     pub record: usize,
     pub source: u64,
@@ -309,7 +309,7 @@ impl FileOwner {
 }
 
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Taken {
     /// The same address can be dealt out again while another context prepares its build.
     generation: u64,
@@ -328,6 +328,33 @@ pub(super) enum Compaction {
     Copied,
     Changed,
     NotAllowed,
+}
+
+impl Taken {
+    pub(super) fn place(&self) -> u32 {
+        self.beside.map_or(NOWHERE, |(place, _)| place as u32)
+    }
+}
+
+/// Keep the batch's destinations stable from its first table write through its last build.
+pub(super) struct Recording<'a> {
+    rays: &'a Rays,
+    taken: RwLockWriteGuard<'a, Map<u64, Taken>>,
+}
+
+impl Recording<'_> {
+    pub(super) fn current(&self, address: u64, target: &Taken) -> bool {
+        self.taken.get(&address.wrapping_sub(self.rays.structures.va)) == Some(target)
+    }
+
+    pub(super) fn publish(&mut self, address: u64, built: Built) {
+        let at = address - self.rays.structures.va;
+        let t = self.taken.get_mut(&at).expect("validated under the same lock");
+        t.built = Some(built);
+        self.rays.place_table().put((at / ALIGN) as u32, built.instance_place(t.beside.map(|(place, _)| place as u32)));
+        self.rays.generation.fetch_add(1, Release);
+        self.rays.notes("built", at, built.flags.into());
+    }
 }
 
 /// Recent file registrations and releases, including the addresses before the entry was rewritten.
@@ -933,29 +960,34 @@ impl Rays {
         if self.traceable(address) { address } else { self.nothing }
     }
 
-    /// A structure is built at an address from here on. Keep room for more instances on the next top-level build.
-    /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    /// `None` if the allocation changed during preparation. Never publish the old build into its replacement.
-    pub(super) fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
+    /// Reserve the triangle or instance table without advertising a build that is still in the recorder's batch.
+    pub(super) fn prepare(&self, address: u64, target: &Taken, top: bool, beside: u64) -> Option<Taken> {
         let at = address.wrapping_sub(self.structures.va);
         let mut taken = self.taken_write();
         let now = self.frame.load(Relaxed);
-        let t = taken.get_mut(&at).filter(|t| t.generation == target.generation)?;
-        self.notes("built", at, built.flags.into());
+        let t = taken.get_mut(&at).filter(|t| *t == target)?;
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
             self.pool.leave(place, bytes, now);
             t.beside = None;
         }
         if t.beside.is_none() && beside != 0 {
-            let bytes = if built.top { beside + beside / 4 } else { beside };
+            let bytes = if top { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
-        t.built = Some(built);
-        let place = t.beside.map(|(place, _)| place as u32);
-        self.place_table().put((at / ALIGN) as u32, built.instance_place(place));
-        self.generation.fetch_add(1, Release);
-        Some(place.unwrap_or(NOWHERE))
+        // A compatible rebuild can keep using the previous structure until the new command is recorded.
+        if t.built.is_some_and(|old| old.top != top || target.beside != t.beside) {
+            t.built = None;
+            self.place_table().put((at / ALIGN) as u32, NOWHERE);
+        }
+        if t.built != target.built || t.beside != target.beside {
+            self.generation.fetch_add(1, Release);
+        }
+        Some(*t)
+    }
+
+    pub(super) fn recording(&self) -> Recording<'_> {
+        Recording { rays: self, taken: self.taken_write() }
     }
 
     /// Record the copy and transfer its triangle data under one lock. Once recorded, a stale copy cannot be cancelled.
