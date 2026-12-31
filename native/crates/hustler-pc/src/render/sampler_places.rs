@@ -334,10 +334,34 @@ fn read(device: &ID3D12Device, queue: &ID3D12CommandQueue, signature: &ID3D12Roo
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HoldError {
+    Mismatch(String),
+    Other(String),
+}
+
+impl std::fmt::Display for HoldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Mismatch(msg) | Self::Other(msg) => msg,
+        })
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = path.with_extension(format!("bin.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
+}
+
 /// Whether what was compiled in the runs before reads through the right samplers in this one: the program in `folder` says so. When
 /// `cache_empty` is true, any stale `places.bin` is skipped and a fresh probe is compiled and written for the current epoch.
 /// An error: nothing that is kept there may be used now.
-pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &Path, cache_empty: bool) -> Result<(), String> {
+pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &Path, cache_empty: bool) -> Result<(), HoldError> {
     let path = folder.join(FILE);
     let kept = std::fs::read(&path).unwrap_or_default();
     let parsed = kept.split_first_chunk().map(|(number, blob)| (u32::from_le_bytes(*number), blob)).filter(|(_, blob)| !blob.is_empty());
@@ -355,18 +379,19 @@ pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &P
         None => {
             // (A number of its own: the driver finds this in none of its own files, unless it was compiled with these very places.)
             let number = std::time::UNIX_EPOCH.elapsed().map_or(1, |t| (t.as_nanos() / 100) as u32);
-            let (signature, state) = probe(device, number, &[])?;
+            let (signature, state) = probe(device, number, &[]).map_err(HoldError::Other)?;
             // SAFETY: a plain query, read within its size.
             let blob = unsafe {
-                let blob = state.GetCachedBlob().map_err(err("what was compiled"))?;
+                let blob = state.GetCachedBlob().map_err(err("what was compiled")).map_err(HoldError::Other)?;
                 std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
             };
             (signature, state, Some([&number.to_le_bytes()[..], &blob].concat()))
         }
     };
-    check_reads(read(device, queue, &signature, &state)?, new)?;
+    let reads = read(device, queue, &signature, &state).map_err(HoldError::Other)?;
+    check_reads(reads, new).map_err(HoldError::Mismatch)?;
     if let Some(bytes) = to_write {
-        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        write_atomic(&path, &bytes).map_err(HoldError::Other)?;
     }
     Ok(())
 }
@@ -600,5 +625,21 @@ mod tests {
         assert!(run("nonsense").starts_with("Ok"), "refused, and made anew");
         assert!(run("none").starts_with("Ok"), "kept again");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_replaces_places_without_leaving_temp_file() {
+        let folder = std::env::temp_dir().join(format!("hustler-places-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join(FILE);
+        write_atomic(&target, b"first").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        write_atomic(&target, b"second-payload").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
+        let tmp = target.with_extension(format!("bin.tmp.{}", std::process::id()));
+        assert!(!tmp.exists(), "temp file must be removed after rename");
+        assert_eq!(HoldError::Mismatch("bad".into()).to_string(), "bad");
+        assert_eq!(HoldError::Other("io".into()).to_string(), "io");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

@@ -305,27 +305,48 @@ impl Drop for Compiled {
     }
 }
 
-/// Removes compiled-epoch cache artifacts while strictly preserving discovery files
-/// (`drawn.bin`, `created.bin`, `collected.txt`, `programs.bin`).
+/// Removes compiled-epoch cache artifacts in strict order (`pipelines.bin`, `pipelines.list`,
+/// `ready-*.bin`, `finished-*.bin`, and `*.sizes` sidecars **before** `places.bin`) while strictly
+/// preserving discovery files (`drawn.bin`, `created.bin`, `collected.txt`, `programs.bin`).
+/// Deleting `places.bin` last ensures a partial failure never leaves stale blobs paired with a new probe.
 pub(super) fn reset_cache(folder: &Path) -> Result<usize, String> {
+    reset_cache_with(folder, |p| std::fs::remove_file(p))
+}
+
+fn is_compiled_sidecar(name: &str) -> bool {
+    (name.starts_with("ready-") && name.ends_with(".bin"))
+        || (name.starts_with("finished-") && name.ends_with(".bin"))
+        || name.ends_with(".sizes")
+}
+
+fn reset_cache_with(folder: &Path, mut remove: impl FnMut(&Path) -> std::io::Result<()>) -> Result<usize, String> {
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(format!("{}: {e}", folder.display())),
     };
-    let mut removed = 0usize;
+    let mut sidecars = Vec::new();
+    let mut has_places = false;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let compiled_file = matches!(name, "places.bin" | CODE | LIST)
-            || (name.starts_with("ready-") && name.ends_with(".bin"))
-            || (name.starts_with("finished-") && name.ends_with(".bin"));
-        if !compiled_file {
-            continue;
+        if name == "places.bin" {
+            has_places = true;
+        } else if !matches!(name, CODE | LIST) && is_compiled_sidecar(name) {
+            sidecars.push(entry.path());
         }
-        let path = entry.path();
-        match std::fs::remove_file(&path) {
+    }
+    sidecars.sort();
+    // Delete blobs/list first, then sidecars, and `places.bin` strictly last.
+    let mut ordered = vec![folder.join(CODE), folder.join(LIST)];
+    ordered.extend(sidecars);
+    if has_places {
+        ordered.push(folder.join("places.bin"));
+    }
+    let mut removed = 0usize;
+    for path in ordered {
+        match remove(&path) {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -354,11 +375,12 @@ pub(super) mod tests {
         let at = folder("reset-cache");
         std::fs::create_dir_all(&at).unwrap();
         let to_remove = [
-            "places.bin",
             CODE,
             LIST,
             "ready-0123456789abcdef.bin",
             "finished-5b2c7ac7e4c6900b.bin",
+            "amd-01234567.sizes",
+            "places.bin",
         ];
         let to_keep = [
             "drawn.bin",
@@ -369,7 +391,30 @@ pub(super) mod tests {
         for name in to_remove.into_iter().chain(to_keep) {
             std::fs::write(at.join(name), b"data").unwrap();
         }
-        assert_eq!(reset_cache(&at).unwrap(), to_remove.len());
+        // Fail deleting CODE first: `places.bin` must NOT be removed on partial failure.
+        let mut seen = Vec::new();
+        let err = reset_cache_with(&at, |p| {
+            let name = p.file_name().unwrap().to_str().unwrap().to_owned();
+            seen.push(name.clone());
+            if name == CODE {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "busy"))
+            } else {
+                std::fs::remove_file(p)
+            }
+        });
+        assert!(err.is_err());
+        assert_eq!(seen, vec![CODE]);
+        assert!(at.join("places.bin").exists(), "places.bin must stay on partial failure");
+
+        let mut order = Vec::new();
+        let count = reset_cache_with(&at, |p| {
+            order.push(p.file_name().unwrap().to_str().unwrap().to_owned());
+            std::fs::remove_file(p)
+        })
+        .unwrap();
+        assert_eq!(count, to_remove.len());
+        assert_eq!(order.last().map(String::as_str), Some("places.bin"));
+        assert_eq!(&order[..2], &[CODE, LIST]);
         for name in to_remove {
             assert!(!at.join(name).exists(), "{name} should be removed");
         }
