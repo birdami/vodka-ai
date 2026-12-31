@@ -1,4 +1,5 @@
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
+// VODKA Continued, 2026-12-31. Release each decoded pipeline during the readiness check.
 //! Pipelines made before they are drawn with (`docs/PC_RENDER.md`, "Pipelines before play").
 //!
 //! The engine creates every pipeline it has while it starts, some 84,000, and draws with a few thousand of them. Which, it says when it
@@ -46,24 +47,35 @@ struct Said<'a> {
     whole: usize,
 }
 
+/// Visit each pipeline once, and tell each list how many names were known when it was written.
+fn history<'a>(
+    have: &'a [u8],
+    mut draw: impl FnMut(Wanted, &'a [u8]),
+    mut list: impl FnMut(usize, &'a [[u8; 16]]),
+) -> (HashMap<Name, usize>, usize) {
+    let mut known = HashMap::new();
+    let Some(mut rest) = have.strip_prefix(TAG) else { return (known, 0) };
+    // (The last one may have been cut short: it is written again when it is drawn with.)
+    while let Some((words, kind)) = one(rest) {
+        rest = &rest[BEFORE + words.len()..];
+        let n = known.len();
+        if let Some(names) = words.strip_prefix(&NAMES).filter(|_| kind == USED) {
+            list(n, names.as_chunks::<16>().0);
+        } else if let Ok(of) = created::pipeline(words) {
+            let quad = kind != 0;
+            known.entry(name_of(&of, quad)).or_insert_with(|| {
+                draw((of, quad), words);
+                n
+            });
+        }
+    }
+    (known, have.len() - rest.len())
+}
+
 impl<'a> Said<'a> {
     fn of(have: &'a [u8]) -> Said<'a> {
         let mut said = Said::default();
-        let Some(mut rest) = have.strip_prefix(TAG) else { return said };
-        // (The last one may have been cut short: it is written again when it is drawn with.)
-        while let Some((words, kind)) = one(rest) {
-            rest = &rest[BEFORE + words.len()..];
-            if let Some(names) = words.strip_prefix(&NAMES).filter(|_| kind == USED) {
-                said.lists.push((said.met.len(), names.as_chunks::<16>().0));
-            } else if let Ok(of) = created::pipeline(words) {
-                let quad = kind != 0;
-                said.names.entry(name_of(&of, quad)).or_insert_with(|| {
-                    said.met.push(((of, quad), words));
-                    said.met.len() - 1
-                });
-            }
-        }
-        said.whole = have.len() - rest.len();
+        (said.names, said.whole) = history(have, |of, words| said.met.push((of, words)), |n, names| said.lists.push((n, names)));
         said
     }
 
@@ -212,11 +224,26 @@ fn fading<'a>(drawn: impl IntoIterator<Item = &'a Wanted>) -> BTreeSet<Kind> {
     drawn.into_iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect()
 }
 
+/// Readiness only needs the kinds. Release each decoded pipeline before reading the next.
+fn fading_kinds(have: &[u8]) -> BTreeSet<Kind> {
+    let mut kinds = all_fading([]);
+    history(
+        have,
+        |(p, quad), _| {
+            if quad && let Some(k) = kind(&p) {
+                kinds.insert(k);
+            }
+        },
+        |_, _| {},
+    );
+    kinds
+}
+
 /// A name for the kinds that fade ([`all_fading`]), by which [`in_order`] adds forms with the quad mask for all of a kind: another name when
 /// the game faded something of a new kind, and the same one however much else was drawn with. Only reads the list.
 pub(super) fn fading_in(folder: &Path) -> Name {
     let have = std::fs::read(folder.join(FILE)).unwrap_or_default();
-    all_fading(Said::of(&have).met.iter().map(|(of, _)| of)).iter().fold(NAMELESS, |all, (mesh, pixel, targets, depth)| {
+    fading_kinds(&have).iter().fold(NAMELESS, |all, (mesh, pixel, targets, depth)| {
         let words = [i32::from(*mesh), i32::from(*pixel), targets.len() as i32].into_iter().chain(targets.iter().copied()).chain([*depth]);
         name(all, &words.flat_map(i32::to_le_bytes).collect::<Vec<u8>>())
     })
@@ -437,6 +464,22 @@ mod tests {
         assert!(Drawn::open(&at).expect("a list").1.is_empty());
         assert_eq!(std::fs::read(&path).unwrap(), TAG);
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn fading_kinds_match_the_history_at_every_cut() {
+        let mut have = TAG.to_vec();
+        have.extend(record(&pair(1, 2), 0));
+        have.extend(record(&NAMES, USED));
+        have.extend(record(&[0], 1));
+        have.extend(record(&pair(1, 2), 1));
+        have.extend(record(&compute(3), 1));
+        have.extend(record(&pair(1, 2), 1));
+        for end in 0..=have.len() {
+            let prefix = &have[..end];
+            let said = Said::of(prefix);
+            assert_eq!(fading_kinds(prefix), all_fading(said.met.iter().map(|(of, _)| of)), "cut at {end}");
+        }
     }
 
     /// A start that said "nothing is missing" looks again when the game has faded a kind of thing it never had, and only then.
