@@ -18,6 +18,7 @@ const RESTLESS: u32 = 120;
 
 const SHARDS: usize = 64;
 const SMALL_BORROWERS: usize = 8;
+const DEMOTE_BORROWERS: usize = 4;
 
 #[derive(Default)]
 #[repr(align(64))]
@@ -66,11 +67,29 @@ impl Borrowers {
                 if let Some(i) = v.iter().position(|&p| p == place) {
                     v.swap_remove(i);
                 }
-                v.is_empty()
+                match v.len() {
+                    0 => true,
+                    1 => {
+                        *self = Borrowers::One(v[0]);
+                        false
+                    }
+                    _ => false,
+                }
             }
             Borrowers::Many(set) => {
                 set.remove(&place);
-                set.is_empty()
+                match set.len() {
+                    0 => true,
+                    1 => {
+                        *self = Borrowers::One(*set.iter().next().expect("non-empty set"));
+                        false
+                    }
+                    2..=DEMOTE_BORROWERS => {
+                        *self = Borrowers::Small(set.iter().copied().collect());
+                        false
+                    }
+                    _ => false,
+                }
             }
         }
     }
@@ -341,7 +360,53 @@ mod tests {
         assert_eq!(remaining, (2..=64u32).step_by(2).collect::<Vec<_>>());
         assert!(p.borrowers(0).is_empty());
 
-        // Drain a Many set completely via `own` to verify empty-bucket removal.
+        // Drain a Many set completely via `own` to verify demotion (Many -> Small -> One -> empty)
+        // and ensure peak hash-set capacity is released when sparse borrowers remain.
+        let mut demote = Borrowers::One(1);
+        for place in 2..=32u32 {
+            demote.insert(place);
+        }
+        assert!(matches!(demote, Borrowers::Many(_)));
+        // Shrinking down to 5 stays Many (hysteresis above DEMOTE_BORROWERS = 4).
+        for place in 6..=32u32 {
+            assert!(!demote.remove(place));
+        }
+        assert!(matches!(demote, Borrowers::Many(_)));
+        assert_eq!(demote.len(), 5);
+        // Removing 5 crosses into Small (4 elements).
+        assert!(!demote.remove(5));
+        assert!(matches!(demote, Borrowers::Small(_)));
+        assert_eq!(demote.len(), 4);
+        // Removing down to 1 demotes to One; removing the last returns true (empty).
+        for place in 2..=4u32 {
+            assert!(!demote.remove(place));
+        }
+        assert!(matches!(demote, Borrowers::One(1)));
+        assert!(demote.remove(1));
+
+        // 64 lenders with 1 permanent borrower each + 4,096 reused temporary borrowers per lender
+        // must leave all 64 permanent links intact with zero promoted `Many` sets behind.
+        let churn = Places::new(4300);
+        for lender in 0..64u32 {
+            assert!(churn.written(lender, 1000 + u64::from(lender)).is_empty());
+            assert_eq!(churn.borrow(64 + lender, lender, 1000 + u64::from(lender)), Some(true));
+            for temp in 128..4224u32 {
+                assert_eq!(churn.borrow(temp, lender, 1000 + u64::from(lender)), Some(true));
+            }
+            for temp in 128..4224u32 {
+                churn.own(temp);
+            }
+        }
+        let mut live_lenders = 0usize;
+        for shard in &churn.lent {
+            let map = lock(&shard.0);
+            for (&lender, borrowers) in map.iter() {
+                assert!(matches!(borrowers, Borrowers::One(p) if *p == 64 + lender), "sparse lender {lender} should demote back to One");
+                live_lenders += 1;
+            }
+        }
+        assert_eq!(live_lenders, 64);
+
         assert!(p.written(1, 88).is_empty());
         for place in 100..116u32 {
             assert_eq!(p.borrow(place, 1, 88), Some(true));
