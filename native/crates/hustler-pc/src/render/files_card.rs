@@ -589,10 +589,42 @@ struct Room {
 pub(super) struct Upload {
     chunk: Arc<Chunk>,
     parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// Queue charge at the standard pitch, even when a dedicated buffer uses fewer bytes.
     bytes: u64,
     // Title data for F9. The staging reservation above includes alignment
     // and failed pieces and must still be used for queue limits.
     payload: u64,
+}
+
+// VODKA Continued, 2026-12-31. Pack dedicated file uploads without changing queue limits.
+/// Keep the original layout unless both requests stay dedicated and the shorter one saves a 64 KiB unit.
+fn pack_rows(rows: &mut [(u64, Rows)], charge: u64, format: DXGI_FORMAT, supported: bool) -> u64 {
+    if charge <= CHUNK / 2
+        || !supported
+        || !matches!(
+            format,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        )
+    {
+        return charge;
+    }
+    let mut end = 0u64;
+    for (_, r) in rows.iter() {
+        if r.depth != 1 {
+            return charge;
+        }
+        end = end.next_multiple_of(PLACEMENT) + u64::from(r.row.next_multiple_of(64)) * u64::from(r.rows);
+    }
+    if end <= CHUNK / 2 || end.next_multiple_of(65536) >= charge.next_multiple_of(65536) {
+        return charge;
+    }
+    let mut at = 0u64;
+    for (offset, r) in rows {
+        *offset = at.next_multiple_of(PLACEMENT);
+        r.pitch = r.row.next_multiple_of(64);
+        at = *offset + r.bytes();
+    }
+    end
 }
 
 fn accepted(laid: bool, part: Option<u32>, r: &Rows) -> Option<(u32, u64)> {
@@ -679,6 +711,7 @@ pub(super) struct Card {
     sent: Mutex<u64>,
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
+    unrestricted_pitch: bool,
     /// (Whoever wants both takes this before the heaps.)
     spares: Mutex<Spares>,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
@@ -722,12 +755,15 @@ impl Card {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the files' queue"))?;
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
+            let mut pitch = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+            let query = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, (&raw mut pitch).cast(), size_of_val(&pitch) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
             Ok(Arc::new(Card {
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
+                unrestricted_pitch: query.is_ok() && pitch.UnrestrictedBufferTextureCopyPitchSupported.as_bool(),
                 spares: Mutex::new(Spares { all: HashMap::new(), came: BTreeMap::new(), next: 0, bytes: 0, most: SPARE }),
                 heaps: Mutex::default(),
                 graves: Mutex::default(),
@@ -1103,7 +1139,7 @@ impl Card {
     /// Lays pieces (level, slice) of a read out for `to`. Also which of them could be.
     pub(super) fn lay(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)]) -> Option<(Upload, Vec<(u32, u32)>)> {
         let mut bytes = 0u64;
-        let rows: Vec<(u64, Rows)> = pieces
+        let mut rows: Vec<(u64, Rows)> = pieces
             .iter()
             .map(|&(level, _)| {
                 let r = Rows::of(read.image, level - read.shift, PITCH);
@@ -1112,9 +1148,14 @@ impl Card {
                 (at, r)
             })
             .collect();
-        let (chunk, at) = self.room(bytes, true).map_err(|why| self.failed(&why)).ok()?;
+        let color = self.unrestricted_pitch
+            && to.like.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+            && read.image.desc.block <= 1
+            && read.image.desc.element_bytes == 4;
+        let staged = pack_rows(&mut rows, bytes, DXGI_FORMAT(to.like.format), color);
+        let (chunk, at) = self.room(staged, true).map_err(|why| self.failed(&why)).ok()?;
         // SAFETY: a stretch of a mapped buffer that is this call's alone.
-        let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + at as usize) as *mut u8, bytes as usize) };
+        let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + at as usize) as *mut u8, staged as usize) };
         let laid = read.lay(pieces, &rows, memory);
         let (mut parts, mut done) = (Vec::with_capacity(pieces.len()), Vec::with_capacity(pieces.len()));
         let mut payload = 0;
@@ -1364,7 +1405,8 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                     list.CopyTextureRegion(&of_part(&into.resource, *part), 0, 0, 0, &of_rows(&u.chunk.resource, *rows), None);
                 }
                 c.parts.fetch_add(u.parts.len() as u64, Relaxed);
-                c.uploaded.fetch_add(u.bytes, Relaxed);
+                let staged = if u.bytes > CHUNK / 2 { u.chunk.bytes } else { u.bytes };
+                c.uploaded.fetch_add(staged, Relaxed);
                 payload += u.payload;
             }
         }
@@ -1725,6 +1767,28 @@ mod tests {
         assert!(cast_formats(97).is_empty());
         assert!(std::ptr::eq(cast_formats(98), cast_formats(98)));
         assert!(std::ptr::eq(cast_formats(pc_format(118)), cast_formats(20)));
+    }
+
+    #[test]
+    fn shorter_file_rows_keep_both_uploads_dedicated() {
+        let check = |width, height, format, supported, expected| {
+            let image = tiles::layout(&described(3, width, height, 2, 1, 28)).unwrap();
+            let row = || Rows::of(&image, 0, PITCH);
+            let second = row().bytes().next_multiple_of(PLACEMENT);
+            let mut rows = [(0, row()), (second, row())];
+            let charge = second + row().bytes();
+            let size = pack_rows(&mut rows, charge, format, supported);
+            assert_eq!(rows[0].1.pitch, expected);
+            assert_eq!(rows[1].0, rows[0].1.bytes().next_multiple_of(PLACEMENT));
+            assert_eq!(rows[1].1.pitch, expected);
+            assert_eq!(size, rows[1].0 + rows[1].1.bytes());
+            assert_eq!(size > CHUNK / 2, charge > CHUNK / 2);
+        };
+        check(1025, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, true, 4160);
+        check(1025, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, false, 4352);
+        check(1025, 1024, DXGI_FORMAT_R8G8B8A8_TYPELESS, true, 4352);
+        check(976, 1040, DXGI_FORMAT_R8G8B8A8_UNORM, true, 4096);
+        check(976, 256, DXGI_FORMAT_R8G8B8A8_UNORM, true, 4096);
     }
 
     #[test]
