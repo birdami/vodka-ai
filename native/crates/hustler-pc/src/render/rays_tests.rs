@@ -191,9 +191,10 @@ fn what_is_kept_beside_a_structure_follows_it() {
     let table = built(b, Built { top: true, ..is }, 4096);
     assert_eq!(r.shown(b), b);
     assert_ne!(table, NOWHERE);
-    assert_eq!((place(b), r.beside(b)), (NOWHERE, Some(table.into())));
+    assert_eq!((place(b), r.bound(b)), (NOWHERE, Some((true, Some(table.into())))));
     assert_eq!(compact(b, a), Compaction::Copied);
-    assert_eq!((place(a), r.beside(a)), (NOWHERE, Some(table.into())));
+    assert_eq!((place(a), r.bound(a)), (NOWHERE, Some((true, Some(table.into())))));
+    assert_eq!(r.bound(b), Some((true, None)));
     assert_eq!((built(a, is, 0), place(a)), (NOWHERE, UNKEPT));
     assert_eq!(r.shown(a), r.nothing, "the address now names geometry again");
     r.given_back(a, "");
