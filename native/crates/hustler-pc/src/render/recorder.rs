@@ -152,7 +152,7 @@ fn take_entry(entries: &mut &[(u8, u32)], entry: u32) -> bool {
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
-    pub(super) heap: Option<Arc<super::views::Heap>>,
+    pub(super) heap: Option<Arc<super::views::Visible>>,
     pub(super) assets: Option<Assets>,
     pub(super) scene: Option<Box<super::framegen::Inputs>>,
     pub(crate) list: ID3D12GraphicsCommandList7,
@@ -1119,18 +1119,30 @@ impl Recorder {
             r.why("no list of the engine's to run ours in front of");
             return false;
         }
-        match r.lists.open(self.compute_queue) {
-            Ok(mut open) => {
-                self.number = listing::number();
-                open.name = self.number;
-                open.heap = Some(r.views.bind(&open.list));
-                self.open = Some(open);
-            }
+        let mut open = match r.lists.open(self.compute_queue) {
+            Ok(open) => open,
             Err(why) => {
                 r.why(&why);
                 return false;
             }
-        }
+        };
+        // Register the list before taking its snapshot. Lists::still excludes
+        // new recordings while targets are moved or released.
+        let (ring_frame, heap) = match r.views.acquire() {
+            Ok(bound) => bound,
+            Err(why) => {
+                // SAFETY: this fresh list won't be submitted.
+                let _ = unsafe { open.list.Close() };
+                r.lists.waste(open);
+                r.why(&why);
+                return false;
+            }
+        };
+        self.number = listing::number();
+        open.name = self.number;
+        r.views.bind(&open.list, &heap);
+        open.heap = Some(heap);
+        self.open = Some(open);
         self.worked = false;
         self.calls = 0;
         for set in &mut self.sets {
@@ -1144,7 +1156,7 @@ impl Recorder {
         self.runs.clear();
         self.beside.clear();
         // Runs can change every engine frame. The ring only advances when older lists are through.
-        let (frame, ring_frame) = (r.ends.all(), r.views.now());
+        let frame = r.ends.all();
         if self.frame != frame || self.ring_frame != ring_frame {
             (self.frame, self.piece.1) = (frame, PIECE);
             self.copies.clear();
@@ -1160,7 +1172,7 @@ impl Recorder {
         true
     }
 
-    fn heap(&self) -> &super::views::Heap {
+    fn heap(&self) -> &super::views::Visible {
         self.open.as_ref().and_then(|open| open.heap.as_deref()).expect("a list with its heaps bound")
     }
 
@@ -2452,14 +2464,14 @@ impl Recorder {
             return why(&self.r, "a descriptor run exceeds one block");
         }
         if self.ring.1 + count > BLOCK {
-            self.ring = (self.r.views.blocks.try_take()?, 0);
+            self.ring = (self.r.views.block(self.ring_frame)?, 0);
         }
         let slot = Views::ring_slot(self.ring.0, self.ring.1);
         self.ring.1 += count;
         Some(slot)
     }
 
-    /// A file upload may replace the original slot before this list executes.
+    /// A later publication may need a ring slot in this list's heap.
     fn recorded_slot(&mut self, slot: u32) -> Option<u32> {
         self.shared().views.file_slot(slot, self.ring_frame, || self.ring_slots(1))
     }
