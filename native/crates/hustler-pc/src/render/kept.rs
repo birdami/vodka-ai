@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Derive the constant copy size class from its cache key on expiry.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! Constants the card cannot take where they lie, copied once (`docs/PC_RENDER.md`, "Constants").
 //!
@@ -31,7 +32,6 @@ struct Place {
 
 struct Copy {
     at: Place,
-    room: u32,
     stamp: u64,
     used: u64,
 }
@@ -200,7 +200,7 @@ impl Kept {
             locked(&self.rooms).free.give(at.block, room);
             return None;
         }
-        Some(Copy { at, room, stamp, used })
+        Some(Copy { at, stamp, used })
     }
 
     /// The card's address of a copy of the constants at a title address, a multiple of 256, and its short one. `None`: nobody sees when their
@@ -244,10 +244,10 @@ impl Kept {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         let mut shard = locked(&self.shards[now as usize % SHARDS].copies);
         let mut gone = Vec::new();
-        shard.retain(|_, c| {
+        shard.retain(|&(_, size), c| {
             let stays = c.used + IDLE > now;
             if !stays {
-                gone.push((c.room, c.at.block));
+                gone.push((room(size), c.at.block));
             }
             stays
         });
