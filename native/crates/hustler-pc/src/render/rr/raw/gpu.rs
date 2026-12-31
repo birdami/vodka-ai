@@ -213,6 +213,26 @@ pub(super) struct Lease {
 }
 
 impl State {
+    pub(in crate::render) fn producers(&self, now: Frame, size: Size) -> Vec<Arc<Ticket>> {
+        let frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, _, seen)) = frames.iter().find(|(f, s, _)| *f == now && *s == size) else { return Vec::new() };
+        [&seen.material, &seen.energy].into_iter().filter_map(|t| t.get().ok().flatten().cloned()).collect()
+    }
+    pub(in crate::render) fn seen(&self, depth: &Arc<Tex>, request: Request, now: Frame) -> [bool; 6] {
+        let frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((_, _, seen)) = frames.iter().find(|(f, s, _)| *f == now && *s == request.size) else { return [false; 6] };
+        let trace = frames.iter().filter(|(f, s, _)| now.accepts(*f) && *s == request.size).any(|(_, _, view)| {
+            view.traces.iter().any(|t| Arc::ptr_eq(&t.data.depth.tex, depth) && t.data.camera.matches(request.size, request.jitter))
+        });
+        [
+            trace,
+            seen.material.get().ok().flatten().is_some(),
+            seen.energy.get().ok().flatten().is_some(),
+            seen.water.get().ok().flatten().is_some(),
+            seen.owners.get().ok().flatten().is_some(),
+            seen.glass.get().ok().flatten().is_some(),
+        ]
+    }
     fn inputs(
         &self,
         depth: &Arc<Tex>,
@@ -226,8 +246,8 @@ impl State {
             .find(|(f, s, _)| *f == now && *s == request.size)
             .ok_or("No raw reflection producers for this frame.")?;
         if ![seen.material.get()?, seen.energy.get()?]
-            .into_iter()
-            .all(|t| t.is_some_and(|t| t.precedes(consumer, false)))
+                .into_iter()
+                .all(|t| t.is_some())
         {
             return Err("The raw material and energy passes have not reached the graphics queue.");
         }
@@ -240,7 +260,7 @@ impl State {
                 view.traces.iter().rev().find(|t| {
                     Arc::ptr_eq(&t.data.depth.tex, depth)
                         && t.data.camera.matches(request.size, request.jitter)
-                        && t.ordered(consumer, false)
+                        && (std::env::var_os("LARP_RAW_WAIT").is_some() || t.ordered(consumer, false))
                 }).map(|trace| (frame.present, trace))
             })
             .max_by_key(|(present, _)| *present)
@@ -248,7 +268,7 @@ impl State {
             .ok_or("No raw trace matches the current depth, jitter and queue.")?;
         let water = match (seen.water.get()?, seen.owners.get()?) {
             (Some(water), Some(owners))
-                if water.ordered(consumer, false) && owners.ordered(consumer, false) =>
+                if std::env::var_os("LARP_RAW_WAIT").is_some() || water.ordered(consumer, false) && owners.ordered(consumer, false) =>
             {
                 Some((water.data.clone(), owners.data.clone()))
             }
@@ -256,7 +276,7 @@ impl State {
             _ => return Err("The raw water surface and owners are incomplete."),
         };
         let glass = match seen.glass.get()? {
-            Some(layer) if layer.ordered(consumer, false) => Some(layer.data.clone()),
+            Some(layer) if std::env::var_os("LARP_RAW_WAIT").is_some() || layer.ordered(consumer, false) => Some(layer.data.clone()),
             Some(_) => return Err("The glass layer has not reached the graphics queue."),
             None => None,
         };

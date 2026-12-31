@@ -137,6 +137,9 @@ impl Ticket {
         self.0.store(queue + 1, Release);
     }
 
+    pub fn state(&self) -> usize {
+        self.0.load(Acquire)
+    }
     pub fn precedes(&self, next: &Self, compute: bool) -> bool {
         let state = self.0.load(Acquire);
         state != EMPTY && (std::ptr::eq(self, next) || state == COMPLETE || (state == 1 && !compute))
@@ -174,6 +177,7 @@ pub(in crate::render) struct Flight {
     pub ticket: Arc<Ticket>,
     pub opaque: Vec<(Frame, Arc<Ticket>)>,
     pub predicates: Vec<Arc<rr::raw::Predicate>>,
+    pub after: Vec<Arc<Ticket>>,
     refusals: Vec<(Frame, Arc<Ticket>, &'static str)>,
     picture: Option<Arc<history::Picture>>,
     filters: Vec<(RawReceipt, Count)>,

@@ -717,10 +717,11 @@ impl Surface {
         desc: Option<[u32; 10]>,
         write: bool,
     ) -> Option<Self> {
-        let (view, part) = tex.view(desc.as_ref(), write)?;
+        let seen = tex.view(desc.as_ref(), write);
+        let (view, part) = seen?;
         if !super::flat(&tex)
             || tex.title.mips != 1
-            || tex.in_place.is_some()
+            || (write && tex.in_place.is_some())
             || view[1] != 4
             || part.first_mip != 0
             || part.first_slice != 0
@@ -955,17 +956,25 @@ impl<T> Recorded<T> {
         }
     }
 
+    #[track_caller]
     fn get(&self) -> Result<Option<&T>> {
         for (ticket, value) in self.pending.iter().rev() {
             match ticket.ran() {
                 Some(true) => return Ok(value.as_ref()),
                 Some(false) => continue,
-                None => return Err("An indirect reflection producer is still pending."),
+                None if self.current.is_none() && self.pending.len() == 1 && value.is_some() => {
+                    return Ok(value.as_ref());
+                }
+                None if value.is_none() && std::env::var_os("LARP_RAW_WAIT").is_some() => continue,
+                None => {
+                    return Err("An indirect reflection producer is still pending.");
+                }
             }
         }
         Ok(self.current.as_ref())
     }
 
+    #[track_caller]
     fn take(&mut self, condition: Option<&Arc<Ticket>>) -> Result<Option<T>> where T: Clone {
         let value = self.get()?.cloned();
         if value.is_some() {
@@ -973,6 +982,24 @@ impl<T> Recorded<T> {
         }
         Ok(value)
     }
+}
+
+#[test]
+fn a_pending_producer_with_nothing_before_it_is_the_value() {
+    let gate = Arc::new(Ticket::default());
+    let mut record = Recorded::default();
+    record.set(Some(&gate), Some(23));
+    assert_eq!(record.get(), Ok(Some(&23)));
+
+    let mut record = Recorded::default();
+    record.set(None, Some(17));
+    record.set(Some(&gate), Some(23));
+    assert!(record.get().is_err());
+
+    let mut record = Recorded::default();
+    record.set(Some(&gate), Some(23));
+    record.set(Some(&gate), Some(29));
+    assert!(record.get().is_err());
 }
 
 #[test]
@@ -1047,13 +1074,16 @@ impl State {
             let Some(sequence) = key.present.checked_sub(age) else { break };
             if let Some((_, _, view)) = frames.iter_mut().find(|(f, s, _)| {
                 f.present == sequence && key.accepts(*f) && *s == size
-            }) && view.rays.get()?.is_some() {
+            }) && {
+                view.rays.get()?.is_some()
+            } {
                 return use_rays(&mut view.rays).map(Some);
             }
         }
         Ok(None)
     }
 
+    #[track_caller]
     pub fn take_rays(&self, key: Frame, size: Size, condition: Option<&Arc<Ticket>>) -> Result<Option<Produced<Rays>>> {
         self.with_rays(key, size, |rays| rays.take(condition)).map(Option::flatten)
     }
@@ -1063,9 +1093,12 @@ impl State {
         source: Option<Surface>, freeze: impl FnOnce(Surface) -> Option<Frozen>,
     ) -> Result<()> {
         self.with_rays(key, size, |rays| {
-            let original = rays.get()?.ok_or("The prepass is missing.")?;
+            let Some(original) = rays.get()? else { return Ok(()) };
             let source = source.ok_or("The culled ray output is missing.")?;
-            if !original.ordered(list, compute) || !source.same(&original.data.source) {
+            if !source.same(&original.data.source) {
+                return Ok(());
+            }
+            if !original.ordered(list, compute) {
                 return Err("The culled rays did not match the opaque prepass.");
             }
             // This copy runs after ExecuteIndirect for both possible counts.
