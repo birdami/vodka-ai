@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Consume the learned list bytes before handing batches to the driver.
 //! The pipelines the game creates. What it describes one with is there only for the call, so it is written down then ([`of_stream`], [`of_compute`]),
 //! and read again when the game draws with it ([`pipeline`], [`super::programs`]). Lists of all it was ever seen to create ([`pipelines`]) are for
 //! the step that compiles them before play ([`super::ahead`]), and for tests.
@@ -201,9 +202,9 @@ const BATCH: usize = 8192;
 
 /// Check the entire list before giving any of it to the driver. A batch can then be
 /// freed after its last call, even if the driver stalls on a later pipeline.
-pub(super) fn batches(path: &Path) -> Result<impl Iterator<Item = Vec<Pipeline>>, String> {
+pub(super) fn batches(data: Vec<u8>) -> Result<impl Iterator<Item = Vec<Pipeline>>, String> {
     let (mut full, mut last) = (Vec::new(), Vec::new());
-    list(&read(path)?, |record| {
+    list(&data, |record| {
         let of = pipeline(record)?;
         if last.len() == BATCH {
             full.push(std::mem::take(&mut last));
@@ -368,7 +369,7 @@ fn batches_keep_the_order_and_reject_a_bad_record_after_a_full_batch() {
     let path = folder.join("list.bin");
     data.extend(1u32.to_le_bytes());
     std::fs::write(&path, &data).unwrap();
-    let mut parts = batches(&path).unwrap();
+    let mut parts = batches(read(&path).unwrap()).unwrap();
     let first = parts.next().unwrap();
     assert_eq!(first.len(), BATCH);
     assert!(first.iter().enumerate().all(|(i, p)| p.compute == Some(i as u64)));
@@ -379,7 +380,7 @@ fn batches_keep_the_order_and_reject_a_bad_record_after_a_full_batch() {
 
     data.push(0);
     std::fs::write(&path, &data).unwrap();
-    assert_eq!(batches(&path).err().unwrap(), pipelines(&path).err().unwrap());
+    assert_eq!(batches(read(&path).unwrap()).err().unwrap(), pipelines(&path).err().unwrap());
 }
 
 #[test]

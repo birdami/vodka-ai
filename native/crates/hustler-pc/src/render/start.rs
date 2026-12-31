@@ -8,6 +8,7 @@
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
 // VODKA Continued, 2026-12-31. Check mirrored uploads when the frame count stands still.
+// VODKA Continued, 2026-12-31. Release startup history before processing learned pipeline batches.
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,6 +20,7 @@ use super::ahead::{Drawn, Wanted};
 use super::card;
 use super::collect;
 use super::compiled::{self, Compiled};
+use super::created;
 use super::device::{self, Device, Parts};
 use super::driver;
 use super::engine::Engine;
@@ -280,7 +282,13 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 // The Native progress card counts ten queued pipelines as a batch.
                 weak.upgrade().map(|renderer| renderer.programs.progress().1 >= 10)
             });
-            let new = r.programs.keep(&own);
+            let new = match created::read(&own) {
+                Ok(data) => {
+                    drop(before);
+                    r.programs.keep(data)
+                }
+                Err(_) => 0,
+            };
             if new > 0 {
                 if adaptive {
                     driver::warm::adaptive::created();

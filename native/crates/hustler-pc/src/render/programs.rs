@@ -2,12 +2,12 @@
 // VODKA Continued, 2026-12-27. Share processed and pending pipeline counts with the progress bar.
 // VODKA Continued, 2026-12-27. Sample advisor backlog without traversing the signature cache.
 // VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
+// VODKA Continued, 2026-12-31. Take ownership of the learned list after startup history is released.
 //! The pipelines of the engine's pipeline objects ([`super::pipelines`] has them by description).
 //!
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
 //! ([`super::device::program`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -164,7 +164,7 @@ impl Programs {
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
-    pub(crate) fn keep(&self, list: &Path) -> usize {
+    pub(crate) fn keep(&self, list: Vec<u8>) -> usize {
         let Ok(batches) = created::batches(list) else { return 0 };
         batches
             .map(|batch| batch.iter().filter(|of| self.pipelines.keep(of, false) == Ok(true)).count())
