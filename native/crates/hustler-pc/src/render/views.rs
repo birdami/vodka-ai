@@ -347,6 +347,9 @@ struct How {
     unordered: bool,
 }
 
+/// A file view has been published and needs a copy on first use.
+const UNCOPIED: u64 = 1;
+
 /// How long work that is done only once waits for a texture whose bytes are on their way ([`Views::bring`]).
 const BRING: Duration = Duration::from_millis(50);
 
@@ -518,6 +521,8 @@ pub(crate) struct Views {
     /// Persistent views of structures for rays, by their slots, and who knows what is built.
     structures: Mutex<Map<u32, Structure>>,
     rays: OnceLock<Arc<Rays>>,
+    /// Zero for other views, UNCOPIED or the frame and ring slot of the current file view.
+    file_copies: Box<[AtomicU64]>,
     /// Counts each slot's writes: what a thread brings for an older one is let go.
     turns: Box<[AtomicU32]>,
     /// Which slots wait for a texture of the files ([`COMING`]). Whoever writes one has [`Places::making`] of the slot.
@@ -581,6 +586,7 @@ impl Views {
             unborn: Mutex::default(),
             structures: Mutex::default(),
             rays: OnceLock::new(),
+            file_copies: (0..TITLE).map(|_| AtomicU64::new(0)).collect(),
             turns: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             waits: (0..TITLE).map(|_| AtomicU8::new(0)).collect(),
             kept: (0..TITLE.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -1036,6 +1042,7 @@ impl Views {
         if Self::of_ring(slot) {
             return 0;
         }
+        self.file_copies[slot as usize].store(0, Release);
         if keep.is_none() && !self.is_kept(slot) {
             let turn = self.turns.get(slot as usize).map_or(0, |t| t.fetch_add(1, Relaxed) + 1);
             if let Some(w) = self.waits.get(slot as usize)
@@ -1779,6 +1786,7 @@ impl Views {
                 }
             }
         };
+        self.file_copies[slot as usize].store(UNCOPIED, Release);
         self.waits_for(slot, coming);
         if let Some(k) = before {
             self.past(k);
@@ -1835,6 +1843,32 @@ impl Views {
     pub(crate) fn copy(&self, to: u32, from: u32, count: u32) {
         // SAFETY: slots of our own heaps, the source the plain one.
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// All recorders can share a file descriptor until it changes or the frame ends.
+    /// A later upload replaces the persistent view, leaving already recorded copies intact.
+    pub(super) fn file_slot(&self, slot: u32, frame: u64, allocate: impl FnOnce() -> u32) -> u32 {
+        let Some(copy) = self.file_copies.get(slot as usize) else { return slot };
+        let current = || match copy.load(Acquire) {
+            0 => Some(slot),
+            UNCOPIED => None,
+            n if n >> 32 == frame => Some(n as u32),
+            _ => None,
+        };
+        if let Some(found) = current() {
+            return found;
+        }
+        let _making = self.places.making(slot);
+        if let Some(found) = current() {
+            return found;
+        }
+        let to = allocate();
+        self.copy(to, slot, 1);
+        // SAFETY: disjoint slots. A longer run may need the same descriptor in the CPU heap.
+        unsafe { self.device.CopyDescriptorsSimple(1, self.plain.at(to), self.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        self.says(to, 0, 0, 0, 0);
+        copy.store(frame << 32 | u64::from(to), Release);
+        to
     }
 
     /// The recorder already bound contiguous runs in place. Batch the remaining copies.
@@ -2603,6 +2637,13 @@ mod tests {
         v.describe(51, &record(fine, 2));
         v.describe(Views::ring_slot(0, 0), &record(fine, 1));
         assert_eq!((v.is_coming(51), reads(51), reads(Views::ring_slot(0, 0))), (false, row(2), row(1)));
+        // A recorded descriptor and a run assembled from it still show the earlier level.
+        let saved = v.file_slot(51, 0, || Views::ring_slot(0, 3));
+        assert_eq!(v.file_slot(51, 0, || unreachable!()), saved);
+        assert_ne!(v.file_slot(51, 1, || Views::ring_slot(0, 6)), saved);
+        v.describe(51, &record(fine, 0));
+        v.copy_run(saved + 1, &[saved, 51]);
+        assert_eq!((reads(saved), reads(saved + 1), reads(saved + 2)), (row(2), row(2), row(0)));
         // One that is not there, nor on its way, and one without memory.
         port.release(coarse);
         v.describe(52, &record(coarse, 3));

@@ -1656,6 +1656,53 @@ fn what_is_given_back_waits_for_lists_that_are_older() {
     d.quiet();
 }
 
+#[test]
+fn recorded_runs_keep_the_file_view_they_bound() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    use super::super::files_tiles::{self as tiles, tests as painted};
+    use super::super::plan::TableView;
+    let Some(mut d) = Desk::new("file-runs", &[], &[]) else { return };
+    let files = d.r.views.files.clone();
+    let shape = painted::described(3, 256, 256, 1, 1, 28);
+    let (mut texels, _) = painted::painted(&tiles::layout(&shape).unwrap(), 3);
+    let address = texels.as_ptr() as u64;
+    let layout = d.layout(2, &[], &[], &[]);
+    let roots = Roots { tables: [(layout, TABLE_A), (0, 0), (0, 0), (0, 0)], ..Roots::default() };
+    let plan = Plan { slot_entries: vec![(TABLE_A, 0)], system: None, stages: Vec::new(), dwords: 0, inputs: false };
+    let run = |count| Run {
+        param: 0, count,
+        used_slots: [TABLE_A, 0xff, 0xff, 0xff], all_slots: false, half_mask: 0, any_half_high: false,
+        views: (0..count).map(|entry| (entry, TableView { slot: TABLE_A, entry, shift_index: 0xff, shape: 2 })).collect(),
+    };
+    let (one, two) = (run(1), run(2));
+    d.rec.tables[0][0] = Table { layout, run: 60, ..Table::default() };
+    // SAFETY: the desk owns both ready entries and the layout. The table and its stamp stay the same.
+    let bound = |rec: &mut Recorder| unsafe {
+        let slots = [&one, &two].map(|r| rec.run(0, &roots, r, &[]).0);
+        let at = rec.words(0, 0, TABLE_A, false, &plan, &[]).unwrap();
+        let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
+        assert_eq!(u32::from_le_bytes(word.try_into().unwrap()), slots[0]);
+        slots
+    };
+    assert_eq!(bound(&mut d.rec), [60, 60]);
+    let mut desc = [0; 16];
+    (desc[0], desc[1], desc[2], desc[5], desc[10], desc[11]) = (28, 4, 0x1688, 1, address as u32, (address >> 32) as u32);
+    d.r.views.describe(60, &Says::Placed { unordered: false, resource: shape, desc });
+    files.settle();
+    let first = bound(&mut d.rec);
+    assert_eq!(bound(&mut d.rec), first, "an unchanged view can reuse its copy");
+
+    // The file worker publishes a second texture. Neither the record nor the table changed.
+    texels.fill(0x7f);
+    files.memory_written(address);
+    files.settle();
+    let second = bound(&mut d.rec);
+    assert_ne!(first[0], second[0], "single view");
+    assert_ne!(first[1], second[1], "cached run");
+    assert_eq!(d.rec.tally.ready_copied, 2, "one set of numbered words per upload");
+    d.quiet();
+}
+
 /// The engine copies into a texture that came with a file: what it does not copy into stays. One it only copies out of stays the file's.
 #[test]
 fn a_texture_of_the_files_keeps_what_is_not_copied_over() {
