@@ -1,7 +1,8 @@
 import { invoke } from '@tauri-apps/api/core'
 import {
-  benchmarkHistory, deleteBenchmarkRun, openBenchmarkRun, saveBenchmarkReport, startBenchmark, stopBenchmark,
-  type BenchmarkOverview, type BenchmarkRun, type BenchmarkVariant,
+  benchmarkHistory, checkVirageUpdate, deleteBenchmarkRun, installVirage, openBenchmarkRun, removeVirage,
+  saveBenchmarkReport, startBenchmark, stopBenchmark,
+  type BenchmarkOverview, type BenchmarkRun, type BenchmarkVariant, type VirageUpdate,
 } from '../api/benchmark'
 import { backendText } from '../backend-text'
 import { confirmAction } from '../confirm'
@@ -70,8 +71,13 @@ const page = {
   historyCacheDir: '',
   history: { active: false, cacheReady: false, virageInstalled: false, downloading: false, virageVersion: null, runs: [] } as BenchmarkOverview,
   pending: false,
+  installing: false,
+  checking: false,
   stopping: false,
   error: '',
+  update: undefined as VirageUpdate | undefined,
+  updateChecked: false,
+  updateError: '',
   selected: [] as string[],
   showWarmup: false,
   detail: '',
@@ -111,14 +117,16 @@ async function refresh(): Promise<void> {
 }
 
 function active(): boolean {
-  return page.pending || page.history.active
+  return page.pending || page.installing || page.history.active
 }
 
 // VIrage must measure the game, not the shader and pipeline compilation that
 // an unprepared cache triggers during the flight.
 const SHADERS_FIRST = 'Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.'
+const VIRAGE_MISSING = 'VIrage is optional and not installed yet. Install it to run benchmarks.'
 
 function blocked(): string {
+  if (!page.history.virageInstalled) return t(VIRAGE_MISSING)
   if (!state.config.paths.gameDir || !state.config.paths.larpExe || !state.config.paths.dataDir) {
     return t('Choose the game, VODKA and data folders in Settings first.')
   }
@@ -128,6 +136,10 @@ function blocked(): string {
   const cached = state.config.launch.renderer !== 'native' && page.history.cacheReady && page.historyCacheDir === state.config.paths.cacheDir
   if (!shadersReady() && !cached) return t(SHADERS_FIRST)
   return ''
+}
+
+function megabytes(bytes: number): string {
+  return (bytes / (1024 * 1024)).toLocaleString(getLanguage(), { maximumFractionDigits: 1 }) + ' MB'
 }
 
 function number(value: number): string {
@@ -452,11 +464,18 @@ function renderHistory(): string {
 /** Why the benchmark cannot start, beside the options, with the fix when there is one. */
 function renderStatus(reason: string, busy: boolean): string {
   const blockedNote = reason && !busy
-  if (!blockedNote && !page.error) return ''
+  const updateNotice = !busy && (page.updateError || page.history.virageInstalled && page.updateChecked)
+  if (!blockedNote && !page.error && !updateNotice) return ''
   const shaders = blockedNote && reason === t(SHADERS_FIRST)
+  const missing = blockedNote && reason === t(VIRAGE_MISSING)
+  const update = page.update
   return `<section class="side-card bench-status"${shaders ? ' data-kind="shaders"' : ''}>
     ${shaders ? `<h2>${icons.shaders}${tx('Prepare shaders')}</h2>` : ''}
+    ${missing ? `<h2>${icons.download}${tx('Install VIrage')}</h2>` : ''}
     ${blockedNote ? `<p role="status">${esc(reason)}</p>` : ''}
+    ${update?.updateAvailable && !busy ? `<p role="status">${tx('VIrage {0} is available ({1}).', update.latestVersion, megabytes(update.sizeBytes))}</p>` : ''}
+    ${!update?.updateAvailable && page.updateChecked && !page.updateError && !missing ? `<p role="status">${tx('VIrage is up to date.')}</p>` : ''}
+    ${page.updateError ? `<p class="bench-error" role="alert">${esc(backendText(page.updateError))}</p>` : ''}
     ${page.error ? renderFailure(page.error, ' role="alert"', page.history.runs[0]?.busy) : ''}
     ${shaders ? `<button type="button" class="btn primary" data-process="shaders">${icons.shaders}${tx('Prepare shaders')}</button>` : ''}
   </section>`
@@ -465,11 +484,20 @@ function renderStatus(reason: string, busy: boolean): string {
 function renderBenchmark(): string {
   const busy = active()
   const reason = busy ? '' : blocked()
-  const downloading = page.history.downloading || (page.pending && !page.history.virageInstalled)
+  const installed = page.history.virageInstalled
+  const downloading = page.history.downloading || page.installing
+  const update = page.update?.updateAvailable ? page.update : undefined
   const head = busy
     ? `<span class="setting-desc" role="status">${tx(page.stopping ? 'Stopping…' : downloading ? 'Downloading VIrage…' : 'Running…')}</span>
        <button type="button" class="btn" data-bench-stop${page.stopping ? ' disabled' : ''}>${icons.stop}${tx('Stop')}</button>`
-    : `<button type="button" class="btn primary" data-bench-start${reason ? ' disabled' : ''}>${icons.play}${tx('Start benchmark')}</button>`
+    : !installed
+      ? `<button type="button" class="btn primary" data-bench-install${page.checking ? ' disabled' : ''}>${icons.download}${tx(page.checking ? 'Checking…' : 'Install VIrage')}</button>
+         <button type="button" class="btn" data-bench-start disabled>${icons.play}${tx('Start benchmark')}</button>`
+      : `${update
+          ? `<button type="button" class="btn sm" data-bench-update>${icons.download}${tx('Update to {0}', update.latestVersion)}</button>`
+          : `<button type="button" class="btn sm ghost" data-bench-check${page.checking ? ' disabled' : ''}>${tx(page.checking ? 'Checking…' : 'Check for updates')}</button>`}
+         <button type="button" class="btn sm ghost" data-bench-uninstall>${tx('Remove')}</button>
+         <button type="button" class="btn primary" data-bench-start${reason ? ' disabled' : ''}>${icons.play}${tx('Start benchmark')}</button>`
   const status = renderStatus(reason, busy)
   const options = renderOptions(busy) + renderVariants(busy)
   const version = page.history.virageVersion
@@ -480,11 +508,74 @@ function renderBenchmark(): string {
       <div><h1 id="bench-title">${tx('Benchmark')} · ${esc(rendererName(state.config.launch.renderer))}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
       <div class="bench-actions">${head}</div>
     </div>
-    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~9.5 MB) from GitHub.')}</p>` : ''}
+    ${!installed && !busy ? `<p class="setting-desc">${tx('VIrage is an optional download from GitHub and is checked against its SHA256SUMS.')}</p>` : ''}
     ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}
     ${renderLatest()}
     ${renderHistory()}
   </div>`
+}
+
+async function checkUpdate(): Promise<VirageUpdate | undefined> {
+  if (active() || page.checking) return undefined
+  page.checking = true
+  page.updateError = ''
+  page.updateChecked = false
+  redraw()
+  try {
+    const info = await checkVirageUpdate()
+    page.update = info
+    page.updateChecked = true
+    return info
+  } catch (reason) {
+    page.updateError = String(reason)
+    return undefined
+  } finally {
+    page.checking = false
+    redraw()
+  }
+}
+
+async function installOrUpdate(isUpdate: boolean): Promise<void> {
+  if (active() || page.checking) return
+  const info = isUpdate && page.update?.updateAvailable ? page.update : await checkUpdate()
+  if (!info) return
+  const title = isUpdate ? t('Update VIrage?') : t('Install VIrage?')
+  const action = isUpdate ? t('Update') : t('Install')
+  const details = `<p>${tx('VIrage {0} ({1}) is an optional tool by other authors. The launcher downloads it from github.com/VIrage-bench/VIrage and checks it against its SHA256SUMS.', info.latestVersion, megabytes(info.sizeBytes))}</p>`
+  if (!await confirmAction(title, details, action)) return
+  page.installing = true
+  page.stopping = false
+  page.error = ''
+  page.updateError = ''
+  redraw()
+  try {
+    await installVirage(info.latestVersion)
+    page.update = undefined
+    page.updateChecked = false
+  } catch (reason) {
+    page.error = String(reason)
+  } finally {
+    page.installing = false
+    await refresh()
+  }
+}
+
+async function uninstall(): Promise<void> {
+  if (active() || !page.history.virageInstalled) return
+  const version = page.history.virageVersion
+  const details = `<p>${tx('Your saved benchmark runs and reports will be kept.')}</p>`
+  if (!await confirmAction(version ? t('Remove VIrage {0}?', version) : t('Remove VIrage?'), details, t('Remove'))) return
+  page.error = ''
+  page.updateError = ''
+  try {
+    await removeVirage()
+    page.update = undefined
+    page.updateChecked = false
+    await refresh()
+  } catch (reason) {
+    page.error = String(reason)
+    redraw()
+  }
 }
 
 async function start(): Promise<void> {
@@ -617,6 +708,10 @@ function onClick(event: Event): void {
   if (!target || target.disabled) return
   const data = target.dataset
   if ('benchStart' in data) void start()
+  else if ('benchInstall' in data) void installOrUpdate(false)
+  else if ('benchUpdate' in data) void installOrUpdate(true)
+  else if ('benchCheck' in data) void checkUpdate()
+  else if ('benchUninstall' in data) void uninstall()
   else if ('benchStop' in data) {
     page.stopping = true
     redraw()

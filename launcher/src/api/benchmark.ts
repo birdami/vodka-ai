@@ -64,9 +64,19 @@ export interface BenchmarkRequest {
   variants: BenchmarkVariant[]
 }
 
+export interface VirageUpdate {
+  installedVersion: string | null
+  latestVersion: string
+  sizeBytes: number
+  updateAvailable: boolean
+}
+
 export const benchmarkHistory = (cacheDir: string) => invoke<BenchmarkOverview>('benchmark_history', { cacheDir })
 export const openBenchmarkRun = (id: string) => invoke<void>('open_benchmark_run', { id })
 export const deleteBenchmarkRun = (id: string) => invoke<void>('delete_benchmark_run', { id })
+export const checkVirageUpdate = () => invoke<VirageUpdate>('check_virage_update')
+export const installVirage = (expectedVersion?: string) => invoke<string | null>('install_virage', { expectedVersion: expectedVersion ?? null })
+export const removeVirage = () => invoke<void>('remove_virage')
 export const startBenchmark = (config: Config, request: BenchmarkRequest) =>
   invoke<void>('start_benchmark', { config, request })
 export const stopBenchmark = () => invoke<void>('stop_benchmark')

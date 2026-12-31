@@ -1251,6 +1251,9 @@ fn main() {
             benchmark_history,
             open_benchmark_run,
             delete_benchmark_run,
+            check_virage_update,
+            install_virage,
+            remove_virage,
             start_benchmark,
             stop_benchmark,
             save_benchmark_report,
@@ -1368,11 +1371,17 @@ async fn delete_benchmark_run(state: State<'_, Launcher>, id: String) -> Reply<(
     .map_err(|error| error.to_string())?
 }
 
-struct ActiveBenchmark<'a>(&'a benchmark::Control);
+struct ActiveBenchmark<'a> {
+    control: &'a benchmark::Control,
+    downloading: bool,
+}
 
 impl Drop for ActiveBenchmark<'_> {
     fn drop(&mut self) {
-        self.0.active.store(false, Ordering::Release);
+        if self.downloading {
+            self.control.downloading.store(false, Ordering::Release);
+        }
+        self.control.active.store(false, Ordering::Release);
     }
 }
 
@@ -1380,12 +1389,60 @@ impl Drop for ActiveBenchmark<'_> {
 fn benchmark_unwind_clears_active() {
     let control = benchmark::Control::default();
     control.active.store(true, Ordering::Release);
+    control.downloading.store(true, Ordering::Release);
     let result = std::panic::catch_unwind(|| {
-        let _active = ActiveBenchmark(&control);
+        let _active = ActiveBenchmark { control: &control, downloading: true };
         panic!("runner stopped unexpectedly");
     });
     assert!(result.is_err());
     assert!(!control.active.load(Ordering::Acquire));
+    assert!(!control.downloading.load(Ordering::Acquire));
+}
+
+#[tauri::command]
+async fn check_virage_update(state: State<'_, Launcher>) -> Reply<benchmark::VirageUpdate> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(benchmark::check_update(&base)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn install_virage(
+    state: State<'_, Launcher>,
+    expected_version: Option<String>,
+) -> Reply<Option<String>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, settings) =
+            begin_operation(&state, "Another installation or update is already in progress")?;
+        drop(settings);
+        if state.runner.busy() {
+            return Err("Close the game before changing VIrage.".into());
+        }
+        let cancel = state.benchmark.reset();
+        state.benchmark.downloading.store(true, Ordering::Release);
+        state.benchmark.active.store(true, Ordering::Release);
+        let _active = ActiveBenchmark { control: &state.benchmark, downloading: true };
+        reply(benchmark::install_latest(&state.base, expected_version.as_deref(), &cancel))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn remove_virage(state: State<'_, Launcher>) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let (_operation, _settings) =
+            begin_operation(&state, "Another launcher operation is in progress")?;
+        if state.runner.busy() {
+            return Err("Close the game before changing VIrage.".into());
+        }
+        reply(benchmark::remove(&state.base, &state.benchmark))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1405,7 +1462,7 @@ async fn start_benchmark(
         // The operation lock serializes starts and run deletion.
         let cancel = state.benchmark.reset();
         state.benchmark.active.store(true, Ordering::Release);
-        let _active = ActiveBenchmark(&state.benchmark);
+        let _active = ActiveBenchmark { control: &state.benchmark, downloading: false };
         reply(benchmark::run(&state.base, &config, &request, &state.benchmark, &cancel))
     })
     .await
