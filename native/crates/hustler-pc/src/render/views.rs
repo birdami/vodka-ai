@@ -267,7 +267,7 @@ pub(crate) struct Blocks {
     done: AtomicU64,
     /// Where each of the last frames ended.
     ends: Mutex<VecDeque<u64>>,
-    /// Blocks handed out though a list may still read them.
+    /// Requests beyond the capacity of the ring.
     pub(crate) over: AtomicU64,
     pub(crate) most: AtomicU64,
 }
@@ -290,13 +290,28 @@ impl Blocks {
         }
         n % self.count
     }
+
+    /// A cached descriptor can still name every live block. Never wrap over one.
+    pub(super) fn try_take(&self) -> Option<u64> {
+        let block = self.next.fetch_update(Relaxed, Relaxed, |n| {
+            (n.saturating_sub(self.done.load(Acquire)) < self.count).then_some(n + 1)
+        });
+        match block {
+            Ok(n) => Some(n % self.count),
+            Err(_) => {
+                self.over.fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+
     pub(crate) fn frame(&self) {
         let mut ends = self.ends.lock().unwrap_or_else(|e| e.into_inner());
         let next = self.next.load(Relaxed);
         self.most.fetch_max(next - ends.back().copied().unwrap_or(0), Relaxed);
         ends.push_back(next);
         if ends.len() > RING_FRAMES {
-            self.done.store(ends.pop_front().unwrap_or(0), Relaxed);
+            self.done.store(ends.pop_front().unwrap_or(0), Release);
         }
     }
 }
@@ -1906,21 +1921,21 @@ impl Views {
         }
     }
 
-    pub(super) fn file_slot(&self, slot: u32, frame: u64, allocate: impl FnOnce() -> u32) -> u32 {
+    pub(super) fn file_slot(&self, slot: u32, frame: u64, allocate: impl FnOnce() -> Option<u32>) -> Option<u32> {
         if let Some(found) = self.current_file_slot(slot, frame) {
-            return found;
+            return Some(found);
         }
         let _making = self.places.making(slot);
         if let Some(found) = self.current_file_slot(slot, frame) {
-            return found;
+            return Some(found);
         }
-        let to = allocate();
+        let to = allocate()?;
         self.copy(to, slot, 1);
         // SAFETY: disjoint slots. A longer run may need the same descriptor in the CPU heap.
         unsafe { self.device.CopyDescriptorsSimple(1, self.plain.at(to), self.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         self.says(to, 0, 0, 0, 0);
         self.file_copies[slot as usize].store(frame << 32 | u64::from(to), Release);
-        to
+        Some(to)
     }
 
     /// The recorder already bound contiguous runs in place. Batch the remaining copies.
@@ -2314,6 +2329,20 @@ mod tests {
     }
 
     #[test]
+    fn a_full_descriptor_ring_refuses_allocations_until_retirement() {
+        let b = Blocks::new(2);
+        assert_eq!([b.try_take(), b.try_take()], [Some(0), Some(1)]);
+        for _ in 0..RING_FRAMES {
+            b.frame();
+            assert_eq!(b.try_take(), None);
+        }
+        assert_eq!(b.next.load(Relaxed), 2);
+        assert_eq!(b.over.load(Relaxed), RING_FRAMES as u64);
+        b.frame();
+        assert_eq!(b.try_take(), Some(0));
+    }
+
+    #[test]
     fn blocks_go_round_and_say_when_they_are_too_few() {
         let b = Blocks::new(4);
         assert_eq!((b.take(), b.take(), b.take(), b.take()), (0, 1, 2, 3));
@@ -2698,9 +2727,10 @@ mod tests {
         let coarse = brought(3);
         v.describe(50, &record(coarse, 3));
         assert!(v.is_coming(50));
-        let pending = v.file_slot(50, 0, || Views::ring_slot(0, 1));
+        assert_eq!(v.file_slot(50, 0, || None), None, "a full ring must leave the snapshot retryable");
+        let pending = v.file_slot(50, 0, || Some(Views::ring_slot(0, 1))).unwrap();
         v.describe(50, &record(coarse, 3));
-        assert_eq!(v.file_slot(50, 0, || unreachable!()), pending);
+        assert_eq!(v.file_slot(50, 0, || unreachable!()).unwrap(), pending);
         v.describe(55, &record(coarse, 3));
         let mut heap = [[0u32; 8]; 56];
         // SAFETY: this record has no borrowers and the test owns the heap.
@@ -2713,14 +2743,14 @@ mod tests {
             v.bring(50);
         });
         assert_eq!((v.is_coming(50), counts(), reads(50)), (false, [1, 0], row(3)));
-        let low = v.file_slot(50, 0, || Views::ring_slot(0, 2));
+        let low = v.file_slot(50, 0, || Some(Views::ring_slot(0, 2))).unwrap();
         assert_eq!((reads(pending), reads(low)), (vec![0; 16], row(3)));
         assert_eq!(reads(55), vec![0; 16], "returning a pending slot cancels its arrival");
         // A finer one is on its way: until it is there the slot shows what it did.
         let fine = brought(0);
         v.describe(50, &record(fine, 0));
         assert_eq!((v.is_coming(50), reads(50)), (true, row(3)));
-        assert_eq!(v.file_slot(50, 0, || unreachable!()), low);
+        assert_eq!(v.file_slot(50, 0, || unreachable!()).unwrap(), low);
         files.settle();
         assert_eq!((v.is_coming(50), reads(50), reads(low)), (false, row(0), row(3)));
         // It is there: seen at once, by a draw's own view as well, from the level each asks for.
@@ -2728,9 +2758,9 @@ mod tests {
         v.describe(Views::ring_slot(0, 0), &record(fine, 1));
         assert_eq!((v.is_coming(51), reads(51), reads(Views::ring_slot(0, 0))), (false, row(2), row(1)));
         // A recorded descriptor and a run assembled from it still show the earlier level.
-        let saved = v.file_slot(51, 0, || Views::ring_slot(0, 3));
+        let saved = v.file_slot(51, 0, || Some(Views::ring_slot(0, 3))).unwrap();
         v.describe(51, &record(fine, 2));
-        assert_eq!(v.file_slot(51, 0, || unreachable!()), saved);
+        assert_eq!(v.file_slot(51, 0, || unreachable!()).unwrap(), saved);
         // An identical worker result still counts as an arrival, including when more writes follow.
         let Some(Keep::File(current)) = v.keeps[51 % SHARDS].0.lock().unwrap().get(&51).cloned() else { panic!() };
         let turn = v.turns[51].load(Relaxed);
@@ -2741,21 +2771,21 @@ mod tests {
             let flags = v.waits[51].load(Acquire);
             assert_eq!(flags / CAME, (first + i as u8 + 1) % COUNTED);
             assert_eq!(flags % CAME, if coming { COMING | WORTH | WRITTEN } else { 0 });
-            assert_eq!(v.file_slot(51, 0, || unreachable!()), saved);
+            assert_eq!(v.file_slot(51, 0, || unreachable!()).unwrap(), saved);
         }
         for i in 0..current.words.len() {
             let mut changed = current.clone();
             changed.words[i] ^= 1;
             assert!(!current.same_view(&changed));
         }
-        let newer = v.file_slot(51, 1, || Views::ring_slot(0, 6));
+        let newer = v.file_slot(51, 1, || Some(Views::ring_slot(0, 6))).unwrap();
         assert_ne!(newer, saved);
         // The previous list is still recording. It can use the newer copy without evicting it.
         for frame in [0, 1, 0, 1] {
-            assert_eq!(v.file_slot(51, frame, || unreachable!()), newer);
+            assert_eq!(v.file_slot(51, frame, || unreachable!()).unwrap(), newer);
         }
         v.describe(51, &record(fine, 0));
-        assert_ne!(v.file_slot(51, 1, || Views::ring_slot(0, 7)), newer);
+        assert_ne!(v.file_slot(51, 1, || Some(Views::ring_slot(0, 7))).unwrap(), newer);
         v.copy_run(saved + 1, &[saved, 51]);
         assert_eq!((reads(saved), reads(saved + 1), reads(saved + 2)), (row(2), row(2), row(0)));
         // One that is not there, nor on its way, and one without memory.
