@@ -7,6 +7,7 @@
 // VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
+// VODKA Continued, 2026-12-31. Check mirrored uploads when the frame count stands still.
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -222,10 +223,17 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     }
     {
         let (r, lists) = (r.clone(), lists.clone());
+        let mut last_copy_frame = None;
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
         let turns = move || {
             loop {
                 std::thread::sleep(TURN);
+                if let Some(twins) = &r.space.mapper().twins {
+                    let frame = r.space.frames();
+                    if last_copy_frame.replace(frame) == Some(frame) {
+                        twins.retire_completed();
+                    }
+                }
                 driver::warm::adaptive::second(|| r.programs.progress().1 >= 10);
                 if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
