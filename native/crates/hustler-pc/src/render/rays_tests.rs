@@ -106,6 +106,30 @@ fn only_geometry_can_be_an_instance() {
 }
 
 #[test]
+fn compaction_rejects_either_replaced_allocation_before_recording() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let from = r.take_stretch(8192).unwrap();
+    let to = from + 4096;
+    let built = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
+    let at = |a| r.at_for(a, None).unwrap();
+    for replaced in [from, to] {
+        for a in [from, to] {
+            assert!(r.piece(a, 4096));
+            r.built(a, &at(a), built, 256).unwrap();
+        }
+        let (src, dst) = r.endpoints(from, to).unwrap();
+        assert!(r.piece(replaced, 4096));
+        r.built(replaced, &at(replaced), built, 512).unwrap();
+        let before = [from, to].map(|a| at(a).beside);
+        assert_eq!(r.compact(from, &src, to, &dst, || panic!("recorded a stale copy")), Compaction::Changed);
+        assert_eq!([from, to].map(|a| at(a).beside), before);
+        assert_eq!(at(to).built, Some(built));
+    }
+    assert_eq!(r.counts.made_small.load(Relaxed), 0);
+}
+
+#[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some((_gpu, r)) = rays() else { return };
@@ -123,7 +147,8 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!(built(a, is, 4900), first, "the same place as long as it serves");
     let more = built(a, is, 6000);
     assert_ne!(more, first);
-    r.made_small(a, b);
+    let compact = |from, to| r.compact(from, &r.at_for(from, None).unwrap(), to, &r.at_for(to, None).unwrap(), || {});
+    assert_eq!(compact(a, b), Compaction::Copied);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     assert_eq!((built(b, is, 0), place(b)), (NOWHERE, UNKEPT));
@@ -133,7 +158,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!(r.shown(b), b);
     assert_ne!(table, NOWHERE);
     assert_eq!((place(b), r.beside(b)), (NOWHERE, Some(table.into())));
-    r.made_small(b, a);
+    assert_eq!(compact(b, a), Compaction::Copied);
     assert_eq!((place(a), r.beside(a)), (NOWHERE, Some(table.into())));
     assert_eq!((built(a, is, 0), place(a)), (NOWHERE, UNKEPT));
     assert_eq!(r.shown(a), r.nothing, "the address now names geometry again");

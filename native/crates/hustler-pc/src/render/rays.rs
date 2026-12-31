@@ -323,6 +323,13 @@ pub(super) struct Taken {
     beside: Option<(u64, u64)>,
 }
 
+#[derive(Debug, PartialEq)]
+pub(super) enum Compaction {
+    Copied,
+    Changed,
+    NotAllowed,
+}
+
 /// Recent file registrations and releases, including the addresses before the entry was rewritten.
 struct FileEvent {
     frame: u64,
@@ -862,6 +869,13 @@ impl Rays {
             .copied()
     }
 
+    /// Observe both ends of a compaction together so neither can change between the two lookups.
+    pub(super) fn endpoints(&self, from: u64, to: u64) -> Option<(Taken, Taken)> {
+        let taken = self.taken_read();
+        let at = |address: u64| taken.get(&address.wrapping_sub(self.structures.va)).copied();
+        Some((at(from)?, at(to)?))
+    }
+
     /// A trace target must be a built top level. A reused address may now hold geometry.
     pub(super) fn traceable(&self, address: u64) -> bool {
         matches!(self.at(address), Some((_, Some(Built { top: true, .. }))))
@@ -877,8 +891,8 @@ impl Rays {
     /// `None` if the allocation changed during preparation. Never publish the old build into its replacement.
     pub(super) fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
         let at = address.wrapping_sub(self.structures.va);
-        let now = self.frame.load(Relaxed);
         let mut taken = self.taken_write();
+        let now = self.frame.load(Relaxed);
         let t = taken.get_mut(&at).filter(|t| t.generation == target.generation)?;
         self.notes("built", at, built.flags.into());
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
@@ -897,26 +911,34 @@ impl Rays {
         Some(place.unwrap_or(NOWHERE))
     }
 
-    /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
-    pub(super) fn made_small(&self, from: u64, to: u64) {
+    /// Record the copy and transfer its triangle data under one lock. Once recorded, a stale copy cannot be cancelled.
+    pub(super) fn compact(&self, from: u64, source: &Taken, to: u64, target: &Taken, record: impl FnOnce()) -> Compaction {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
-        self.notes("made smaller at", from, self.structures.va + to);
+        if from == to {
+            return Compaction::Changed;
+        }
         let mut taken = self.taken_write();
-        if !taken.contains_key(&to) {
-            return;
+        let [Some(src), Some(dst)] = taken.get_disjoint_mut([&from, &to]) else { return Compaction::Changed };
+        if src.generation != source.generation || dst.generation != target.generation || src.built != source.built {
+            return Compaction::Changed;
         }
-        let Some(source) = taken.get_mut(&from) else { return };
-        let compact = source.built.map(|b| Built { small: true, ..b });
-        let beside = source.beside.take();
-        if let Some(t) = taken.get_mut(&to) {
-            if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
-            }
-            (t.built, t.beside) = (compact, beside);
+        let Some(built) = src.built else { return Compaction::Changed };
+        if built.flags & ALLOW_COMPACTION == 0 || built.small {
+            return Compaction::NotAllowed;
         }
-        let place = beside.map(|(place, _)| place as u32);
-        self.place_table().put((to / ALIGN) as u32, compact.map_or(NOWHERE, |b| b.instance_place(place)));
+        record();
+        self.notes("made smaller at", from, self.structures.va + to);
+        if let Some((place, bytes)) = dst.beside {
+            self.pool.leave(place, bytes, self.frame.load(Relaxed));
+        }
+        // The first structure's lists still find the triangles where they were.
+        dst.beside = src.beside.take();
+        dst.built = Some(Built { small: true, ..built });
+        let place = dst.beside.map(|(place, _)| place as u32);
+        self.place_table().put((to / ALIGN) as u32, built.instance_place(place));
         self.generation.fetch_add(1, Release);
+        self.counts.made_small.fetch_add(1, Relaxed);
+        Compaction::Copied
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.

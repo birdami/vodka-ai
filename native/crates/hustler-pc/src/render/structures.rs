@@ -4,7 +4,7 @@
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
 // VODKA Continued, 2026-12-30. Retain ray build scratch through the lists that use it.
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
-use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
+use super::super::rays::{self, ALLOW_COMPACTION, ALLOW_UPDATE, Built, Compaction, Geometry, Inputs, NOWHERE, PACKED_HEAD, Program as Step, SMALL_HEAD, TOP};
 use super::super::records;
 use super::*;
 
@@ -223,21 +223,23 @@ impl Recorder {
             self.tracker.memory();
             self.tracker.emit(&list);
             for (&from, &to) in from.iter().zip(to) {
-                let (Some((_, Some(source))), Some((room, _))) = (r.rays.at(from), r.rays.at(to)) else {
+                let Some((source @ rays::Taken { built: Some(built), .. }, target)) = r.rays.endpoints(from, to) else {
                     r.why("a structure to be made smaller that was never built, or has no memory of ours");
                     continue;
                 };
-                if source.flags & ALLOW_COMPACTION == 0 || source.small {
-                    r.why("a structure to be made smaller that was not built for it");
-                    if !source.top {
-                        self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
+                debug_assert!(target.len != 0);
+                match r.rays.compact(from, &source, to, &target, || {
+                    list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+                }) {
+                    Compaction::Copied => {}
+                    Compaction::Changed => r.why("a ray compaction with changed or identical allocations"),
+                    Compaction::NotAllowed => {
+                        r.why("a structure to be made smaller that was not built for it");
+                        if !built.top {
+                            self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
+                        }
                     }
-                    continue;
                 }
-                debug_assert!(room != 0);
-                list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
-                r.rays.made_small(from, to);
-                r.rays.counts.made_small.fetch_add(1, Relaxed);
             }
             rays::barrier(&list);
             self.tracker.memory();
