@@ -1860,19 +1860,23 @@ impl Views {
 
     /// An older list can use a newer copy of the same publication. Never replace it
     /// with a copy from an older block, which can retire sooner.
-    pub(super) fn file_slot(&self, slot: u32, frame: u64, allocate: impl FnOnce() -> u32) -> u32 {
-        let Some(copy) = self.file_copies.get(slot as usize) else { return slot };
-        let current = || match copy.load(Acquire) {
+    #[inline]
+    pub(super) fn current_file_slot(&self, slot: u32, frame: u64) -> Option<u32> {
+        let Some(copy) = self.file_copies.get(slot as usize) else { return Some(slot) };
+        match copy.load(Acquire) {
             0 => Some(slot),
             UNCOPIED => None,
             n if n >> 32 >= frame => Some(n as u32),
             _ => None,
-        };
-        if let Some(found) = current() {
+        }
+    }
+
+    pub(super) fn file_slot(&self, slot: u32, frame: u64, allocate: impl FnOnce() -> u32) -> u32 {
+        if let Some(found) = self.current_file_slot(slot, frame) {
             return found;
         }
         let _making = self.places.making(slot);
-        if let Some(found) = current() {
+        if let Some(found) = self.current_file_slot(slot, frame) {
             return found;
         }
         let to = allocate();
@@ -1880,7 +1884,7 @@ impl Views {
         // SAFETY: disjoint slots. A longer run may need the same descriptor in the CPU heap.
         unsafe { self.device.CopyDescriptorsSimple(1, self.plain.at(to), self.plain.at(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
         self.says(to, 0, 0, 0, 0);
-        copy.store(frame << 32 | u64::from(to), Release);
+        self.file_copies[slot as usize].store(frame << 32 | u64::from(to), Release);
         to
     }
 
