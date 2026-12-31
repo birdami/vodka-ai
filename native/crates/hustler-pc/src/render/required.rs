@@ -64,6 +64,15 @@ pub(super) fn missing(
     Ok(without)
 }
 
+/// Whether the log beside a pack says why it lacks a program: its maker could not translate that, or did not find its code. Such a line begins
+/// with the program's hash, and with `, quad` if it is only about that kind (`larp_gpu::packmake::programs`).
+pub(super) fn explained(log: &str, stage: Stage, hash: u64) -> bool {
+    let hash = format!("{hash:016x}");
+    log.lines().filter_map(|line| line.strip_prefix(&hash)).any(|why| {
+        why.starts_with(": ") || (stage == Stage::Quad && why.starts_with(", quad: "))
+    })
+}
+
 pub(super) fn visit(
     data: &[u8],
     mut use_keys: impl FnMut(&[u8], bool) -> Result<(), String>,
@@ -124,5 +133,13 @@ mod tests {
             missing(&plain, |hash, _| hash != 33).unwrap(),
             [(Stage::Mesh, 33)]
         );
+    }
+
+    #[test]
+    fn a_log_explains_only_the_programs_it_names() {
+        let log = "part 000: 512 programs, {\"mesh\": 40}\n000000000000002a, quad: no such thing\n0000000000000021: unsupported stage Hull\n";
+        assert!(explained(log, Stage::Quad, 42) && !explained(log, Stage::Pixel, 42));
+        assert!(explained(log, Stage::Mesh, 33) && explained(log, Stage::Quad, 33));
+        assert!(!explained(log, Stage::Mesh, 34) && !explained("", Stage::Mesh, 33));
     }
 }

@@ -325,4 +325,30 @@ mod tests {
         assert_eq!([Some("0"), Some(" 50 "), Some("5000")].map(wait_of), [Duration::ZERO, Duration::from_millis(50), WAIT]);
         assert_eq!(wait_of(Some("99999999")), WAIT_MOST);
     }
+
+    #[test]
+    fn a_new_pack_needs_all_that_was_drawn_with_and_a_start_does_not() {
+        use super::super::{check_drawn, pack, required::{FILE, TAG, record}};
+        let dir = std::env::temp_dir().join(format!("hustler_pc_check_drawn-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("pc")).unwrap();
+        let mut mesh = vec![1, 7];
+        mesh.extend(33u64.to_le_bytes());
+        mesh.push(0);
+        std::fs::write(dir.join("pc").join(FILE), [&TAG[..], &record(&mesh, 0)].concat()).unwrap();
+        let places = Places { programs: dir.join("render.pack"), pipelines: dir.clone() };
+        let log = places.programs.with_extension("pack.log");
+        let checks = |programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)]| {
+            std::fs::write(&places.programs, pack::tests::written(programs)).unwrap();
+            let pack = pack::Pack::open(&places.programs).unwrap();
+            [None, Some(&pack)].map(|new| check_drawn(&places, new))
+        };
+        let [start, new] = checks(&[]);
+        assert_eq!(start, Ok(()));
+        assert!(new.unwrap_err().contains("0000000000000021"));
+        std::fs::write(&log, "part 000: 512 programs\n0000000000000021: the translator gave up\n").unwrap();
+        assert_eq!(checks(&[]), [Ok(()), Ok(())]);
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(checks(&[(33, 4, 0, Vec::new(), Vec::new())]), [Ok(()), Ok(())]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
