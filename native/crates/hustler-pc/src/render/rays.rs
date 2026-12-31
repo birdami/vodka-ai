@@ -795,7 +795,7 @@ impl Rays {
             return;
         }
         let start = self.structures.va;
-        let live = self.taken_write().get(&to.wrapping_sub(start)).map(|t| t.file);
+        let live = self.at_for(to, None).map(|t| t.file);
         let reason = match to {
             0 => "null",
             _ if !self.holds(to) => "outside",
