@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.6 Beta 2 - Optional VIrage install and updates
+
+- **Launcher, Benchmark:** VIrage is now an optional download instead of downloading automatically on the first benchmark run. Install it, check for updates, update to the latest stable GitHub release (verified against its `SHA256SUMS`), or remove it without deleting saved runs. A failed update keeps the installed version. This replaces the pin to one version, which Sinkleberg proposed to raise to 1.1.2 in #1151.
+- **README:** removed the CodeFloe link and added the Radicle web link.
+
 ## 1.1.6 Beta 1 - Native: less work for the processor, and fixes for water and frame generation
 
 On our RTX 4070 SUPER with a Ryzen 9 7900X3D, Native was about 1.5 % faster than 1.1.5 at 4K and as fast at 1080p. The changes are aimed at slower processors, where we could not measure them.
