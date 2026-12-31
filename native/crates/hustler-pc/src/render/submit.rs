@@ -173,6 +173,7 @@ struct Ran {
     pair: usize,
     raw: Option<Box<super::dlss::raw::Flight>>,
     marks: Vec<u64>,
+    compactions: Option<Arc<super::rays::Compactions>>,
     _sharpen: Option<Arc<super::sharpen::Flight>>,
 }
 
@@ -371,7 +372,7 @@ impl Submission {
                         super::listing::ran(open.name, which);
                         labels::went("run", which, open.name, 0);
                         g.group.push(Some(cmd_list));
-                        g.ran.push(Ran { pair: open.number, raw, marks: open.marks, _sharpen: open.sharpen });
+                        g.ran.push(Ran { pair: open.number, raw, marks: open.marks, compactions: open.compactions, _sharpen: open.sharpen });
                         self.counts.ran[which].fetch_add(1, Relaxed);
                     } else {
                         self.lost(open, &self.counts.wrong);
@@ -500,8 +501,10 @@ impl Submission {
                 scratch.drop_scenes.clear();
                 scratch.drop_assets.clear();
                 let clock = clock::there();
-                for l in &scratch.completed {
-                    for Ran { pair, marks, raw, .. } in &l.ran {
+                for l in &mut scratch.completed {
+                    for Ran { pair, marks, raw, compactions, .. } in &mut l.ran {
+                        // Release arena ranges before waking the engine for this batch.
+                        *compactions = None;
                         if done != u64::MAX
                             && let Some(work) = raw
                         {
@@ -730,7 +733,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None });
+            return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, compactions: None, sharpen: None });
         }
         let kind_of = self.command_types[kind];
         // SAFETY: plain creations.
@@ -743,7 +746,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { scene: None, assets: None, allocator, list: list.clone(), cmd_list, kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None })
+        Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, compactions: None, sharpen: None })
     }
 
     fn send(&self, open: Open, token: usize) {

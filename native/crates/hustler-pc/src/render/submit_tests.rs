@@ -455,15 +455,19 @@ fn it_is_known_when_all_lists_of_a_time_are_through() {
     let Some(b) = Bench::new() else { return };
     b.put(&[7, 0]);
     let early = Instant::now();
-    let list = b.copy(false, 0, 1);
+    let mut list = b.copy(false, 0, 1);
+    let Order::Run(open) = &mut list else { unreachable!() };
+    let pin = Arc::downgrade(open.compactions.insert(Arc::default()));
     let then = Instant::now();
     assert!(b.s.through(early) && !b.s.through(then));
     let done: Arc<Word> = Arc::default();
     b.s.go(0, vec![list]);
+    assert_eq!(pin.strong_count(), 1);
     b.s.signal(0, &done, 1);
     while done.now() == 0 {
         b.s.land();
     }
+    assert_eq!(pin.strong_count(), 0);
     assert!(b.s.through(then) && b.has(2) == [7, 7]);
     // Another in the same memory is another.
     let open = b.s.open(false).unwrap();

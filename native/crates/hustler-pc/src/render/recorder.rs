@@ -165,6 +165,8 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
+    /// Only lists with ray compactions hold a reservation, through the queue fence or until discarded.
+    pub(super) compactions: Option<Arc<super::rays::Compactions>>,
     /// Only an upscale list can have a sharpening pass.
     pub(crate) sharpen: Option<Arc<super::sharpen::Flight>>,
 }

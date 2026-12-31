@@ -124,7 +124,7 @@ fn compaction_rejects_either_replaced_allocation_before_recording() {
         assert!(r.piece(replaced, 4096));
         r.built(replaced, &at(replaced), built, 512).unwrap();
         let before = [from, to].map(|a| at(a).beside);
-        assert_eq!(r.compact(from, &src, to, &dst, || panic!("recorded a stale copy")), Compaction::Changed);
+        assert_eq!(r.compact(from, &src, to, &dst, &mut None, || panic!("recorded a stale copy")), Compaction::Changed);
         assert_eq!([from, to].map(|a| at(a).beside), before);
         assert_eq!(at(to).built, Some(built));
     }
@@ -149,7 +149,7 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!(built(a, is, 4900), first, "the same place as long as it serves");
     let more = built(a, is, 6000);
     assert_ne!(more, first);
-    let compact = |from, to| r.compact(from, &r.at_for(from, None).unwrap(), to, &r.at_for(to, None).unwrap(), || {});
+    let compact = |from, to| r.compact(from, &r.at_for(from, None).unwrap(), to, &r.at_for(to, None).unwrap(), &mut None, || {});
     assert_eq!(compact(a, b), Compaction::Copied);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.

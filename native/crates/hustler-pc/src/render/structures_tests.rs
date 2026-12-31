@@ -319,6 +319,31 @@ fn a_reused_file_destination_traces_only_its_new_geometry() {
 }
 
 #[test]
+fn an_empty_compaction_fallback_keeps_its_arena_destination() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(mut s) = Scene::new() else { return };
+    let (record, from) = s.record_of(Inputs::of_nothing(), 0);
+    let rays = &s.d.r.rays;
+    let to = rays.take_stretch(rays.least).unwrap();
+    assert!(rays.piece(to, rays.least));
+    // SAFETY: the fixture owns the record and both allocations. The source lacks ALLOW_COMPACTION.
+    unsafe {
+        s.d.rec.build(&[record], &[from], &[]);
+        s.d.rec.make_small(&[from], &[to]);
+    }
+    assert_eq!(s.d.r.whys.lock().unwrap().remove("a structure to be made smaller that was not built for it"), Some(1));
+    assert!(rays.at(to).unwrap().1.is_some_and(|b| !b.small && !b.top));
+    assert_eq!(rays.counts.made_small.load(Relaxed), 0);
+    assert!(!rays.given_back(to, "") && !rays.piece(to, rays.least));
+    // Lose the recorder's scratch reference and outlive the frame delay before executing the open list.
+    drop(s.d.rec.bench.take());
+    (0..8).for_each(|_| rays.frame());
+    s.d.rec.end();
+    assert!(rays.piece(to, rays.least));
+    s.d.quiet();
+}
+
+#[test]
 fn a_failed_top_level_never_becomes_an_instance() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(mut s) = Scene::new() else { return };

@@ -228,7 +228,8 @@ impl Recorder {
                     continue;
                 };
                 debug_assert!(target.len != 0);
-                match r.rays.compact(from, &source, to, &target, || {
+                let pins = &mut self.open.as_mut().expect("a list is open").compactions;
+                match r.rays.compact(from, &source, to, &target, pins, || {
                     list.CopyRaytracingAccelerationStructure(to, from, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
                 }) {
                     Compaction::Copied => {}
@@ -236,7 +237,11 @@ impl Recorder {
                     Compaction::NotAllowed => {
                         r.why("a structure to be made smaller that was not built for it");
                         if !built.top {
+                            // The reservation prevents a replacement from being picked up by the normal build path.
                             self.structures(&[Job { of: Inputs::of_nothing(), to, again: false, size_to: 0, file: None }]);
+                            if let (Some(bench), Some(pin)) = (&self.bench, self.open.as_ref().and_then(|open| open.compactions.as_ref())) {
+                                pin.keep(&bench.buffer);
+                            }
                         }
                     }
                 }

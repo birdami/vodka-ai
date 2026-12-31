@@ -23,7 +23,7 @@ use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -386,11 +386,29 @@ pub(crate) struct Counts {
     allowed: AtomicU64,
 }
 
+/// Owned by the open list, then by the submitted batch until its fence passes.
+#[derive(Default)]
+pub(super) struct Compactions {
+    /// An empty fallback also uses the recorder's scratch buffer, which can grow before the list runs.
+    scratch: Mutex<Vec<ID3D12Resource>>,
+}
+
+impl Compactions {
+    pub(super) fn keep(&self, buffer: &ID3D12Resource) {
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if scratch.last() != Some(buffer) {
+            scratch.push(buffer.clone());
+        }
+    }
+}
+
 #[derive(Default)]
 struct Reservations {
     stretches: Vec<(u64, u64)>,
     /// Disjoint arena pieces by start, with their exclusive ends. A shifted reuse must not leave an old start live.
     live: BTreeMap<u64, u64>,
+    /// The engine can deal out overlapping pieces immediately, even before the first list is submitted.
+    pieces: Vec<(std::ops::Range<u64>, Weak<Compactions>)>,
 }
 
 /// See the module.
@@ -729,6 +747,7 @@ impl Rays {
         // Only the last piece beginning before the new end can overlap. The engine may replace a piece at its own start.
         let end = at + bytes;
         if held.live.range(..end).next_back().is_some_and(|(&start, &until)| start != at && at < until)
+            || held.pieces.iter().any(|(range, list)| at < range.end && range.start < end && list.strong_count() != 0)
             || self.structures.back(at, bytes).is_err()
         {
             self.counts.refused.fetch_add(1, Relaxed);
@@ -932,18 +951,32 @@ impl Rays {
     }
 
     /// Record the copy and transfer its triangle data under one lock. Once recorded, a stale copy cannot be cancelled.
-    pub(super) fn compact(&self, from: u64, source: &Taken, to: u64, target: &Taken, record: impl FnOnce()) -> Compaction {
+    pub(super) fn compact(&self, from: u64, source: &Taken, to: u64, target: &Taken, list: &mut Option<Arc<Compactions>>, record: impl FnOnce()) -> Compaction {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
         if from == to {
             return Compaction::Changed;
         }
+        // Same lock order as piece() and release().
+        let mut held = self.reservations();
         let mut taken = self.taken_write();
         let [Some(src), Some(dst)] = taken.get_disjoint_mut([&from, &to]) else { return Compaction::Changed };
         if src.generation != source.generation || dst.generation != target.generation || src.built != source.built {
             return Compaction::Changed;
         }
         let Some(built) = src.built else { return Compaction::Changed };
-        if built.flags & ALLOW_COMPACTION == 0 || built.small {
+        let allowed = built.flags & ALLOW_COMPACTION != 0 && !built.small;
+        if !allowed && built.top {
+            return Compaction::NotAllowed;
+        }
+        let pin = list.get_or_insert_with(Arc::default);
+        for (at, piece) in [(from, &*src), (to, &*dst)] {
+            if piece.dealt {
+                held.pieces.push((at..at + piece.len, Arc::downgrade(pin)));
+            }
+        }
+        drop(held);
+        if !allowed {
+            // The caller records an empty geometry instead. Its destination must stay reserved as well.
             return Compaction::NotAllowed;
         }
         record();
@@ -983,7 +1016,10 @@ impl Rays {
     }
 
     pub(super) fn frame(&self) {
+        let mut held = self.reservations();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        held.pieces.retain(|(_, list)| list.strong_count() != 0);
+        drop(held);
         self.structures.frame(now);
         self.pool.frame(now);
     }
