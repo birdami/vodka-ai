@@ -170,7 +170,7 @@ struct Pair {
 
 /// Kept from recording through the fence of the batch that actually ran it.
 struct Ran {
-    _heap: Option<Arc<super::views::Heap>>,
+    _heap: Option<Arc<super::views::Visible>>,
     pair: usize,
     raw: Option<Box<super::dlss::raw::Flight>>,
     marks: Vec<u64>,
