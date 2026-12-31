@@ -402,11 +402,19 @@ impl Compactions {
     }
 }
 
+struct PendingCopy {
+    list: Weak<Compactions>,
+    frame: u64,
+    endpoints: [u64; 2],
+    beside: Option<u64>,
+}
+
 #[derive(Default)]
 struct Reservations {
     stretches: Vec<(u64, u64)>,
     /// Disjoint arena pieces by start, with their exclusive ends. A shifted reuse must not leave an old start live.
     live: BTreeMap<u64, u64>,
+    copies: Vec<PendingCopy>,
     /// The engine can deal out overlapping pieces immediately, even before the first list is submitted.
     pieces: Vec<(std::ops::Range<u64>, Weak<Compactions>)>,
 }
@@ -969,6 +977,12 @@ impl Rays {
             return Compaction::NotAllowed;
         }
         let pin = list.get_or_insert_with(Arc::default);
+        held.copies.push(PendingCopy {
+            list: Arc::downgrade(pin),
+            frame: self.frame.load(Relaxed),
+            endpoints: [from, to],
+            beside: src.beside.map(|(place, _)| place),
+        });
         for (at, piece) in [(from, &*src), (to, &*dst)] {
             if piece.dealt {
                 held.pieces.push((at..at + piece.len, Arc::downgrade(pin)));
@@ -1019,9 +1033,22 @@ impl Rays {
         let mut held = self.reservations();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
         held.pieces.retain(|(_, list)| list.strong_count() != 0);
+        // Only lists that outlive Ends' timeout can still be in flight when their field allocations are due.
+        // Keep those ranges alone so an abandoned list cannot starve the rest of the renderer.
+        let (mut structures, mut pool) = (Vec::new(), Vec::new());
+        held.copies.retain(|copy| {
+            if copy.list.strong_count() == 0 {
+                return false;
+            }
+            if copy.frame + super::field::FRAMES <= now {
+                structures.extend(copy.endpoints);
+                pool.extend(copy.beside);
+            }
+            true
+        });
         drop(held);
-        self.structures.frame(now);
-        self.pool.frame(now);
+        self.structures.frame_keeping(now, &structures);
+        self.pool.frame_keeping(now, &pool);
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.

@@ -132,6 +132,38 @@ fn compaction_rejects_either_replaced_allocation_before_recording() {
 }
 
 #[test]
+fn compaction_keeps_both_ranges_until_the_list_retires() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let built = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
+    let at = |a| r.at_for(a, None).unwrap();
+    let mut list = None;
+    let mut copy = |from, to| {
+        r.built(from, &at(from), built, 256).unwrap();
+        assert_eq!(r.compact(from, &at(from), to, &at(to), &mut list, || {}), Compaction::Copied);
+    };
+
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    copy(a, b);
+    let c = r.take_stretch(12288).unwrap();
+    let d = c + 4096;
+    assert!(r.piece(c, 4096) && r.piece(d, 4096));
+    copy(c, d);
+    let other = r.take(4096).unwrap();
+    assert!(r.given_back(a, "") && r.given_back(b, "") && r.given_back(other, ""));
+    assert!(!r.given_back(c, "") && !r.given_back(d, ""));
+    // Even if stalled lists stop holding back the frame counter, the field and the engine must wait.
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.take(4096), Some(other), "unrelated memory still retires");
+    assert!(!r.piece(c + ALIGN, ALIGN) && !r.piece(d, 4096));
+    assert!(r.piece(d + 4096, 4096), "an adjacent range is free");
+    drop(list);
+    assert!(r.piece(c, 4096) && r.piece(d, 4096));
+    r.frame();
+    assert_eq!([r.take(4096).unwrap(), r.take(4096).unwrap()], [a, b]);
+}
+
+#[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some((_gpu, r)) = rays() else { return };
