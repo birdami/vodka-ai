@@ -418,7 +418,11 @@ impl Recorder {
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
         let is = Built { flags: job.of.wanted(), sum, top, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, target, is, kept).ok_or("a ray destination changed during its build")?;
+        let Some(place) = all.built(job.to, target, is, kept) else {
+            // This job is obsolete. An error would ask the caller to retry the same allocation with empty geometry.
+            r.why("a ray destination changed during its build");
+            return Ok(());
+        };
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
