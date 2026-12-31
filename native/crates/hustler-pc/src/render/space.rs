@@ -1963,6 +1963,7 @@ impl Space {
             }
         }
         self.map(&mut b, runs)?;
+        self.counts.over_seams.fetch_add(to.saturating_sub(seam), Relaxed);
         for g in seam..to {
             self.set_also_before(g, true);
         }
@@ -3123,6 +3124,7 @@ mod tests {
             .arena(address, len, 216 << 17, 128 << 20)
             .expect("the frame arena");
         assert!(space.backed_in_window(address, len));
+        assert_eq!(space.counts.over_seams.load(Relaxed), 3649 - 2834);
         assert!(space.known_bytes(seam + 16, 16).is_some());
 
         let bytes = bytes_of(7, 96);
@@ -3136,6 +3138,46 @@ mod tests {
         assert_eq!(gpu.read_buffer(next, offset, 64), bytes[32..]);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
         println!("verified GPU readback through both address windows");
+    }
+
+    #[test]
+    fn the_ordinary_frame_arena_overlap_crosses_an_address_seam() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        if space.mapper.twins.is_none() {
+            return;
+        }
+        let seam = 4 * STEP;
+        let address = seam - ROUND - GRANULE;
+        let len = 2 * ROUND;
+        // The rounded prefix ends a tile before the window seam. The ordinary overlap
+        // continues two tiles into the next window, before the GPU copy begins.
+        let read = ROUND + 3 * GRANULE + 16;
+        let cpu = space.arena(address, len, GRANULE, read).expect("the frame arena");
+        assert_eq!(space.counts.over_seams.load(Relaxed), 7);
+        assert!(space.backed_in_window(address, len));
+        let bytes = bytes_of(11, 64);
+        let at = cpu + (seam - address) as usize - 32;
+        // SAFETY: this test owns both tiles around the seam.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let (first, offset) = space.place(seam - 32).expect("the first window");
+        let (second, next) = space.place(seam).expect("the following window");
+        assert_eq!(gpu.read_buffer(first, offset, 64), bytes);
+        assert_eq!(gpu.read_buffer(second, next, 32), bytes[32..]);
+
+        let tail = seam + 2 * GRANULE;
+        let at = cpu + (tail - address) as usize - 32;
+        // SAFETY: this test owns the ordinary tile and the adjoining CPU-readable tail.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let (window, offset) = space.place(tail - 32).expect("the ordinary overlap and copied tail");
+        assert_eq!(gpu.read_buffer(window, offset, 32), bytes[..32]);
+        assert_eq!(gpu.read_buffer(window, offset + 32, 32), vec![0; 32]);
+        // SAFETY: as above.
+        assert!(unsafe { space.written_back(at, bytes.len()) });
+        assert_eq!(gpu.read_buffer(window, offset, 64), bytes);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified non-ReBAR overlap on both sides of the window seam and the copied tail");
     }
 
     #[test]
