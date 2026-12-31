@@ -39,8 +39,9 @@ macro_rules! program {
 }
 
 /// By rising hash.
-static PROGRAMS: [Program; 21] = [
+static PROGRAMS: [Program; 22] = [
     program!(Compute, "compute", "191ecaed66eea3b1", 0x9c3516e271b6c488),
+    program!(Compute, "compute", "2561af9577c47289", 0xfa2ddbb782bf416a),
     program!(Compute, "compute", "2da4beb386509b77", 0xef707c4304f486fa),
     program!(Compute, "compute", "2dc364df5d3278b8", 0xf4e33f7ffdbc4c7c),
     program!(Compute, "compute", "2f03a2df10503cef", 0x39e791c71c4d5e4f),

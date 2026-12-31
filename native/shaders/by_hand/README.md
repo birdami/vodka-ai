@@ -17,8 +17,8 @@ Nearly all of the work written by hand is that of **recompdev/Tequila** (`shader
 
 ## How they are built
 
-`crates/hustler-pc/build.rs` compiles all 21 from the sources in this folder with the build's own dxc, like the renderer's other helper shaders. No finished
-program of theirs is kept in the repository, and none is made from the pack. `191ecaed66eea3b1`, `2dc364df5d3278b8`, `b8f3f7979d6bbc50`, and `eae3498e6553afa8` are ports of `shaders/replace/<hash>.compute.hlsl` of this repository with the
+`crates/hustler-pc/build.rs` compiles all 22 from the sources in this folder with the build's own dxc, like the renderer's other helper shaders. No finished
+program of theirs is kept in the repository, and none is made from the pack. `191ecaed66eea3b1`, `2561af9577c47289`, `2dc364df5d3278b8`, `b8f3f7979d6bbc50`, and `eae3498e6553afa8` are ports of `shaders/replace/<hash>.compute.hlsl` of this repository with the
 registers of the pack (`191ecaed66eea3b1` and `b8f3f7979d6bbc50` keep the console's 8-bit tile packing used by the pack).
 
 `LARP_PC_RENDER_SWAP=<folder>` tries a changed one without a build. When the translator binds a program otherwise, its registers have to be compared again and its
@@ -77,3 +77,5 @@ On an NVIDIA RTX 5070 (Windows 11, 1.1.6-beta.1 pack, 2560x1440 internal render 
 | `191ecaed66eea3b1` | tiled shadow cascades + contact shadows | 0.499 -> 0.150 ms (-70.0 %) | 1.341 -> 0.339 ms (-74.7 %) | none (bit-identical) |
 | `b8f3f7979d6bbc50` | writes 16x16 raster tile classification lists | 0.134 -> 0.005 ms (-96.5 %) | 0.134 -> 0.005 ms (-96.5 %) | none (bit-identical) |
 | `eae3498e6553afa8` | counts 16x16 raster tile classification bins | 0.133 -> 0.002 ms (-98.6 %) | 0.133 -> 0.002 ms (-98.5 %) | none (bit-identical) |
+
+On an NVIDIA RTX 5070 (Windows 11, 1.1.6-beta.1 pack, 2560x1440 internal render resolution via 3840x2160), `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`) reduces isolated night-fog GPU time from `1.442 ms` to `0.025 ms` (-98.3%) with bit-identical output (`0` differing words, zero D3D12 debug complaints).
