@@ -1848,14 +1848,23 @@ impl Space {
     /// of the card. The rest it reads too (lists of things placed in the world, for one, some thousands a frame): that is ordinary memory for
     /// the processor and other memory for the card, which gets there what the engine is done with ([`Self::written_back`]).
     pub(crate) fn arena(&self, address: u64, len: u64, named: u64, read: u64) -> Result<usize, String> {
-        if address % GRANULE != 0 || !Self::holds(address, len) || address / STEP != (address + len - 1) / STEP {
-            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule of one window"));
+        if address % GRANULE != 0 || len == 0 || len > STEP || !Self::holds(address, len) {
+            return Err(format!(
+                "an arena of {len} bytes at {address:#x} does not fit an aligned window"
+            ));
         }
         let tiles = len.div_ceil(GRANULE);
         let mut b = self.lock();
         let (from, to) = (address / GRANULE, address / GRANULE + tiles);
         if (from..to).any(|g| b.places.contains_key(&g)) || self.arena.get().is_some() {
             return Err("something lies in the arena already".into());
+        }
+        let window = from / PER;
+        let window_start = window * PER;
+        let seam = window_start + PER;
+        if to > seam {
+            self.window(window)?;
+            self.window(window + 1)?;
         }
         // When ReBAR is active (`twins.is_none()`), place the CPU-only ordinary tail directly at
         // `a.cpu + exact_card * GRANULE` via `VirtualAlloc` (64 KiB granularity, so `over == 0`
@@ -1906,13 +1915,38 @@ impl Space {
         // (From which heap, for which tile on, from which of the heap's on, how many.)
         let parts = [(first, 0, 0, card), (ordinary, card, before, over), (second, card + over, over, own - over)];
         for (heap, tile, at, count) in parts.into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: at as u32, tiles: count as u32 });
+            let first_tile = from + tile;
+            runs.push(Run {
+                window,
+                earlier: 0,
+                to: (first_tile - window_start) as u32,
+                heap,
+                from: at as u32,
+                tiles: count as u32,
+            });
+            // A view starting before the seam uses the first window's second
+            // half. A view starting after it uses the next window's first half.
+            let next_start = first_tile.max(seam);
+            let end = first_tile + count;
+            if next_start < end {
+                runs.push(Run {
+                    window: window + 1,
+                    earlier: 0,
+                    to: (next_start - seam) as u32,
+                    heap,
+                    from: (at + next_start - first_tile) as u32,
+                    tiles: (end - next_start) as u32,
+                });
+            }
             for t in 0..count {
                 b.places.insert(from + tile + t, (heap, (at + t) as u32));
                 runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: (at + t) as u32, tiles: 1 }));
             }
         }
         self.map(&mut b, runs)?;
+        for g in seam..to {
+            self.set_also_before(g, true);
+        }
         for (tile, g) in (from..to).enumerate() {
             *b.held.entry(g).or_default() += 1;
             self.set_granule(g, cpu + tile * GRANULE as usize);
@@ -3026,6 +3060,35 @@ mod tests {
             assert_eq!(space.counts.buffers.bytes(), local_before, "round {round} local allocation leaked");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_frame_arena_is_visible_on_both_sides_of_an_address_seam() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        // Recreate the 228 MiB startup allocation at an arbitrary 2 GiB seam.
+        // The seam lands in the part of the arena that the CPU also reads.
+        let seam = 4 * STEP;
+        let address = seam - 2834 * GRANULE;
+        let len = 3649 * GRANULE;
+        let cpu = space
+            .arena(address, len, 216 << 17, 128 << 20)
+            .expect("the frame arena");
+        assert!(space.backed_in_window(address, len));
+        assert!(space.known_bytes(seam + 16, 16).is_some());
+
+        let bytes = bytes_of(7, 96);
+        let write_at = cpu + (seam - address) as usize - 32;
+        // SAFETY: this test owns the arena, including both tiles.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), write_at as *mut u8, bytes.len()) };
+        assert!(unsafe { space.written_back(write_at, bytes.len()) });
+        let (first, start) = space.place(seam - 32).expect("the first window");
+        let (next, offset) = space.place(seam).expect("the following window");
+        assert_eq!(gpu.read_buffer(first, start, 96), bytes);
+        assert_eq!(gpu.read_buffer(next, offset, 64), bytes[32..]);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified GPU readback through both address windows");
     }
 
     #[test]
