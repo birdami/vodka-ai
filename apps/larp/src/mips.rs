@@ -1759,7 +1759,7 @@ extern "system" fn release(texture: u64) -> u64 {
     let t = at();
     // SAFETY: the title passes a live texture and consumes the parts synchronously.
     unsafe {
-        release_with(texture, |parts| {
+        release_with(texture, larp_hle::texevents::owned_released, |parts| {
             t.call1(t.m.calls.release_parts, parts.at() as u64);
         });
     }
@@ -1769,7 +1769,11 @@ extern "system" fn release(texture: u64) -> u64 {
 /// # Safety
 /// The texture and any depth attributes must be live and writable for
 /// the duration of the title's release. The callback must consume the parts.
-unsafe fn release_with(texture: u64, release_parts: impl FnOnce(&Block<32>)) {
+unsafe fn release_with(
+    texture: u64,
+    owned_released: impl FnOnce(u64),
+    release_parts: impl FnOnce(&Block<32>),
+) {
     let tex = texture as usize;
     // SAFETY: the title's texture, its attribute list and functions; the
     // parts block lives through the call.
@@ -1832,6 +1836,10 @@ unsafe fn release_with(texture: u64, release_parts: impl FnOnce(&Block<32>)) {
                     std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
                 free(at, 0, 0x8000);
             }
+        }
+        // Before the title's heap has the range and can hand it out again.
+        if address != 0 && !layer::is_handle(address) {
+            owned_released(address);
         }
         // 0x144FB04BC
         release_parts(&parts);
@@ -2757,15 +2765,41 @@ mod row_tests {
             let mut released = None;
             // SAFETY: a complete non-depth fixture without an owned GPU address.
             unsafe {
-                release_with(tex.at_mut() as u64, |parts| {
-                    released = Some((parts.get64(0), parts.get64(8)));
-                });
+                release_with(
+                    tex.at_mut() as u64,
+                    |_| unreachable!("it owns no memory"),
+                    |parts| released = Some((parts.get64(0), parts.get64(8))),
+                );
             }
             assert_eq!(released, Some((object, 0)));
             assert_eq!(tex.get64(0x18), memory);
             assert_eq!(tex.get64(0x20), 0);
         }
         assert!(WARNED[Warn::ReleaseFlag40 as usize].load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn release_lets_go_of_owned_memory_before_giving_it_back() {
+        const AT: u64 = 0x7FFF_5000_0000;
+        let cases: [(u32, &[(&str, u64)]); 2] = [
+            (0, &[("given back", 0)]),
+            (4, &[("let go", AT), ("given back", AT)]),
+        ];
+        for (flags, expected) in cases {
+            let mut tex = Block::<0x50>::new();
+            tex.u32(0x10, flags);
+            tex.u64(0x18, AT);
+            let steps = std::cell::RefCell::new(Vec::new());
+            // SAFETY: a complete non-depth fixture without a resource object.
+            unsafe {
+                release_with(
+                    tex.at_mut() as u64,
+                    |address| steps.borrow_mut().push(("let go", address)),
+                    |parts| steps.borrow_mut().push(("given back", parts.get64(8))),
+                );
+            }
+            assert_eq!(steps.into_inner(), expected);
+        }
     }
 
     #[test]
@@ -2776,7 +2810,11 @@ mod row_tests {
         tex.u64(0x18, handle);
         // SAFETY: non-depth fixture with a live loaded handle and no owned address.
         unsafe {
-            release_with(tex.at_mut() as u64, |_| assert!(layer::is_loaded(handle)));
+            release_with(
+                tex.at_mut() as u64,
+                |_| unreachable!("it owns no memory"),
+                |_| assert!(layer::is_loaded(handle)),
+            );
         }
         assert!(!layer::is_loaded(handle));
         assert_eq!(tex.get64(0x18), handle);
