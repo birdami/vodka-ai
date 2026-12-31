@@ -1246,16 +1246,7 @@ impl Recorder {
         }
         self.tracker.wrote(&output);
         let mut all: Vec<_> = [&color, &depth, &motion, &output].into_iter().chain(&exposure).chain(&reactive).chain(&transparency).cloned().collect();
-        let sources = rr.and_then(|request| {
-            let began = std::time::Instant::now();
-            loop {
-                let got = r.rr.sources(&r.textures, request, r.ends.all(), &color, &output);
-                if got.is_some() || std::env::var_os("LARP_RAW_WAIT").is_none() || !crate::settings::raw_running() || began.elapsed() >= std::time::Duration::from_millis(30) {
-                    return got;
-                }
-                std::thread::sleep(std::time::Duration::from_micros(200));
-            }
-        });
+        let sources = rr.and_then(|request| r.rr.sources(&r.textures, request, r.ends.all(), &color, &output));
         if let Some(inputs) = &sources {
             for tex in &inputs.textures {
                 if !all.iter().any(|t| t.id == tex.id) { all.push(tex.clone()); }
@@ -1274,36 +1265,62 @@ impl Recorder {
             exposure: exposure.as_ref().map(|t| &t.resource),
             output: &output.resource,
         };
-        let record = |rec: &mut Self, list: &ID3D12GraphicsCommandList7| {
+        let convert = |rec: &mut Self, list: &ID3D12GraphicsCommandList7, given: &mut super::dlss::Given| {
             if let Some(inputs) = &sources {
                 let first = rec.ring_slots(super::rr::DESCRIPTORS);
                 given.guides = r.rr.convert(r, list, first, inputs, &color).inspect_err(|why| r.why(why)).ok();
             }
-            let converted = given.guides.as_ref().map(Arc::as_ptr);
-            let raw_request = rr.filter(|_| crate::settings::raw_running());
-            if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
-                if std::env::var_os("LARP_RAW_WAIT").is_some() {
-                    let began = std::time::Instant::now();
-                    let frame = raw::Frame::now(r.ends.all());
-                    let mut now = r.rr.raw.seen(&depth, request, frame);
-                    while !(now[0] && now[1] && now[2]) && began.elapsed() < std::time::Duration::from_millis(30) {
-                        std::thread::sleep(std::time::Duration::from_micros(200));
-                        now = r.rr.raw.seen(&depth, request, frame);
+        };
+        let raw_request = rr.filter(|_| crate::settings::raw_running());
+        let mut late = None;
+        if raw_request.is_some() {
+            let done = unsafe {
+                self.aside_with(&all, |rec, list| {
+                    convert(rec, list, &mut given);
+                    if let Some(guides) = &given.guides {
+                        rec.open.as_mut().expect("a list is open").retain(guides.clone());
                     }
-                }
-                let first = rec.ring_slots(super::rr::raw::DESCRIPTORS);
-                let ticket = rec.open.as_mut().unwrap().raw().ticket.clone();
-                given.guides = raw::passes().filter(|_| !rec.compute_queue).and_then(|passes| {
-                    let context = super::rr::raw::Context { device: &r.device, views: &r.views, frame: raw::Frame::now(r.ends.all()) };
-                    r.rr.raw.convert(passes, &context, list, first, request, &depth, [reactive.as_ref(), transparency.as_ref()], &guides, &ticket)
-                        .inspect_err(|why| {
+                })
+            };
+            if !done {
+                return Err("there is no list for it".into());
+            }
+            if given.guides.is_some() && !self.compute_queue {
+                late = self.late_raw();
+            }
+        }
+        let record = |rec: &mut Self, list: &ID3D12GraphicsCommandList7| {
+            if raw_request.is_none() {
+                convert(rec, list, &mut given);
+            }
+            let converted = given.guides.as_ref().map(Arc::as_ptr);
+            if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
+                given.guides = late.take().and_then(|slot| {
+                    let passes = raw::passes()?;
+                    let first = rec.ring_slots(super::rr::raw::DESCRIPTORS);
+                    let ticket = rec.open.as_mut().unwrap().raw().ticket.clone();
+                    let frame = raw::Frame::now(r.ends.all());
+                    let reserved = r.rr.raw.reserve(passes, frame, request.size, &guides, &ticket).inspect_err(|why| r.why(why)).ok()?;
+                    let (r, depth, base, filled) = (rec.r.clone(), depth.clone(), guides.clone(), reserved.clone());
+                    let masks = [reactive.clone(), transparency.clone()];
+                    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move |list: &ID3D12GraphicsCommandList7| {
+                        let context = super::rr::raw::Context { device: &r.device, views: &r.views, frame };
+                        let made = r
+                            .rr
+                            .raw
+                            .record(passes, &context, list, first, request, &depth, [masks[0].as_ref(), masks[1].as_ref()], &ticket, &filled)
+                            .and_then(|_| {
+                                let ordered = r.rr.raw.producers(frame, request.size).iter().all(|p| p.precedes(&ticket, false));
+                                ordered.then_some(()).ok_or("The ray producer has not reached the resolve queue.")
+                            });
+                        if let Err(why) = made {
                             r.why(why);
-                        }).ok()
+                            super::rr::raw::State::refuse(list, &filled);
+                        }
+                        drop(base);
+                    }) as super::submit::Record);
+                    Some(reserved)
                 });
-                if given.guides.is_some() {
-                    let producers = r.rr.raw.producers(raw::Frame::now(r.ends.all()), request.size);
-                    rec.open.as_mut().unwrap().raw().after.extend(producers);
-                }
                 rec.open.as_mut().unwrap().raw().keep.push(Box::new(guides));
             }
             super::layouts::to_write(list, &output, true);
@@ -2457,6 +2474,24 @@ impl Recorder {
     }
 
     /// `count` slots of the ring in a row.
+    fn late_raw(&mut self) -> Option<Arc<Mutex<Option<super::submit::Record>>>> {
+        let engine = unsafe { super::objects::List::at(self.token) }?;
+        let open = self.r.lists.open(false).inspect_err(|why| self.r.why(why)).ok()?;
+        unsafe { open.list.SetDescriptorHeaps(&self.r.views.heaps()) };
+        let slot: Arc<Mutex<Option<super::submit::Record>>> = Default::default();
+        let filled = slot.clone();
+        engine.put(super::submit::Order::Late(
+            open,
+            Box::new(move |list| {
+                let work = filled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                if let Some(work) = work {
+                    work(list);
+                }
+            }),
+        ));
+        Some(slot)
+    }
+
     fn ring_slots(&mut self, count: u32) -> u32 {
         debug_assert!(count <= BLOCK);
         if self.ring.1 + count > BLOCK {

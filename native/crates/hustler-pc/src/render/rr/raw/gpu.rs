@@ -208,7 +208,6 @@ pub(super) struct Lease {
     _inputs: Inputs,
     _clock: Resource,
     _bias: Option<Scratch>,
-    _mismatch: Scratch,
     _masks: [Option<Arc<Tex>>; 2],
 }
 
@@ -217,21 +216,6 @@ impl State {
         let frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
         let Some((_, _, seen)) = frames.iter().find(|(f, s, _)| *f == now && *s == size) else { return Vec::new() };
         [&seen.material, &seen.energy].into_iter().filter_map(|t| t.get().ok().flatten().cloned()).collect()
-    }
-    pub(in crate::render) fn seen(&self, depth: &Arc<Tex>, request: Request, now: Frame) -> [bool; 6] {
-        let frames = self.frames.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some((_, _, seen)) = frames.iter().find(|(f, s, _)| *f == now && *s == request.size) else { return [false; 6] };
-        let trace = frames.iter().filter(|(f, s, _)| now.accepts(*f) && *s == request.size).any(|(_, _, view)| {
-            view.traces.iter().any(|t| Arc::ptr_eq(&t.data.depth.tex, depth) && t.data.camera.matches(request.size, request.jitter))
-        });
-        [
-            trace,
-            seen.material.get().ok().flatten().is_some(),
-            seen.energy.get().ok().flatten().is_some(),
-            seen.water.get().ok().flatten().is_some(),
-            seen.owners.get().ok().flatten().is_some(),
-            seen.glass.get().ok().flatten().is_some(),
-        ]
     }
     fn inputs(
         &self,
@@ -260,7 +244,7 @@ impl State {
                 view.traces.iter().rev().find(|t| {
                     Arc::ptr_eq(&t.data.depth.tex, depth)
                         && t.data.camera.matches(request.size, request.jitter)
-                        && (std::env::var_os("LARP_RAW_WAIT").is_some() || t.ordered(consumer, false))
+                        && (t.ordered(consumer, false))
                 }).map(|trace| (frame.present, trace))
             })
             .max_by_key(|(present, _)| *present)
@@ -268,7 +252,7 @@ impl State {
             .ok_or("No raw trace matches the current depth, jitter and queue.")?;
         let water = match (seen.water.get()?, seen.owners.get()?) {
             (Some(water), Some(owners))
-                if std::env::var_os("LARP_RAW_WAIT").is_some() || water.ordered(consumer, false) && owners.ordered(consumer, false) =>
+                if water.ordered(consumer, false) && owners.ordered(consumer, false) =>
             {
                 Some((water.data.clone(), owners.data.clone()))
             }
@@ -276,7 +260,7 @@ impl State {
             _ => return Err("The raw water surface and owners are incomplete."),
         };
         let glass = match seen.glass.get()? {
-            Some(layer) if std::env::var_os("LARP_RAW_WAIT").is_some() || layer.ordered(consumer, false) => Some(layer.data.clone()),
+            Some(layer) if layer.ordered(consumer, false) => Some(layer.data.clone()),
             Some(_) => return Err("The glass layer has not reached the graphics queue."),
             None => None,
         };
@@ -287,6 +271,7 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub fn convert(
         &self,
         passes: &Passes,
@@ -299,14 +284,59 @@ impl State {
         base: &Guides,
         consumer: &Arc<Ticket>,
     ) -> Result<Arc<Guides>> {
+        let mut guides = self.reserve(passes, r.frame, request.size, base, consumer)?;
+        let matrices = self.record(passes, r, list, first, request, depth, masks, consumer, &guides)?;
+        if let Some(guide) = Arc::get_mut(&mut guides).and_then(|g| g.raw.as_mut()) {
+            guide.matrices = Some(matrices);
+        }
+        Ok(guides)
+    }
+
+    pub fn reserve(&self, passes: &Passes, frame: Frame, size: Size, base: &Guides, consumer: &Arc<Ticket>) -> Result<Arc<Guides>> {
+        if size != base.size || size.contains(&0) {
+            return Err("The converted guide extent does not match this view.");
+        }
+        let output = |format| passes.scratch(Key::Texture(size, format, true), consumer);
+        let word = |heap| passes.scratch(Key::Buffer(4, heap), consumer);
+        let raw = Guide {
+            reactive: output(DXGI_FORMAT_R8_UNORM)?,
+            hit: output(DXGI_FORMAT_R16_FLOAT)?,
+            stamp: word(D3D12_HEAP_TYPE_DEFAULT).map_err(|_| "No GPU stamp result.")?,
+            mismatch: word(D3D12_HEAP_TYPE_READBACK).map_err(|_| "No stamp readback.")?,
+            matrices: None,
+            frame,
+            evaluated: Default::default(),
+            lease: Default::default(),
+        };
+        Ok(Arc::new(Guides { size: base.size, resources: base.resources.clone(), raw: Some(raw) }))
+    }
+
+    pub fn refuse(list: &List, guides: &Guides) {
+        let Some(guide) = guides.raw.as_ref() else { return };
+        write(list, &guide.stamp, [1]);
+        transition(list, &guide.stamp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        unsafe { list.CopyBufferRegion(&*guide.mismatch, 0, &*guide.stamp, 0, 4) };
+        transition(list, &guide.stamp, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    }
+
+    pub fn record(
+        &self,
+        passes: &Passes,
+        r: &Context<'_>,
+        list: &List,
+        first: u32,
+        request: Request,
+        depth: &Arc<Tex>,
+        masks: [Option<&Arc<Tex>>; 2],
+        consumer: &Arc<Ticket>,
+        base: &Guides,
+    ) -> Result<[[[f32; 4]; 4]; 2]> {
         if r.device != &passes.device {
             return Err("The raw reflection passes belong to a different device.");
         }
         let frame = r.frame;
         let [w, h] = request.size;
-        if request.size != base.size || request.size.contains(&0) {
-            return Err("The converted guide extent does not match this view.");
-        }
+        let guide = base.raw.as_ref().ok_or("No raw guide was reserved.")?;
         let inputs = self.inputs(depth, request, frame, consumer)?;
         let trace = &inputs.trace;
         if !trace.depth.current(&r.views.textures) {
@@ -331,12 +361,8 @@ impl State {
             Ok(Some(srv(format)))
         };
         let views = [mask_view(masks[0])?, mask_view(masks[1])?];
-        let output = |format| passes.scratch(Key::Texture(request.size, format, true), consumer);
         let word = |heap| passes.scratch(Key::Buffer(4, heap), consumer);
-        let reactive = output(DXGI_FORMAT_R8_UNORM)?;
-        let hit = output(DXGI_FORMAT_R16_FLOAT)?;
-        let mismatch = word(D3D12_HEAP_TYPE_DEFAULT).map_err(|_| "No GPU stamp result.")?;
-        let read = word(D3D12_HEAP_TYPE_READBACK).map_err(|_| "No stamp readback.")?;
+        let (reactive, hit, mismatch, read) = (&guide.reactive, &guide.hit, &guide.stamp, &guide.mismatch);
         let clock = passes.clock.clone();
         let bias = inputs.water.as_ref().map(|_| word(D3D12_HEAP_TYPE_DEFAULT)).transpose()?;
         // Reserve everything before recording the first command. A later
@@ -373,11 +399,11 @@ impl State {
         trace.stamp.read_by(consumer);
         bind_buffer(first + 4, &trace.stamp, 21);
         bind_buffer(first + 5, &clock, 1);
-        bind_output(first + 6, &hit);
+        bind_output(first + 6, hit);
         // Typed RWBuffer<uint>, one element. This is a UAV, not a raw SRV.
         r.views.texture(
             first + 7,
-            &mismatch,
+            mismatch,
             Some(&[42, 1, 0, 0, 1, 0, 0, 0, 0, 0]),
             true,
         );
@@ -388,10 +414,10 @@ impl State {
         distances[16] = camera.depth_bias();
         distances[17..19].copy_from_slice(&request.jitter.map(f32::to_bits));
         distances[19] = frame.present as u32;
-        layouts::writable(list, &[&hit], true);
+        layouts::writable(list, &[&**hit], true);
         transition(
             list,
-            &mismatch,
+            mismatch,
             D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         );
@@ -408,14 +434,14 @@ impl State {
         transition(list, &clock, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         transition(
             list,
-            &mismatch,
+            mismatch,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         );
         // SAFETY: the shared distance pass wrote one dword. The readback
         // belongs to this list and is mapped only once its fence completes.
-        unsafe { list.CopyBufferRegion(&*read, 0, &*mismatch, 0, 4) };
-        layouts::writable(list, &[&hit], false);
+        unsafe { list.CopyBufferRegion(&**read, 0, &**mismatch, 0, 4) };
+        layouts::writable(list, &[&**hit], false);
         if let (Some((water, owners)), Some(bias)) = (&inputs.water, &bias) {
             let at = first + 8;
             water.surface.bind(r.views, at, consumer);
@@ -424,7 +450,7 @@ impl State {
             water.hit.bind(r.views, at + 3, consumer);
             owners.bind(r.views, at + 4, consumer);
             bind_buffer(at + 5, bias, 1);
-            let targets = [specular, normals, &hit];
+            let targets = [specular, normals, &**hit];
             for (i, target) in targets.iter().enumerate() {
                 bind_output(at + 6 + i as u32, target);
             }
@@ -444,7 +470,7 @@ impl State {
             glass.hit.bind(r.views, at + 2, consumer);
             glass.owners.bind(r.views, at + 3, consumer);
             // Native has no raw specular motion pass. Diffuse occupies u3.
-            let targets = [specular, normals, &hit, diffuse];
+            let targets = [specular, normals, &**hit, diffuse];
             for (i, target) in targets.iter().enumerate() {
                 bind_output(at + 4 + i as u32, target);
             }
@@ -466,37 +492,23 @@ impl State {
                 r.views.null(slot, 4);
             }
         }
-        bind_output(at + 3, &reactive);
+        bind_output(at + 3, reactive);
         let args = [
             w,
             h,
             u32::from(masks[0].is_some()),
             u32::from(masks[1].is_some()),
         ];
-        layouts::writable(list, &[&reactive], true);
+        layouts::writable(list, &[&**reactive], true);
         run(&passes.mask, r.views, list, at, &args, request.size, 8);
-        layouts::writable(list, &[&reactive], false);
-        let lease = Lease {
+        layouts::writable(list, &[&**reactive], false);
+        *guide.lease.lock().unwrap_or_else(PoisonError::into_inner) = Some(Lease {
             _inputs: inputs,
             _clock: clock,
             _bias: bias,
-            _mismatch: mismatch,
             _masks: masks.map(|t| t.cloned()),
-        };
-        let raw = Guide {
-            hit,
-            matrices,
-            reactive,
-            frame,
-            mismatch: read,
-            evaluated: Default::default(),
-            _lease: lease,
-        };
-        Ok(Arc::new(Guides {
-            size: base.size,
-            resources: base.resources.clone(),
-            raw: Some(raw),
-        }))
+        });
+        Ok(matrices)
     }
 }
 

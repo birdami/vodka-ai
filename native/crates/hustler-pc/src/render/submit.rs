@@ -351,6 +351,7 @@ impl Submission {
         for order in orders {
             let order = match order {
                 Order::Late(open, record) => {
+                    self.flush(which, &mut g);
                     record(&open.list);
                     if unsafe { open.list.Close() }.is_err() {
                         self.lost(open, &self.counts.wrong);

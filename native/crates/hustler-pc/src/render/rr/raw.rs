@@ -965,7 +965,7 @@ impl<T> Recorded<T> {
                 None if self.current.is_none() && self.pending.len() == 1 && value.is_some() => {
                     return Ok(value.as_ref());
                 }
-                None if value.is_none() && std::env::var_os("LARP_RAW_WAIT").is_some() => continue,
+                None if value.is_none() && std::env::var_os("LARP_RAW_SKIP_PENDING").is_some() => continue,
                 None => {
                     return Err("An indirect reflection producer is still pending.");
                 }
@@ -1116,14 +1116,15 @@ impl State {
 
 pub(in crate::render) struct Guide {
     pub hit: Scratch,
-    pub matrices: [[[f32; 4]; 4]; 2],
+    pub matrices: Option<[[[f32; 4]; 4]; 2]>,
     pub reactive: Scratch,
     pub frame: Frame,
     // History clones the underlying readback for Picture::complete. That
     // is its only Map and precedes completion of the owning list ticket.
     pub mismatch: Scratch,
     pub evaluated: std::sync::atomic::AtomicBool,
-    _lease: gpu::Lease,
+    stamp: Scratch,
+    lease: Mutex<Option<gpu::Lease>>,
 }
 
 impl Drop for Guide {

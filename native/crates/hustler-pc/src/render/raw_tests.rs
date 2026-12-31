@@ -337,6 +337,7 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
         assert!(
             guide
                 .matrices
+                .expect("the conversion keeps the trace camera")
                 .iter()
                 .flatten()
                 .flatten()
