@@ -2753,7 +2753,12 @@ mod tests {
         let next = Views::ring_slot(v.block(1).unwrap(), 0);
         assert_eq!(v.file_slot(50, 1, || Some(next)), Some(next));
         assert_eq!(reads(next), row(3));
+        // Alternating recorders reuse their own heap's copy without spending another ring slot.
+        for (frame, slot) in [(0, low), (1, next), (0, low)] {
+            assert_eq!(v.file_slot(50, frame, || unreachable!()), Some(slot));
+        }
         files.settle();
+        assert_eq!((v.current_file_slot(50, 0), v.current_file_slot(50, 1)), (None, None));
         assert_eq!((v.is_coming(50), reads(50), read(&original, low)), (false, row(3), row(3)));
         v.frame();
         assert_eq!(reads(50), row(0));

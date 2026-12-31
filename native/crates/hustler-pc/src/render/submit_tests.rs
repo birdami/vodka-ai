@@ -119,6 +119,51 @@ fn frame_inputs_are_published_only_after_their_list_is_submitted() {
 }
 
 #[test]
+fn a_frame_heap_waits_for_both_queues() {
+    use crate::render::{files::Files, space::Space, textures::Textures, views::{Mapped, Views, WORDS}};
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let device = &b.gpu.device;
+    let space = Arc::new(Space::new(device).unwrap());
+    let textures = Arc::new(Textures::new(device).unwrap());
+    let tables = Arc::new(Mapped::new(device, WORDS + 65536).unwrap());
+    let views = Views::new(device, space, textures, tables, Files::new(device).unwrap()).unwrap();
+    let record = |compute| {
+        let mut open = b.s.open(compute).unwrap();
+        let (_, heap) = views.acquire().unwrap();
+        views.bind(&open.list, &heap);
+        open.heap = Some(heap);
+        // SAFETY: a fresh list of this test, closed once.
+        unsafe { open.list.Close().unwrap() };
+        Order::Run(open)
+    };
+    let graphics = record(false);
+    let compute = record(true);
+    let done = Arc::new(Word::default());
+    let finish = |queue, value| {
+        b.s.signal(queue, &done, value);
+        b.until("batch fence", || done.now() == value);
+    };
+    b.s.go(0, vec![graphics]);
+    finish(0, 1);
+    // A closed, unsent list still owns the heap. Submission transfers that
+    // ownership to the queue even before the batch has its signal.
+    for _ in 0..8 {
+        views.frame();
+    }
+    let held = views.now();
+    assert!(held < 8);
+    b.s.go(1, vec![compute]);
+    b.s.sent(1);
+    views.frame();
+    assert_eq!(views.now(), held);
+    finish(1, 2);
+    views.frame();
+    assert_eq!(views.now(), held + 1);
+    b.quiet();
+}
+
+#[test]
 fn lists_the_card_is_through_with_are_begun_anew_ahead() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(b) = Bench::new() else { return };
