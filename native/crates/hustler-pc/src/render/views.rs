@@ -197,7 +197,7 @@ fn copy_ranges(
 }
 
 /// A heap by its numbers.
-struct Heap {
+pub(super) struct Heap {
     heap: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -221,7 +221,7 @@ impl Heap {
         D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + slot as usize * self.step }
     }
     #[inline]
-    fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+    pub(super) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot) * self.step as u64 }
     }
 }
@@ -511,7 +511,7 @@ impl<T: Default> Shard<T> {
 /// See the module.
 pub(crate) struct Views {
     device: ID3D12Device,
-    seen: Heap,
+    seen: Arc<Heap>,
     plain: Heap,
     samplers: Heap,
     /// Formats the card reads buffers in, and those shaders write them in: a bit for each. (A view in another takes the card down.)
@@ -584,7 +584,7 @@ impl Views {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let v = Arc::new(Views {
             device: device.clone(),
-            seen: Heap::new(device, kind, SLOTS, true)?,
+            seen: Arc::new(Heap::new(device, kind, SLOTS, true)?),
             plain: Heap::new(device, kind, SLOTS, false)?,
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
@@ -668,6 +668,13 @@ impl Views {
         self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
     }
 
+    /// The list owns its heap from the first binding until its queue fence passes.
+    pub(super) fn bind(&self, list: &ID3D12GraphicsCommandList7) -> Arc<Heap> {
+        // SAFETY: a fresh list. Its owner retains the resource heap and the samplers are permanent.
+        unsafe { list.SetDescriptorHeaps(&self.heaps()) };
+        self.seen.clone()
+    }
+
     /// The heaps every list of ours sets.
     pub(crate) fn heaps(&self) -> [Option<ID3D12DescriptorHeap>; 2] {
         [Some(self.seen.heap.clone()), Some(self.samplers.heap.clone())]
@@ -701,7 +708,7 @@ impl Views {
             2 | 4 => {}
             _ => w[1] = 4,
         }
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &*self.seen] {
             // SAFETY: a view of nothing in our own heap.
             unsafe { self.device.CreateUnorderedAccessView(None, None, Some(&as_desc::<D3D12_UNORDERED_ACCESS_VIEW_DESC, 10>(&w)), h.at(slot)) };
         }
@@ -719,7 +726,7 @@ impl Views {
             10 => (w[5], w[7]) = (1, 1),
             _ => w[5] = 1,
         }
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &*self.seen] {
             // SAFETY: a view of nothing in our own heap.
             unsafe { self.device.CreateShaderResourceView(None, Some(&as_desc::<D3D12_SHADER_RESOURCE_VIEW_DESC, 10>(&w)), h.at(slot)) };
         }
@@ -734,7 +741,7 @@ impl Views {
                 Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: dwords, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
             },
         };
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &*self.seen] {
             // SAFETY: a view of a live buffer in our own heap.
             unsafe { self.device.CreateShaderResourceView(buffer, Some(&desc), h.at(slot)) };
         }
@@ -889,7 +896,7 @@ impl Views {
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &*self.seen] {
             // SAFETY: a view inside a live window, in our own heap.
             unsafe {
                 if v.unordered {
@@ -956,7 +963,7 @@ impl Views {
         } else {
             self.why_of("constants where none can be", || format!("slot {slot}: {size} bytes at {address:#x}"));
         }
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &*self.seen] {
             // SAFETY: a view inside a live window (or of nothing), in our own heap.
             unsafe { self.device.CreateConstantBufferView(Some(&desc), h.at(slot)) };
         }
@@ -1033,7 +1040,7 @@ impl Views {
     }
 
     pub(super) fn texture(&self, slot: u32, resource: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool) {
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &*self.seen] {
             // SAFETY: a view of a live texture (the slot keeps it), in our own heap.
             unsafe {
                 if unordered {
@@ -1403,7 +1410,7 @@ impl Views {
                 RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: at },
             },
         };
-        for h in [&self.plain, &self.seen] {
+        for h in [&self.plain, &*self.seen] {
             // SAFETY: a view of a structure of ours, by its address alone, in our own heap.
             unsafe { self.device.CreateShaderResourceView(None, Some(&desc), h.at(slot)) };
         }
