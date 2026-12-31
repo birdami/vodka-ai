@@ -509,7 +509,7 @@ struct Shared {
     warning: AtomicU32,
     formats: Formats,
     /// By [`key`].
-    all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
+    all: Mutex<HashMap<Box<[u8]>, Arc<Made>>>,
     /// By their bytes, with the plans over each.
     signatures: Mutex<HashMap<Box<[u8]>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
     queues: Mutex<Queues>,
@@ -964,10 +964,11 @@ impl Shared {
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
         let key = key(of, quad);
-        let known = lock(&self.all).get(&key).cloned();
+        let known = lock(&self.all).get(key.as_slice()).cloned();
         let made = known.unwrap_or_else(|| {
             let name = compiled::name(NAMELESS, &key);
             let fresh = Arc::new(self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name)));
+            let key = stored_key(key);
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
             lock(&self.all).entry(key).or_insert(fresh).clone()
         });
@@ -1595,6 +1596,12 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
     out
 }
 
+// VODKA Continued, 2026-12-31. Keep spare capacity out of the pipeline map on a miss.
+fn stored_key(bytes: Vec<u8>) -> Box<[u8]> {
+    // Shrinking in place can leave the original allocator block attached to the cache.
+    if bytes.len() == bytes.capacity() { bytes.into_boxed_slice() } else { Box::from(bytes.as_slice()) }
+}
+
 /// Everything a pipeline is made of, in bytes: the same bytes are the same pipeline. The structures are taken apart without a rest, so
 /// that a field added to one of them is missed here by the compiler and not by the game.
 pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
@@ -1873,6 +1880,24 @@ pub(crate) mod tests {
         let integer = DXGI_FORMAT_R32_UINT;
         assert_eq!(enabled(&blend(&each, &drawing_to(&[integer]))), [false, true, true, true, true, true, true, true]);
         assert_eq!(enabled(&blend(&each, &drawing_to(&[integer; 8]))), [false; 8]);
+    }
+
+    #[test]
+    fn stored_pipeline_keys_preserve_bytes_and_reuse_full_vectors() {
+        let mut all = HashMap::new();
+        for capacity in [3, 1024] {
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.extend([1, 2, 3]);
+            let start = bytes.as_ptr();
+            let stored = stored_key(bytes);
+            if capacity == 3 {
+                assert_eq!(stored.as_ptr(), start);
+            }
+            assert_eq!(&*stored, &[1, 2, 3]);
+            all.entry(stored).or_insert(capacity);
+        }
+        assert_eq!(all.len(), 1);
+        assert_eq!(all.get(&[1, 2, 3][..]), Some(&3));
     }
 
     #[test]
