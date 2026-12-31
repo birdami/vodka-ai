@@ -2,7 +2,11 @@
 // BINDS: 57c21e5923ad785c
 // Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo ea2eadde55090b27.mesh.dxil shaders/native/ea2eadde55090b27.mesh.hlsl
 #define RIGID_HELPERS_ONLY
+#ifdef LARP_USER_ZERO
+#include "../mesh_counted/b7a81f5b96f4ca93.hlsli"
+#else
 #include "b7a81f5b96f4ca93.mesh.hlsl"
+#endif
 
 struct Out {
     precise float4 pos : SV_Position;
@@ -24,14 +28,27 @@ struct Out {
 [numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out verts[128], out indices uint3 tris[128]) {
+#ifndef LARP_USER_ZERO
     SetMeshOutputCounts(128, 128);
+#endif
+#ifdef LARP_USER_ZERO
+    const uint zero = c[4].y;
+    const uint4 r2 = c[2 + zero];
+    const uint a0 = (r2.x >> 5) << 2, a1 = (r2.y >> 5) << 2, a2 = (r2.z >> 5) << 2;
+    const uint shift = (c[4 + zero].z >> 28) & 12;
+#else
     const uint a0 = (c[2].x >> 5) << 2, a1 = (c[2].y >> 5) << 2, a2 = (c[2].z >> 5) << 2;
     const uint shift = (c[4].z >> 28) & 12;
+#endif
     const uint4 meta = tables.Load4(a0 + 344), streams = tables.Load4(a1 + 4);
     const uint wCam = tables.Load(a1 + 20), wRow = tables.Load(a0 + 292), wK = tables.Load(a2);
     const Piece p = promotedPiece(group.x, tid, shift);
 
+#ifdef LARP_USER_ZERO
+    SetMeshOutputCounts(p.nv, p.np);
+#else
     if (tid >= ( p.np)) tris[tid] = uint3(0, 0, 0);
+#endif
     if (tid < p.np) tris[tid] = p.indicesOf(promoted.Load(shift + p.triAt));
     if (tid >= p.nv) return;
 
@@ -39,7 +56,11 @@ void main(uint tid : SV_GroupIndex, uint3 group : SV_GroupID, out vertices Out v
     const uint4 h = vertices_.Load4(0), h44 = vertices_.Load4(44), lo = vertices_.Load4(96);
     const uint h16 = vertices_.Load(16);
     const float4 scale = vertices_.Load<float4>(112);
+#ifdef LARP_USER_ZERO
+    const Palette lut = paletteOf(meta.x, c[3 + zero].z + 4);
+#else
     const Palette lut = paletteOf(meta.x, c[3].z + 4);
+#endif
     const Buf props = buf(meta.w), world = buf(streams.w), cam = cbv(wCam);
     const uint prop = props.L(min(buf(streams.x).L(20) * 48, LIMIT - props.base));
     const float row = (float)(uint)rowOf(wRow, prop, row1(cbv(wK), 0));
