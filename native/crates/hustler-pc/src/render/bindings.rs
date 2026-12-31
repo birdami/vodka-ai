@@ -144,16 +144,16 @@ impl Bindings {
             return Err("code inside the binding data".to_owned());
         }
         let user_data = r.rows::<4>()?;
-        let _console_samplers = r.rows::<4>()?;
+        let _console_samplers = r.row_bytes::<4>()?;
         let static_samplers = r.rows::<10>()?.into_iter().map(static_sampler).collect();
         let [root_cbvs, root_srvs, root_uavs] = [r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec()];
-        if !r.rows::<5>()?.is_empty() {
+        if !r.row_bytes::<5>()?.is_empty() {
             return Err("a view chosen by a root constant".to_owned());
         }
-        let halves = r.rows::<2>()?;
+        let halves = r.row_bytes::<2>()?;
         let _counts_for_a_log = [r.word()?, r.word()?, r.word()?];
-        let _constant_reads = r.rows::<4>()?;
-        let slot_views = r.rows::<2>()?;
+        let _constant_reads = r.row_bytes::<4>()?;
+        let slot_views = r.row_bytes::<2>()?;
         let taken_cbvs = r.rows::<3>()?;
         let taken_srvs = r.rows::<4>()?;
         let table_srvs = r.rows::<4>()?;
@@ -232,13 +232,13 @@ impl Bindings {
             taken = u32::from(s.register) + u32::from(s.count);
         }
 
-        let halves = entries(halves.iter().map(|&[slot, word]| {
+        let halves = entries(halves, |[slot, word]| {
             // (This list counts in words of the table, a record has eight.)
             if word % 8 == 0 { Ok((byte(slot, "a table")?, word / 8)) } else { Err(format!("a half view at word {word} of a table")) }
-        }))?;
-        let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
+        })?;
+        let slot_entries = entries(slot_views, |[slot, entry]| {
             if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
-        }))?;
+        })?;
         Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
     }
 }
@@ -307,8 +307,20 @@ fn shift_place(at: u8, taken: &mut u32) -> Result<u8, String> {
     Ok(at)
 }
 
-fn entries(rows: impl Iterator<Item = Result<(u8, u32), String>>) -> Result<Vec<(u8, u32)>, String> {
-    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+fn words_of_row<const N: usize>(row: &[u8]) -> [u32; N] {
+    std::array::from_fn(|i| u32::from_le_bytes(row[4 * i..4 * i + 4].try_into().expect("four bytes")))
+}
+
+// VODKA Continued, 2026-12-31. Read checked pairs straight into the list kept by the pack.
+fn entries(bytes: &[u8], entry: impl Fn([u32; 2]) -> Result<(u8, u32), String>) -> Result<Vec<(u8, u32)>, String> {
+    let rows = bytes.chunks_exact(8);
+    let n = rows.len();
+    // At powers of two from 1,024 pairs up, a fresh allocation can cost more than growing to the same size.
+    let capacity = if n >= 1024 && n.is_power_of_two() { n / 2 } else { n };
+    let mut out = Vec::with_capacity(capacity);
+    for row in rows {
+        out.push(entry(words_of_row(row))?);
+    }
     out.sort_unstable();
     out.dedup();
     Ok(out)
@@ -342,10 +354,14 @@ impl<'a> Reader<'a> {
     }
 
     /// A list of rows of `N` words behind its length. (The bytes are taken first: an absurd length costs no memory.)
-    fn rows<const N: usize>(&mut self) -> Result<Vec<[u32; N]>, String> {
+    // VODKA Continued, 2026-12-31. Check skipped lists in place without allocating their decoded words.
+    fn row_bytes<const N: usize>(&mut self) -> Result<&'a [u8], String> {
         let n = self.word()? as usize;
-        let words = |row: &[u8]| std::array::from_fn(|i| u32::from_le_bytes(row[4 * i..4 * i + 4].try_into().expect("four bytes")));
-        Ok(self.take(n * 4 * N)?.chunks_exact(4 * N).map(words).collect())
+        self.take(n * 4 * N)
+    }
+
+    fn rows<const N: usize>(&mut self) -> Result<Vec<[u32; N]>, String> {
+        Ok(self.row_bytes::<N>()?.chunks_exact(4 * N).map(words_of_row).collect())
     }
 }
 
@@ -484,6 +500,22 @@ pub(crate) mod tests {
         // Word 24 of a table is in its record 3.
         assert_eq!(b.halves, [(1, 1), (2, 3)]);
         assert_eq!(b.slot_entries, [(2, 1), (2, 4)]);
+    }
+
+    #[test]
+    fn cached_table_entries_keep_order_and_validation_across_sizes() {
+        for n in [0, 1, 3, 1023, 1024, 1025] {
+            let mut data = Data::of(COMPUTE);
+            data.halves = (0..n).rev().map(|i| [3, 8 * (i / 2)]).collect();
+            data.slot_views = (0..n).rev().map(|i| [1, i]).collect();
+            let b = data.read().unwrap();
+            assert_eq!(b.halves, (0..(n + 1) / 2).map(|i| (3, i)).collect::<Vec<_>>());
+            assert_eq!(b.slot_entries, (0..n).map(|i| (1, i)).collect::<Vec<_>>());
+            if let Some(last) = data.halves.last_mut() {
+                last[1] = 7;
+                assert!(data.read().unwrap_err().contains("half view at word 7"));
+            }
+        }
     }
 
     #[test]
