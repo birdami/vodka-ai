@@ -232,7 +232,7 @@ pub(crate) fn card_busy() -> Option<f32> {
 
 /// Where so many bytes of the game's files go that somebody wants at this address.
 pub(crate) fn landing(at: usize, bytes: usize) -> Landing {
-    handles::files().map_or(Landing::There, |files| files.landing(at, bytes))
+    handles::files().map_or(Landing::There(0), |files| files.landing(at, bytes))
 }
 
 /// They are there, or (`ok`) will not come.

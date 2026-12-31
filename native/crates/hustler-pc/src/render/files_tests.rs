@@ -215,9 +215,9 @@ fn a_texture_is_shown_when_its_last_byte_is_there() {
     p.issued(handle);
     assert!(p.reads_pending(handle));
     // Requests elsewhere are none of ours, and one past the end goes nowhere.
-    assert!(matches!(p.landing(at - 4096, 16), Landing::There) && matches!(p.landing(at + bytes.len() - 8, 16), Landing::Across));
+    assert!(matches!(p.landing(at - 4096, 16), Landing::There(0)) && matches!(p.landing(at + bytes.len() - 8, 16), Landing::Across));
     b.land(at, bytes, true);
-    assert!(!p.reads_pending(handle) && matches!(p.landing(at, 16), Landing::There));
+    assert!(!p.reads_pending(handle) && matches!(p.landing(at, 16), Landing::There(0)));
     assert!(matches!(f.view(handle, 41, 1, None), Seen::Coming));
     f.settle();
     // (The texture's first level is the file's third.)

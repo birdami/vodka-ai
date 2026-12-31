@@ -107,13 +107,12 @@ pub(super) struct Underway {
     landing: Landing,
     left: Arc<Left>,
     since: Instant,
-    number: u64,
 }
 
 impl Underway {
     /// (The renderer is asked at once where it goes: what a texture is read into is known by its address only until all of it is there.)
     pub(super) fn new(read: Read, left: Arc<Left>) -> Underway {
-        Underway { landing: landing(read.to, read.bytes as usize), read, left, since: Instant::now(), number: 0 }
+        Underway { landing: landing(read.to, read.bytes as usize), read, left, since: Instant::now() }
     }
 
     /// What it takes of the threads' time, more or less.
@@ -138,14 +137,20 @@ struct Lanes {
 impl Lanes {
     const PRICE: [u64; 3] = [1, 4, 16];
 
-    fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
+    fn add(&mut self, lane: usize, reads: Vec<Underway>) {
         // (One that had nothing to do cannot save up for later.)
         if self.waiting[lane].is_empty()
             && let Some(least) = (0..3).filter(|&other| !self.waiting[other].is_empty()).map(|other| self.paid[other]).min()
         {
             self.paid[lane] = self.paid[lane].max(least);
         }
-        self.waiting[lane].extend(reads);
+        let waiting = &mut self.waiting[lane];
+        // Keep normal growth for tiny batches and avoid retaining unused space from the caller.
+        if waiting.capacity() == 0 && reads.len() >= 4 && reads.len() == reads.capacity() {
+            *waiting = reads.into();
+        } else {
+            waiting.extend(reads);
+        }
     }
 
     fn waiting(&self) -> usize {
@@ -447,8 +452,8 @@ impl Reads {
         {
             let mut places = lock(&self.places);
             for (underway, number) in reads.iter_mut().zip(first..) {
-                underway.number = number;
-                if matches!(underway.landing, Landing::There) {
+                if let Landing::There(slot) = &mut underway.landing {
+                    *slot = number;
                     places.add(underway.read.to, number, underway.read.bytes as usize);
                 }
             }
@@ -456,7 +461,7 @@ impl Reads {
         let n = reads.len();
         let waiting = {
             let mut lanes = lock(&self.lanes);
-            lanes.add(lane, reads.into_iter());
+            lanes.add(lane, reads);
             lanes.waiting()
         };
         if n == 1 { self.more.notify_one() } else { self.more.notify_all() }
@@ -482,8 +487,8 @@ impl Reads {
         }
         let mut places = lock(&self.places);
         for read in &dropped[first..] {
-            if matches!(read.landing, Landing::There) {
-                places.remove(read.read.to, read.number);
+            if let Landing::There(number) = read.landing {
+                places.remove(read.read.to, number);
             }
             left.one_less(false);
         }
@@ -550,15 +555,18 @@ impl Reads {
     }
 
     fn finish(&self, underway: Underway, had: Option<&[u8]>, room: &mut Room) {
-        let Underway { read, landing, left, number, since } = underway;
-        let there = matches!(landing, Landing::There);
+        let Underway { read, landing, left, since } = underway;
+        let number = match landing {
+            Landing::There(n) => Some(n),
+            _ => None,
+        };
         let ok = !matches!(landing, Landing::Across) && self.do_it(&read, had, room, since);
         self.counts.reads.fetch_add(1, Relaxed);
         if !ok {
             self.counts.failed.fetch_add(1, Relaxed);
         }
         landed(landing, read.bytes as usize, ok);
-        if there {
+        if let Some(number) = number {
             lock(&self.places).remove(read.to, number);
         }
         left.one_less(ok);

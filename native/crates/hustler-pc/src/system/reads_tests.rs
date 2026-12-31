@@ -13,7 +13,7 @@ fn every_kind_gets_its_share() {
     let left = Arc::new(Left::default());
     let mut add = |lanes: &mut Lanes, lane: usize, n: usize| {
         let read = read_from(Source::Memory(lane + 1), 64, Packing::None, &mut there);
-        lanes.add(lane, (0..n).map(|_| Underway::new(read, left.clone())));
+        lanes.add(lane, (0..n).map(|_| Underway::new(read, left.clone())).collect());
     };
     for lane in [SOMETIME, SOON, URGENT] {
         add(&mut lanes, lane, 100);
@@ -40,12 +40,37 @@ fn every_kind_gets_its_share() {
 }
 
 #[test]
+fn an_empty_lane_can_use_the_batch_allocation_and_keep_it_for_later() {
+    let mut lanes = Lanes::default();
+    let left = Arc::new(Left::default());
+    let mut out = [0; 8];
+    let read = read_from(Source::Memory(0), 8, Packing::None, &mut out);
+    let batch = |n| (0..n).map(|_| Underway::new(read, left.clone())).collect::<Vec<_>>();
+    lanes.add(URGENT, batch(2));
+    lanes.pop(URGENT).unwrap();
+    let first = batch(9);
+    let allocation = first.as_ptr();
+    lanes.add(SOON, first);
+    assert_eq!(lanes.paid[SOON], lanes.paid[URGENT]);
+    assert_eq!(lanes.waiting[SOON].front().unwrap() as *const _, allocation);
+    for _ in 0..9 {
+        lanes.pop(SOON).unwrap();
+    }
+    lanes.add(SOON, batch(1));
+    assert_eq!(lanes.waiting[SOON].capacity(), 9);
+    let mut oversized = Vec::with_capacity(256);
+    oversized.extend(batch(8));
+    lanes.add(SOMETIME, oversized);
+    assert!(lanes.waiting[SOMETIME].capacity() < 256);
+}
+
+#[test]
 fn helpers_come_when_many_wait() {
     let mut lanes = Lanes::default();
     let left = Arc::new(Left::default());
     let mut out = [0; 64];
     let read = read_from(Source::Memory(1), 64, Packing::None, &mut out);
-    lanes.add(URGENT, (0..12).map(|_| Underway::new(read, left.clone())));
+    lanes.add(URGENT, (0..12).map(|_| Underway::new(read, left.clone())).collect());
     assert_eq!(lanes.next_for_help(12).unwrap().0, URGENT);
     assert!(lanes.next_for_help(12).is_none() && lanes.waiting() == 11);
 }
@@ -213,7 +238,7 @@ fn what_lies_behind_a_read_goes_with_it() {
     let mut with = |line: &[(&'static File, u64, usize, Packing)]| {
         lanes = Lanes::default();
         let reads: Vec<_> = line.iter().map(|&(file, at, stored, packing)| read_from(Source::File(file, at), stored, packing, &mut there)).collect();
-        lanes.add(URGENT, reads.into_iter().map(|read| Underway::new(read, left.clone())));
+        lanes.add(URGENT, reads.into_iter().map(|read| Underway::new(read, left.clone())).collect());
         let (lane, first) = lanes.take().unwrap();
         let (paid, all) = (lanes.paid[lane], lanes.behind(lane, &first.read));
         assert_eq!(lanes.paid[lane] - paid, all.iter().map(Underway::cost).sum::<u64>());
@@ -241,13 +266,13 @@ fn what_lies_behind_a_read_goes_with_it() {
     lanes = Lanes::default();
     let first = read_from(Source::File(a, 0), 64, plain, &mut there);
     let next = read_from(Source::File(a, 64), 64, plain, &mut there);
-    lanes.add(SOON, std::iter::once(Underway::new(next, left.clone())));
+    lanes.add(SOON, vec![Underway::new(next, left.clone())]);
     assert!(lanes.behind(URGENT, &first).is_empty());
     assert_eq!(lanes.take().unwrap().0, SOON);
     // Where the engine's memory is read there is no drive to spare.
     let read = read_from(Source::Memory(1), 64, plain, &mut there);
     lanes = Lanes::default();
-    lanes.add(SOON, (0..3).map(|_| Underway::new(read, left.clone())));
+    lanes.add(SOON, (0..3).map(|_| Underway::new(read, left.clone())).collect());
     assert!(lanes.behind(SOON, &read).is_empty() && lanes.waiting() == 3);
 }
 
@@ -397,6 +422,32 @@ fn what_is_damaged_in_memory_alone_comes_from_the_drive() {
     });
     assert!(left.none() && left.failed.load(SeqCst) == 0 && out == was);
     assert_eq!(*lock(&slots.busy), 1);
+}
+
+#[test]
+fn cancelling_a_read_keeps_another_at_the_same_address_registered() {
+    let reads = Reads::new(1, None);
+    let first = u64::from(u32::MAX) + 1;
+    reads.numbers.store(first, Relaxed);
+    let from = [7u8; 8];
+    let mut out = [0u8; 8];
+    let read = read_from(Source::Memory(from.as_ptr() as usize), from.len(), Packing::None, &mut out);
+    let (keep, cancel) = (Arc::new(Left::default()), Arc::new(Left::default()));
+    keep.add(1);
+    cancel.add(2);
+    let mut across = Underway::new(read, cancel.clone());
+    across.landing = Landing::Across;
+    reads.start(URGENT, vec![Underway::new(read, keep.clone()), across, Underway::new(read, cancel.clone())]);
+    assert_eq!(reads.numbers.load(Relaxed), first + 3);
+    assert_eq!(lock(&reads.places).short.len(), 2);
+    let mut dropped = Vec::new();
+    reads.cancel(URGENT, &cancel, &mut dropped);
+    assert!(cancel.none() && !keep.none());
+    assert_eq!(lock(&reads.places).short.keys().copied().collect::<Vec<_>>(), [(read.to, first)]);
+    let (_, last) = lock(&reads.lanes).take().unwrap();
+    reads.finish(last, None, &mut Room::default());
+    assert!(keep.none() && lock(&reads.places).short.is_empty());
+    assert_eq!(out, from);
 }
 
 #[test]

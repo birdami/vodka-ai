@@ -256,8 +256,8 @@ impl Drop for Block {
 
 /// Where bytes of the game's files go that somebody wants at an address.
 pub(crate) enum Landing {
-    /// There.
-    There,
+    /// Directly at the address. The queue assigns the read number when it registers the range.
+    There(u64),
     /// Into what the bytes of a texture's levels are read into, from this one of them on.
     Texture(Arc<Buffer>, usize),
     /// Partly into that: nowhere.
@@ -1019,7 +1019,7 @@ impl Files {
     /// Where bytes go that somebody wants there.
     pub(super) fn landing(&self, at: usize, bytes: usize) -> Landing {
         if self.reading.load(Relaxed) == 0 {
-            return Landing::There;
+            return Landing::There(0);
         }
         let end = at.saturating_add(bytes);
         let all = self.buffers.read().unwrap_or_else(|e| e.into_inner());
@@ -1027,7 +1027,7 @@ impl Files {
         let within = all.range(at..end).next().is_some_and(|(&a, _)| a > at);
         match around {
             Some((&a, b)) if end <= a + b.bytes => Landing::Texture(b.clone(), at - a),
-            None if !within => Landing::There,
+            None if !within => Landing::There(0),
             _ => {
                 self.odd("a request past the end of a buffer", || format!("{bytes} bytes at {at:#x}"));
                 Landing::Across
