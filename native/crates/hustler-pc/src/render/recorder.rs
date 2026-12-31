@@ -1575,15 +1575,36 @@ impl Recorder {
                 return;
             }
             // (The water's reflections at full size have a record of their own.)
-            let indirect = record.map(|record| self.water_record(pipe, made, record).unwrap_or(record.address));
-            let list = commands(&self.open);
-            self.tracker.emit(list);
+            let water = record.and_then(|record| self.water_record(pipe, made, record));
+            let indirect = match water {
+                Some(water::Call::Record(at)) => Some(at),
+                _ => record.map(|record| record.address),
+            };
+            self.tracker.emit(commands(&self.open));
             let began = slow::begins();
-            match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
-                Some(address) => {
-                    if !self.indirect(2, address) {
-                        return;
+            let mut split = false;
+            let mut run_original = true;
+            if let Some(water::Call::Parts(at, parts)) = water {
+                match self.water_parts(pipe, made, pipe_state, at, parts) {
+                    water::Split::Skipped => {}
+                    water::Split::Ran => {
+                        split = true;
+                        run_original = false;
+                    }
+                    water::Split::Failed => {
+                        split = true;
+                        run_original = false;
+                    }
+                }
+            }
+            if run_original {
+                let list = commands(&self.open);
+                match indirect {
+                    None => list.Dispatch(groups[0], groups[1], groups[2]),
+                    Some(address) => {
+                        if !self.indirect(2, address) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1615,8 +1636,12 @@ impl Recorder {
                 }
             }
             if listing::on() {
-                let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
-                self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
+                let what = if split {
+                    "water resolve in parts".to_string()
+                } else {
+                    indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"))
+                };
+                self.write_down(pipe, &what, if split { None } else { indirect.map(|a| (2, a)) }, Some((made, 0)), None);
             }
             if listing::watches() {
                 self.tell_of_writes(pipe, made, &format!("{groups:?} {indirect:x?}"));

@@ -54,6 +54,7 @@ const SHADERS: &[(&str, &str, &str)] = &[
     ("rr_raw_water.hlsl", "rr_raw_water.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),
     ("rr_raw_glass.hlsl", "rr_raw_glass.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),
     ("rr_raw_indirect.hlsl", "rr_raw_indirect.dxil", "-T cs_6_0 -E main -HV 2018 -rootsig-define RR_COUNT"),
+    ("water_split.hlsl", "water_split.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),
     ("rr_raw_mask.hlsl", "rr_raw_mask.dxil", "-T cs_6_0 -E main -Gis"),
     (
         "sampler_mips.hlsl",
