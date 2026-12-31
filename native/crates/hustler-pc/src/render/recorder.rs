@@ -152,6 +152,7 @@ fn take_entry(entries: &mut &[(u8, u32)], entry: u32) -> bool {
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
+    pub(super) heap: Option<Arc<super::views::Heap>>,
     pub(super) assets: Option<Assets>,
     pub(super) scene: Option<Box<super::framegen::Inputs>>,
     pub(crate) list: ID3D12GraphicsCommandList7,
@@ -1122,8 +1123,7 @@ impl Recorder {
             Ok(mut open) => {
                 self.number = listing::number();
                 open.name = self.number;
-                // SAFETY: a fresh list of ours; heaps that live as long as we do.
-                unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
+                open.heap = Some(r.views.bind(&open.list));
                 self.open = Some(open);
             }
             Err(why) => {
@@ -1158,6 +1158,10 @@ impl Recorder {
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter();
         true
+    }
+
+    fn heap(&self) -> &super::views::Heap {
+        self.open.as_ref().and_then(|open| open.heap.as_deref()).expect("a list with its heaps bound")
     }
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
@@ -2148,7 +2152,7 @@ impl Recorder {
             && !self.sets[n].system
         {
             self.sets[n].system = true;
-            let value = self.r.views.card(SYSTEM).ptr;
+            let value = self.heap().card(SYSTEM).ptr;
             self.set(n, param, Kind::Views, value);
         }
         for stage in &plan.stages {
@@ -2665,7 +2669,7 @@ impl Recorder {
             for run in stage.srvs.iter().chain(&stage.uavs) {
                 let (slot, of_run) = self.run(n, roots, run, &stage.halves)?;
                 shifts |= of_run;
-                self.set(n, run.param, Kind::Views, r.views.card(slot).ptr);
+                self.set(n, run.param, Kind::Views, self.heap().card(slot).ptr);
             }
             for s in &stage.samplers {
                 // (All of them name the engine's sampler heap itself, by number.)
