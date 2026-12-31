@@ -1700,6 +1700,25 @@ fn recorded_runs_keep_the_file_view_they_bound() {
     assert_ne!(first[0], second[0], "single view");
     assert_ne!(first[1], second[1], "cached run");
     assert_eq!(d.rec.tally.ready_copied, 2, "one set of numbered words per upload");
+
+    // One list holds back retirement. Starting lists in later engine frames must not
+    // keep allocating copies while the descriptor ring is still in the same frame.
+    let older = d.r.lists.open(false).unwrap();
+    (0..8).for_each(|_| d.r.frame());
+    let mut snapshot = || {
+        // SAFETY: the desk owns the context and records on this thread.
+        assert!(unsafe { d.rec.begin() });
+        let slot = d.rec.recorded_slot(60);
+        d.rec.end();
+        slot
+    };
+    let held = snapshot();
+    assert_ne!(held, second[0]);
+    d.r.frame();
+    assert_eq!(snapshot(), held);
+    d.r.lists.waste(older);
+    d.r.frame();
+    assert_ne!(snapshot(), held);
     d.quiet();
 }
 

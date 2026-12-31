@@ -1616,7 +1616,7 @@ impl Views {
 
     /// The number of the frame.
     pub(crate) fn now(&self) -> u64 {
-        self.frame.load(Relaxed)
+        self.frame.load(Acquire)
     }
 
     /// Buffer views whose memory nobody has said anything about since they were written show the title's own memory from now on.
@@ -1871,14 +1871,14 @@ impl Views {
         unsafe { self.device.CopyDescriptorsSimple(count, self.seen.at(to), self.plain.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
-    /// All recorders can share a file descriptor until it changes or the frame ends.
-    /// A later upload replaces the persistent view, leaving already recorded copies intact.
+    /// An older list can use a newer copy of the same publication. Never replace it
+    /// with a copy from an older block, which can retire sooner.
     pub(super) fn file_slot(&self, slot: u32, frame: u64, allocate: impl FnOnce() -> u32) -> u32 {
         let Some(copy) = self.file_copies.get(slot as usize) else { return slot };
         let current = || match copy.load(Acquire) {
             0 => Some(slot),
             UNCOPIED => None,
-            n if n >> 32 == frame => Some(n as u32),
+            n if n >> 32 >= frame => Some(n as u32),
             _ => None,
         };
         if let Some(found) = current() {
@@ -1929,9 +1929,10 @@ impl Views {
     }
 
     pub(crate) fn frame(&self) {
-        let now = self.frame.fetch_add(1, Relaxed) + 1;
-        self.places.frame();
+        // Close the old frame before recorders can tag new blocks with the next one.
         self.blocks.frame();
+        let now = self.frame.fetch_add(1, Release) + 1;
+        self.places.frame();
         {
             let mut c = self.copies.lock().unwrap_or_else(|e| e.into_inner());
             c.frame(now);
@@ -2692,7 +2693,12 @@ mod tests {
         // A recorded descriptor and a run assembled from it still show the earlier level.
         let saved = v.file_slot(51, 0, || Views::ring_slot(0, 3));
         assert_eq!(v.file_slot(51, 0, || unreachable!()), saved);
-        assert_ne!(v.file_slot(51, 1, || Views::ring_slot(0, 6)), saved);
+        let newer = v.file_slot(51, 1, || Views::ring_slot(0, 6));
+        assert_ne!(newer, saved);
+        // The previous list is still recording. It can use the newer copy without evicting it.
+        for frame in [0, 1, 0, 1] {
+            assert_eq!(v.file_slot(51, frame, || unreachable!()), newer);
+        }
         v.describe(51, &record(fine, 0));
         v.copy_run(saved + 1, &[saved, 51]);
         assert_eq!((reads(saved), reads(saved + 1), reads(saved + 2)), (row(2), row(2), row(0)));
