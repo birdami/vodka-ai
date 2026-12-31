@@ -668,7 +668,8 @@ const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, known: true }
 /// A table upload depends on both the shader requirements and the file views that were current.
 struct UploadedWords {
     key: WordsKey,
-    files: Vec<(u32, u32)>,
+    /// Numbered persistent entries and the slots they used. Draw-local views cannot change.
+    numbered: Vec<(u32, u32)>,
     at: u64,
 }
 
@@ -936,8 +937,6 @@ pub(crate) struct Recorder {
     rays_next: usize,
     runs: Runs,
     word_scratch: Vec<u32>,
-    /// Reuse the (entry, snapshot) pairs across table lookups.
-    file_words: Vec<(u32, u32)>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: CopiedRuns,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
@@ -1014,7 +1013,6 @@ impl Recorder {
             rays_next: 0,
             runs: Runs::default(),
             word_scratch: Vec::new(),
-            file_words: Vec::new(),
             copies: CopiedRuns::default(),
             went: 0,
             frame: 0,
@@ -2493,27 +2491,39 @@ impl Recorder {
         if run != NONE && numbers.last().is_some_and(|&(_, e)| e >= TITLE - run) {
             return why(r, "a ready table entry exceeds the view heap");
         }
-        self.file_words.clear();
-        let mut special = !halves.is_empty() || run == NONE && !numbers.is_empty();
-        for &(_, e) in numbers {
-            // SAFETY: the caller's. A graphics draw can use the current mip without waiting.
-            let slot = unsafe { self.slot_of(n, i, e) };
-            if n == 1 {
-                self.bring(slot);
+        let key = WordsKey::new(packed, numbers, halves);
+        let table = &self.tables[n][i];
+        let cached = table.words.iter().rposition(|w| w.key == key);
+        let source = |e: u32| if run == NONE { table.cells[e as usize].slot } else { r.views.of(run + e) };
+        // Wait once, before reading the binding we will use. A ready entry can
+        // change lenders during the wait. A new draw table waits as it is built.
+        let wait_on_build = n == 1 && run == NONE && cached.is_none();
+        if n == 1 {
+            if run != NONE {
+                for &(_, e) in numbers {
+                    self.bring(source(e));
+                }
+            } else if let Some(index) = cached {
+                for &(e, _) in &table.words[index].numbered {
+                    self.bring(source(e));
+                }
             }
-            let copy = self.recorded_slot(slot);
-            if copy != slot {
-                self.file_words.push((e, copy));
-            }
-            special |= copy != slot || r.views.is_short(slot);
         }
-        if run != NONE && !special {
+        let current = |slot| r.views.current_file_slot(slot, self.ring_frame);
+        if let Some(index) = cached
+            && table.words[index].numbered.iter().all(|&(e, saved)| current(source(e)) == Some(saved))
+        {
+            return Some(table.words[index].at);
+        }
+        if run != NONE && halves.is_empty() && numbers.iter().all(|&(_, e)| {
+            let slot = source(e);
+            !r.views.is_short(slot) && current(slot) == Some(slot)
+        }) {
             return Some(Views::table(run, packed));
         }
-        let key = WordsKey::new(packed, numbers, halves);
-        if let Some(upload) = self.tables[n][i].words.iter().find(|w| w.key == key && w.files == self.file_words) {
-            return Some(upload.at);
-        }
+        // The old upload stays in the list. Reuse only its CPU bookkeeping.
+        let mut numbered = cached.map(|index| self.tables[n][i].words.swap_remove(index).numbered).unwrap_or_default();
+        numbered.clear();
         // SAFETY: the caller's.
         unsafe {
             let table = &self.tables[n][i];
@@ -2527,7 +2537,7 @@ impl Recorder {
             let mut short = [0; UNSAID as usize];
             let mut long = if count > UNSAID { std::mem::take(&mut self.word_scratch) } else { Vec::new() };
             let words = table_words(count, &mut short, &mut long);
-            if !special {
+            if numbers.is_empty() && halves.is_empty() {
                 for (entry, to) in words.iter_mut().enumerate() {
                     let e = entry as u32;
                     let mut decoded = None;
@@ -2542,32 +2552,37 @@ impl Recorder {
                     let c = self.cell_for_slot(n, i, e, |v| decoded = Some(v));
                     let half = take_entry(&mut halves, e);
                     let number = take_entry(&mut numbers, e);
-                    *to = if half {
+                    if number && c.slot < TITLE {
+                        if wait_on_build {
+                            self.bring(c.slot);
+                        }
+                        let copy = self.recorded_slot(c.slot);
+                        numbered.push((e, copy));
+                        if copy != c.slot || (!half && c.va.is_multiple_of(256)) {
+                            *to = r.views.slot_word(copy, packed);
+                            continue;
+                        }
+                    }
+                    if half {
                         let twin = self.ring_slots(1);
                         if c.record != 0 && r.views.twin(twin, c.record) {
-                            r.views.slot_word(twin, packed)
-                        } else {
-                            r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded), packed)
+                            *to = r.views.slot_word(twin, packed);
+                            continue;
                         }
-                    } else if number {
-                        let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
-                        if let Some((va, size)) = copy {
-                            let slot = self.ring_slots(1);
-                            r.views.copied(slot, va, size);
-                            slot
-                        } else {
-                            r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded), packed)
-                        }
+                    } else if number && !c.va.is_multiple_of(256) && let Some((va, size)) = self.beside(n, i, e) {
+                        let slot = self.ring_slots(1);
+                        r.views.copied(slot, va, size);
+                        *to = slot;
+                        continue;
+                    }
+                    *to = if number || half {
+                        r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded), packed)
                     } else if c.short != 0 {
                         c.short
                     } else {
-                        let slot = self.slot_after_cell(n, i, e, c, decoded);
-                        r.views.word(slot, packed)
+                        r.views.word(self.slot_after_cell(n, i, e, c, decoded), packed)
                     };
                 }
-            }
-            for &(entry, slot) in &self.file_words {
-                words[entry as usize] = slot;
             }
             let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
             std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
@@ -2575,7 +2590,7 @@ impl Recorder {
             if count > UNSAID && long.capacity() <= TABLE_LIMIT as usize {
                 self.word_scratch = long;
             }
-            self.tables[n][i].words.push(UploadedWords { key, files: self.file_words.clone(), at });
+            self.tables[n][i].words.push(UploadedWords { key, numbered, at });
             Some(at)
         }
     }

@@ -157,6 +157,8 @@ fn table_uploads_stay_inside_one_piece() {
     assert_eq!(upload_count(Some(0), 0, None), Some(UNSAID));
     assert_eq!(upload_count(Some(1), 0, Some(max - 1)), Some(max));
     assert_eq!(upload_count(Some(1), 0, Some(max)), None);
+    assert_eq!(upload_count(Some(max as u16), 0, Some(0)), Some(max));
+    assert_eq!(upload_count(Some(max as u16 + 1), 0, Some(0)), None);
     assert_eq!(upload_count(Some(0), 0, Some(u32::MAX)), None);
     assert_eq!(upload_count(Some(u16::MAX), 0, None), None);
 }
@@ -604,6 +606,23 @@ fn table_words_reuse_only_their_own_fresh_buffer() {
         assert_eq!(reused(), before + 1);
     }
     assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
+    d.quiet();
+}
+
+#[test]
+fn numbered_draw_constants_only_allocate_the_aligned_view() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(mut d) = Desk::new("numbered-constants", &[], &[]) else { return };
+    let record = d.m.of(constant_record(HIGH + 16, 64)) as u64;
+    let cell = Cell { record, known: false, ..EMPTY };
+    let plan = Plan { slot_entries: vec![(TABLE_A, 0)], system: None, stages: Vec::new(), dwords: 0, inputs: false };
+    d.rec.tables[0][0] = Table { run: NONE, cells: vec![cell], ..Table::default() };
+    // SAFETY: the desk owns the record and its bytes throughout both calls.
+    unsafe {
+        let at = d.rec.words(0, 0, TABLE_A, false, &plan, &[]).unwrap();
+        assert_eq!(d.rec.words(0, 0, TABLE_A, false, &plan, &[]), Some(at));
+    }
+    assert_eq!(d.rec.ring.1, 1);
     d.quiet();
 }
 
@@ -1676,12 +1695,16 @@ fn recorded_runs_keep_the_file_view_they_bound() {
     };
     let (one, two) = (run(1), run(2));
     d.rec.tables[0][0] = Table { layout, run: 60, ..Table::default() };
+    let cell = Cell { record: d.record(60) as u64, known: false, ..EMPTY };
+    d.rec.tables[1][0] = Table { run: NONE, cells: vec![cell], ..Table::default() };
     // SAFETY: the desk owns both ready entries and the layout. The table and its stamp stay the same.
     let bound = |rec: &mut Recorder| unsafe {
         let slots = [&one, &two].map(|r| rec.run(0, &roots, r, &[]).0);
-        let at = rec.words(0, 0, TABLE_A, false, &plan, &[]).unwrap();
-        let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
-        assert_eq!(u32::from_le_bytes(word.try_into().unwrap()), slots[0]);
+        for n in [0, 1] {
+            let at = rec.words(n, 0, TABLE_A, false, &plan, &[]).unwrap();
+            let word = d.gpu.read_buffer(&d.r.views.tables.resource, at, 4);
+            assert_eq!(u32::from_le_bytes(word.try_into().unwrap()), slots[0]);
+        }
         slots
     };
     assert_eq!(bound(&mut d.rec), [60, 60]);
