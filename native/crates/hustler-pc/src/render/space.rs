@@ -1848,6 +1848,16 @@ impl Space {
     /// of the card. The rest it reads too (lists of things placed in the world, for one, some thousands a frame): that is ordinary memory for
     /// the processor and other memory for the card, which gets there what the engine is done with ([`Self::written_back`]).
     pub(crate) fn arena(&self, address: u64, len: u64, named: u64, read: u64) -> Result<usize, String> {
+        self.arena_with_copy(address, len, named, read, |bytes| {
+            if self.mapper.twins.is_some() {
+                self.on_card(bytes, D3D12_HEAP_FLAG_NONE)
+            } else {
+                self.heap(bytes)
+            }
+        })
+    }
+
+    fn arena_with_copy(&self, address: u64, len: u64, named: u64, read: u64, copy_heap: impl FnOnce(u64) -> Result<Heap, String>) -> Result<usize, String> {
         if address % GRANULE != 0 || len == 0 || len > STEP || !Self::holds(address, len) {
             return Err(format!(
                 "an arena of {len} bytes at {address:#x} does not fit an aligned window"
@@ -1892,7 +1902,16 @@ impl Space {
         let cpu = heaps[0].1.cpu;
         let on_card = if heaps.len() == 2 || virtual_ordinary.is_some() || own == 0 { card * GRANULE } else { 0 };
         let (at, bytes) = (cpu + (card * GRANULE) as usize, (own * GRANULE) as usize);
-        let copy = (own != 0).then(|| if self.mapper.twins.is_some() { self.on_card(own * GRANULE, D3D12_HEAP_FLAG_NONE) } else { self.heap(own * GRANULE) }).transpose()?;
+        let copy = match (own != 0).then(|| copy_heap(own * GRANULE)).transpose() {
+            Ok(copy) => copy,
+            Err(why) => {
+                // The selected heaps have left TriedHeaps and are still unpublished.
+                let bytes = heaps.iter().map(|(_, heap)| heap.bytes).sum();
+                drop(heaps);
+                self.counts.heaps.fetch_sub(bytes, Relaxed);
+                return Err(why);
+            }
+        };
         // SAFETY: two mappings that stay (below), on 64 KiB each; new D3D12 heaps and `VirtualAlloc` memory are zeroed.
         let cached = copy.as_ref().map(|c| unsafe {
             match &self.mapper.twins {
@@ -3061,6 +3080,33 @@ mod tests {
             assert_eq!(space.counts.buffers.bytes(), local_before, "round {round} local allocation leaked");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_failed_frame_arena_copy_does_not_leave_heap_charges() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let _other = space.heap(GRANULE).expect("an unrelated heap");
+        let before = space.counts.heaps.load(Relaxed);
+        let local = space.counts.buffers.bytes();
+        let address = 4 * STEP - (8 << 20);
+        let (len, named, read) = (16 << 20, 1 << 20, 8 << 20);
+        let failure = space.arena_with_copy(address, len, named, read, |bytes| {
+            assert_eq!(bytes, len - read);
+            assert!(space.counts.heaps.load(Relaxed) > before);
+            Err("injected copy heap failure".into())
+        });
+        assert_eq!(failure, Err("injected copy heap failure".into()));
+        assert_eq!(space.counts.heaps.load(Relaxed), before);
+        assert_eq!(space.counts.buffers.bytes(), local);
+        assert!(space.arena.get().is_none());
+        assert!(!space.backed_in_window(address, len));
+
+        assert!(space.arena(address, len, named, read).is_ok());
+        assert!(space.backed_in_window(address, len));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified heap accounting and retry after an injected copy heap failure");
     }
 
     #[test]
