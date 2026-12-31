@@ -267,6 +267,8 @@ struct Vram {
 pub struct Overview {
     active: bool,
     cache_ready: bool,
+    /// When a start of the game last finished compiling Native's shaders for this build.
+    native_ready: Option<u64>,
     virage_installed: bool,
     downloading: bool,
     virage_version: &'static str,
@@ -393,6 +395,40 @@ fn busy(dir: &Path, processors: usize) -> Vec<Busy> {
     busy
 }
 
+/// When Native's start of the game last had every shader compiled for the build in use, in milliseconds.
+///
+/// Prepare Shaders only translates the shaders: the graphics driver compiles them when the game starts, and a
+/// benchmark skips that. Native writes a `ready-*.bin` once nothing is missing, so one that is newer than the
+/// program and its shaders says that a start got that far.
+fn native_ready(cache_dir: &Path) -> Option<u64> {
+    use std::io::Read as _;
+
+    if !cache_dir.is_absolute() {
+        return None;
+    }
+    let root = cache_dir.join("native");
+    let current = fs::read_to_string(root.join("current")).ok()?;
+    let generation = root.join(current.lines().next()?);
+    let changed = |path: PathBuf| fs::metadata(path).ok()?.modified().ok();
+    let build = changed(generation.join("larp.exe"))?.max(changed(generation.join("render.pack"))?);
+    fs::read_dir(root.join("cache/pipelines/pc"))
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| name.starts_with("ready-") && name.ends_with(".bin"))
+        })
+        .filter_map(|entry| {
+            let mut tag = [0; 8];
+            fs::File::open(entry.path()).ok()?.read_exact(&mut tag).ok()?;
+            // Native's own two versions of the record.
+            let said = tag == *b"HPCDONE4" || tag == *b"HPCDONE2";
+            entry.metadata().ok()?.modified().ok().filter(|time| said && *time >= build)
+        })
+        .max()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|since| since.as_millis() as u64)
+}
+
 // Translation keys and driver blob names use a two-digit hex shard.
 // This only detects existing work, not coverage for any particular settings.
 fn cache_ready(root: &Path) -> bool {
@@ -472,6 +508,7 @@ pub fn overview(base: &Path, control: &Control, cache_dir: &Path) -> Overview {
         active,
         // Active runs poll history. Avoid scanning the cache during measurements.
         cache_ready: !active && cache_ready(cache_dir),
+        native_ready: native_ready(cache_dir),
         virage_installed,
         downloading: active && !virage_installed,
         virage_version: VERSION,
@@ -1236,6 +1273,40 @@ mod tests {
                 .get_envs()
                 .any(|(key, value)| key == "LARP_NO_MODS" && value.is_none())
         );
+    }
+
+    #[test]
+    fn native_shaders_are_ready_only_after_the_game_compiled_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("native");
+        let generation = root.join("000000000000000018f5d0236efdc7ec");
+        let pipelines = root.join("cache/pipelines/pc");
+        fs::create_dir_all(&generation).unwrap();
+        fs::create_dir_all(&pipelines).unwrap();
+        let write = |path: &Path, content: &[u8], seconds: u64| {
+            fs::write(path, content).unwrap();
+            let time = UNIX_EPOCH + Duration::from_secs(seconds);
+            fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        };
+        write(&generation.join("larp.exe"), b"program", 100);
+        write(&generation.join("render.pack"), b"shaders", 200);
+        assert_eq!(native_ready(temp.path()), None, "no build is selected");
+        fs::write(root.join("current"), "000000000000000018f5d0236efdc7ec\nkey\n").unwrap();
+        assert_eq!(native_ready(temp.path()), None, "only Prepare Shaders ran");
+
+        let record = pipelines.join("ready-5dd9eb5e3093c1ff.learned.bin");
+        write(&record, b"HPCDONE4 and the rest", 150);
+        assert_eq!(native_ready(temp.path()), None, "the shaders were made anew since");
+        write(&record, b"something else", 300);
+        assert_eq!(native_ready(temp.path()), None, "not Native's record");
+        write(&record, b"HPCDONE4 and the rest", 300);
+        assert_eq!(native_ready(temp.path()), Some(300_000));
+        write(&pipelines.join("ready-0000000000000001.bin"), b"HPCDONE2 and the rest", 400);
+        assert_eq!(native_ready(temp.path()), Some(400_000), "the newest record counts");
+
+        fs::remove_file(generation.join("render.pack")).unwrap();
+        assert_eq!(native_ready(temp.path()), None);
+        assert_eq!(native_ready(Path::new("relative")), None);
     }
 
     #[test]

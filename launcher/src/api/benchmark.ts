@@ -50,6 +50,8 @@ export interface BenchmarkRun {
 export interface BenchmarkOverview {
   active: boolean
   cacheReady: boolean
+  /** When a start of the game last compiled Native's shaders for this build. */
+  nativeReady?: number | null
   virageInstalled: boolean
   downloading: boolean
   virageVersion: string | null

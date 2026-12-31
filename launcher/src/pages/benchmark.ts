@@ -5,11 +5,12 @@ import {
 } from '../api/benchmark'
 import { backendText } from '../backend-text'
 import { confirmAction } from '../confirm'
-import { icons } from '../controls'
+import { icons, pathsReady } from '../controls'
 import { flushPendingWrites } from '../flush'
 import { getLanguage, t } from '../i18n'
 import { el, formatChoiceLabel, isBusyProcess, resolutionOptions, tx } from '../render'
-import { shadersReady } from '../preparation'
+import { nativeShadersReady, shadersReady } from '../preparation'
+import { requiredSetupFailure } from '../runner-settings'
 import { state } from '../state'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
@@ -117,17 +118,65 @@ function active(): boolean {
 // VIrage must measure the game, not the shader and pipeline compilation that
 // an unprepared cache triggers during the flight.
 const SHADERS_FIRST = 'Prepare shaders before benchmarking: otherwise VIrage measures shader compilation, not the game.'
+// Native's graphics driver compiles the shader pipelines only when the game starts, and a benchmark skips that.
+const PLAY_FIRST = 'Run the game first: your graphics driver has not compiled the shader pipelines yet. Prepare shaders alone does not compile them.'
 
-function blocked(): string {
-  if (!state.config.paths.gameDir || !state.config.paths.larpExe || !state.config.paths.dataDir) {
-    return t('Choose the game, VODKA and data folders in Settings first.')
+// A Fast preparation builds none. Legacy builds them as it flies; Native cannot, so it waits for them instead.
+const FAST_PIPELINES = 'Fast shader preparation: the pipelines are built during the run, so it can stutter and score lower.'
+
+/** A condition the benchmark waits for, with the button that meets it when there is one. */
+type Blocker = { why: string; fix?: 'play' | 'shaders' }
+
+/** Every condition that is not met. Start stays off until there is none. */
+function blockers(): Blocker[] {
+  const folders = { why: t('Choose the game, VODKA and data folders in Settings first.') }
+  if (!state.config.paths.gameDir || !state.config.paths.larpExe || !state.config.paths.dataDir) return [folders]
+  const found: Blocker[] = []
+  if (!pathsReady('play', state.pathStates)) found.push(folders)
+  if (requiredSetupFailure()) found.push({ why: t('Finish the required setup first.') })
+  if (state.updateInstalling || state.runtimeBusy || state.setupBusy || state.runtimeAuto?.active) {
+    found.push({ why: t('Wait for the installation to finish.') })
   }
-  if (state.process?.active && state.process.kind === 'shaders') return t('Wait for shader preparation to finish.')
-  if (isBusyProcess()) return t('Close the game before starting VIrage.')
-  // Normal shader shards never qualify a prepared Native generation.
-  const cached = state.config.launch.renderer !== 'native' && page.history.cacheReady && page.historyCacheDir === state.config.paths.cacheDir
-  if (!shadersReady() && !cached) return t(SHADERS_FIRST)
-  return ''
+  // What a running preparation is about to make is not asked for.
+  if (state.process?.active && state.process.kind === 'shaders') return [...found, { why: t('Wait for shader preparation to finish.') }]
+  if (isBusyProcess()) found.push({ why: t('Close the game before starting VIrage.') })
+  // Native also waits for the driver's pipelines. Either way, what Health calls ready is asked too: the two never disagree.
+  const current = page.historyCacheDir === state.config.paths.cacheDir
+  if (state.config.launch.renderer === 'native' && !nativeShadersReady(current ? page.history.nativeReady : null)) {
+    found.push({ why: t(PLAY_FIRST), fix: 'play' })
+  } else if (!shadersReady()) {
+    found.push({ why: t(SHADERS_FIRST), fix: 'shaders' })
+  }
+  return found
+}
+
+/** What changes a result without holding Start back. */
+function cautions(): Blocker[] {
+  const fast = state.config.launch.renderer !== 'native' && state.config.launch.prepareMode === 'fast'
+  return fast ? [{ why: t(FAST_PIPELINES) }] : []
+}
+
+/** Under the Start button: what it is waiting for, or else what to expect of the run. */
+function renderBlockers(found: Blocker[]): string {
+  const said = found.length ? found : cautions()
+  if (!said.length) return ''
+  const rows = said.map(({ why, fix }) => `<p><span aria-hidden="true">⚠️</span> ${esc(why)}</p>${
+    fix === 'play' ? `<button type="button" class="btn sm" data-process="play">${icons.play}${tx('Play')}</button>` : ''}${
+    fix === 'shaders' ? `<button type="button" class="btn sm" data-process="shaders">${icons.shaders}${tx('Prepare shaders')}</button>` : ''}`)
+  return `<div class="bench-blocked" id="bench-blocked" role="status">${rows.join('')}</div>`
+}
+
+// What the drawn page says Start is waiting for.
+let shown = ''
+
+// Conditions change while this page stays open: the game is closed, an install ends.
+async function watchWaiting(): Promise<void> {
+  if (blockers().some(blocker => blocker.fix === 'play')) {
+    const { cacheDir } = state.config.paths
+    const history = await benchmarkHistory(cacheDir).catch(() => null)
+    if (history && cacheDir === state.config.paths.cacheDir && history.nativeReady !== page.history.nativeReady) page.history = history
+  }
+  if (JSON.stringify(blockers()) !== shown) redraw()
 }
 
 function number(value: number): string {
@@ -449,28 +498,22 @@ function renderHistory(): string {
   </section>`
 }
 
-/** Why the benchmark cannot start, beside the options, with the fix when there is one. */
-function renderStatus(reason: string, busy: boolean): string {
-  const blockedNote = reason && !busy
-  if (!blockedNote && !page.error) return ''
-  const shaders = blockedNote && reason === t(SHADERS_FIRST)
-  return `<section class="side-card bench-status"${shaders ? ' data-kind="shaders"' : ''}>
-    ${shaders ? `<h2>${icons.shaders}${tx('Prepare shaders')}</h2>` : ''}
-    ${blockedNote ? `<p role="status">${esc(reason)}</p>` : ''}
-    ${page.error ? renderFailure(page.error, ' role="alert"', page.history.runs[0]?.busy) : ''}
-    ${shaders ? `<button type="button" class="btn primary" data-process="shaders">${icons.shaders}${tx('Prepare shaders')}</button>` : ''}
-  </section>`
+/** What went wrong with the last run, beside the options. */
+function renderStatus(): string {
+  if (!page.error) return ''
+  return `<section class="side-card bench-status">${renderFailure(page.error, ' role="alert"', page.history.runs[0]?.busy)}</section>`
 }
 
 function renderBenchmark(): string {
   const busy = active()
-  const reason = busy ? '' : blocked()
+  const waiting = busy ? [] : blockers()
+  shown = JSON.stringify(waiting)
   const downloading = page.history.downloading || (page.pending && !page.history.virageInstalled)
   const head = busy
     ? `<span class="setting-desc" role="status">${tx(page.stopping ? 'Stopping…' : downloading ? 'Downloading VIrage…' : 'Running…')}</span>
        <button type="button" class="btn" data-bench-stop${page.stopping ? ' disabled' : ''}>${icons.stop}${tx('Stop')}</button>`
-    : `<button type="button" class="btn primary" data-bench-start${reason ? ' disabled' : ''}>${icons.play}${tx('Start benchmark')}</button>`
-  const status = renderStatus(reason, busy)
+    : `<button type="button" class="btn primary" data-bench-start${waiting.length ? ' disabled aria-describedby="bench-blocked"' : ''}>${icons.play}${tx('Start benchmark')}</button>`
+  const status = renderStatus()
   const options = renderOptions(busy) + renderVariants(busy)
   const version = page.history.virageVersion
   const brand = version ? `VIrage ${esc(version)}` : 'VIrage'
@@ -478,7 +521,7 @@ function renderBenchmark(): string {
     <div class="page-head bench-head">
       <button type="button" class="bench-brand" data-bench-link title="${brand} · GitHub · GPLv3+"><img src="${virageIcon}" alt="" width="52" height="52"></button>
       <div><h1 id="bench-title">${tx('Benchmark')} · ${esc(rendererName(state.config.launch.renderer))}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
-      <div class="bench-actions">${head}</div>
+      <div class="bench-actions"><div class="bench-buttons">${head}</div>${busy ? '' : renderBlockers(waiting)}</div>
     </div>
     ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~9.5 MB) from GitHub.')}</p>` : ''}
     ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}
@@ -488,7 +531,7 @@ function renderBenchmark(): string {
 }
 
 async function start(): Promise<void> {
-  if (active() || blocked()) return
+  if (active() || blockers().length) return
   page.pending = true
   page.stopping = false
   page.error = ''
@@ -687,6 +730,7 @@ export const benchmarkPage: Page = {
           window.clearInterval(timer)
           timer = undefined
         } else if (active()) void refresh()
+        else void watchWaiting()
       }, 2000)
     }
   },

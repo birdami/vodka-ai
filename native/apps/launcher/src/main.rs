@@ -1602,6 +1602,15 @@ impl Session {
                 self.fetch_packages()?;
             }
             let (key, adapter) = self.key()?;
+            // A new generation is a new place for the program, and the engine compiles every pipeline again for a new place.
+            if let Ok(Some(current)) = Generation::read(&self.root)
+                && current.nvidia == self.nvidia
+                && let Ok(dir) = current.selected(&key)
+                && self.packages().iter().all(|package| self.has(&dir, package))
+            {
+                println!("The native renderer is already prepared.");
+                return Ok(());
+            }
             return self.prepare(&key, &adapter);
         }
         let current = Generation::read(&self.root);
