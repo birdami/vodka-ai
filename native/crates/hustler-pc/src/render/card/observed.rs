@@ -146,6 +146,20 @@ mod tests {
     }
 
     #[test]
+    fn invalid_launch_budget_keeps_history_card_budget_auto() {
+        let cap = |launcher: Option<&str>| {
+            let [pretend, launch] = super::super::startup_caps(None, launcher);
+            super::super::cap_budget(u64::MAX, pretend, launch, 0)
+        };
+        for bad in [Some("1"), Some("511"), Some("17592186044416"), None] {
+            let saved = settings((1920, 1080), &Default::default(), cap(bad), |_| None).unwrap();
+            assert_eq!(saved.card_budget, 0, "{bad:?}");
+        }
+        let saved = settings((1920, 1080), &Default::default(), cap(Some("6144")), |_| None).unwrap();
+        assert_eq!(saved.card_budget, 6144);
+    }
+
+    #[test]
     fn launch_values_are_bounded_and_canonical() {
         let values = [("ray_reconstruction_preset", "nvidia".into()), ("upscaler", "dlss".into())].into();
         let selected = settings((2560, 1440), &values, 6144 << 20, |k| Some(match k {
