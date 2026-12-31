@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Move serialized root signature bytes into the cache on a miss.
 // VODKA Continued, 2026-12-31. Release the empty startup queue after its producer finishes.
 // VODKA Continued, 2026-12-31. Size pipeline keys for compute, empty and long input layouts.
 // VODKA Continued, 2026-12-28. Notify the adaptive cache worker of uncached builds, pressure and long waits.
@@ -510,7 +511,7 @@ struct Shared {
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
     /// By their bytes, with the plans over each.
-    signatures: Mutex<HashMap<Vec<u8>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
+    signatures: Mutex<HashMap<Box<[u8]>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
     queues: Mutex<Queues>,
     /// Something is in the queues, or it is over.
     work: Condvar,
@@ -1024,12 +1025,13 @@ impl Shared {
     /// The one object of a root signature, and of a plan over it.
     fn signature(&self, bytes: Vec<u8>, plan: Plan) -> Result<(ID3D12RootSignature, Arc<Plan>), String> {
         let mut all = lock(&self.signatures);
-        if !all.contains_key(&bytes) {
+        let (signature, plans) = if let Some(found) = all.get_mut(bytes.as_slice()) {
+            found
+        } else {
             // SAFETY: a root signature D3D12 wrote itself.
             let made = unsafe { self.device.CreateRootSignature(0, &bytes) }.map_err(|e| format!("the card refuses a root signature: {e}"))?;
-            all.insert(bytes.clone(), (made, Vec::new()));
-        }
-        let (signature, plans) = all.get_mut(&bytes).expect("put in above");
+            all.entry(bytes.into_boxed_slice()).or_insert_with(|| (made, Vec::with_capacity(1)))
+        };
         let plan = plans.iter().find(|p| ***p == plan).cloned().unwrap_or_else(|| {
             plans.push(Arc::new(plan));
             plans[plans.len() - 1].clone()
