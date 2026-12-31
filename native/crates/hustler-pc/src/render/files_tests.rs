@@ -981,6 +981,16 @@ fn streamed_layout_identity_matches_the_full_key_except_for_padding() {
 }
 
 #[test]
+fn missing_pieces_ignore_an_incomplete_extension() {
+    let done = BTreeSet::from([(1, 1), (2, 0), (3, 0), (4, 1)]);
+    let missing = missing_pieces(1..3, 2, &done);
+    assert_eq!(missing, [(1, 0), (2, 1)]);
+    assert_eq!(missing.capacity(), 2);
+    assert_eq!(missing_pieces(3..3, 2, &done).capacity(), 0);
+    assert_eq!(missing_pieces(2..4, 1, &BTreeSet::from([(2, 0), (3, 0)])).capacity(), 0);
+}
+
+#[test]
 fn issued_reads_leave_room_for_one_blank_upload() {
     for open in [1, 2] {
         let mut uploads = Vec::new();

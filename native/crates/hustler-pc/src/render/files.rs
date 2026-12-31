@@ -438,6 +438,21 @@ struct Change {
     since: Option<Instant>,
 }
 
+// VODKA Continued, 2026-12-31. Build only the missing pieces, in level and slice order.
+fn missing_pieces(levels: std::ops::Range<u32>, slices: u32, done: &BTreeSet<(u32, u32)>) -> Vec<(u32, u32)> {
+    let count = levels.len() * slices as usize;
+    // A whole read can deliver later levels without completing the extension.
+    let received = if done.last().is_some_and(|&(level, _)| level >= levels.end) {
+        done.len() - done.range((levels.end, 0)..).count()
+    } else {
+        done.len()
+    };
+    let mut missing = Vec::with_capacity(count.saturating_sub(received));
+    let pieces = levels.flat_map(|level| (0..slices).map(move |slice| (level, slice)));
+    missing.extend(pieces.filter(|p| !done.contains(p)));
+    missing
+}
+
 fn push_upload<T>(uploads: &mut Vec<T>, upload: T, issued: bool, open: u32) {
     // Once issued, each open read (including this one) can add one upload, and complete can add one blank.
     if issued && (1..=2).contains(&open) && uploads.is_empty() {
@@ -968,17 +983,14 @@ impl Files {
                 self.counts.refused.fetch_add(1, Relaxed);
                 return self.odd("levels that came to nothing", || format!("{handle:#x} from {} on, new {:?}, it has {before:?} of {mips}", c.first, c.new));
             }
-            let pieces = |levels: &mut dyn Iterator<Item = u32>| -> Vec<(u32, u32)> { levels.flat_map(|level| (0..slices).map(move |s| (level, s))).collect() };
-            let is_new = |level: &u32| (c.new.0..c.new.1).contains(level);
-            let mut missing: Vec<(u32, u32)> = pieces(&mut (c.new.0..c.new.1.min(mips))).into_iter().filter(|p| !c.done.contains(p)).collect();
-            let older = pieces(&mut (c.first..mips).filter(|level| !is_new(level)));
+            let mut missing = missing_pieces(c.new.0..c.new.1.min(mips), slices, &c.done);
+            let older = (c.first..mips).filter(|level| !(c.new.0..c.new.1).contains(level));
+            let count = older.clone().count() * slices as usize;
             whole = missing.is_empty();
-            if !older.is_empty()
-                && let Some(old) = &r.latest
-            {
+            if count != 0 && let Some(old) = &r.latest {
                 whole &= r.whole;
-                let mut parts = Vec::with_capacity(older.len());
-                for (level, slice) in older {
+                let mut parts = Vec::with_capacity(count);
+                for (level, slice) in older.flat_map(|level| (0..slices).map(move |slice| (level, slice))) {
                     match Card::common(old, &tex, level, slice) {
                         Some(p) => parts.push(p),
                         None => missing.push((level, slice)),
