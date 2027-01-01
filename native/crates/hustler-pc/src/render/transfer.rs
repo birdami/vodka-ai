@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Check the cached plane layouts before clearing depth or stencil.
 // VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
 // VODKA Continued, 2026-12-26. Borrow the open command list for draws, dispatches and clears.
 //! Clears, copies and queries, as the engine's functions for them do them (`docs/PC_RENDER.md`, "Copies").
@@ -304,11 +305,11 @@ impl Recorder {
                 match self.targets.get(&r.textures, of_depth, true) {
                     Ok((_, t)) => {
                         // What a view only tests against is not cleared through it.
-                        let writes = |plane: usize| t.bound.get(plane).is_some_and(|b| b.1 == Layout::Depth);
+                        let writes = |plane: usize| t.layouts().get(plane) == Some(&Layout::Depth);
                         let mut what = D3D12_CLEAR_FLAGS(0);
                         what.0 |= if depth && writes(0) { D3D12_CLEAR_FLAG_DEPTH.0 } else { 0 };
                         what.0 |= if stencil && writes(1) { D3D12_CLEAR_FLAG_STENCIL.0 } else { 0 };
-                        if depth && !writes(0) || stencil && t.bound.len() > 1 && !writes(1) {
+                        if depth && !writes(0) || stencil && t.layouts().len() > 1 && !writes(1) {
                             r.counts.kept.fetch_add(1, Relaxed);
                         }
                         if what.0 != 0 {

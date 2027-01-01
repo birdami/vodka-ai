@@ -82,15 +82,43 @@ pub(crate) const WORDS: u64 = (2 * 4 * TITLE as u64).next_multiple_of(65536);
 /// What the shift list says of a slot that shows a structure for rays (the translator's `SHIFT_STRUCTURE`). The programs that pick one by the
 /// number of its slot trace no rays through any other: to a card another view is an address of a structure like any, and it may never come back.
 const TRACED: u32 = 0x80;
-/// Exact per-slot shadow flags packed into `Views::shift_of` (one byte per slot) so unchanged
-/// `shifts`/`strides` entries skip write-combined PCIe BAR writes.
-const SHIFT_BITS: u8 = 0x0f;
-const TRACED_BIT: u8 = 0x10;
-const SHIFT_OTHER: u8 = 0x20;
-const SHIFT_STATE: u8 = SHIFT_BITS | TRACED_BIT | SHIFT_OTHER;
-const STRIDE_BIT: u8 = 0x80;
+// VODKA Continued, 2026-12-31. Keep the short address or the mapped view state in one word.
+/// Shadow flags for slots without a short address. A short address always has zero shift and stride.
+// Put the dword shift in bits 28 and 29, where packed tables need it.
+const SHIFT_BITS: u32 = 0x0f << 26;
+const TRACED_BIT: u32 = 1 << 30;
+const SHIFT_OTHER: u32 = 1 << 25;
+const SHIFT_STATE: u32 = SHIFT_BITS | TRACED_BIT | SHIFT_OTHER;
+const STRIDE_BIT: u32 = 1 << 24;
 /// A word with this bit names bytes: the rest is a short address divided by 16.
 pub(crate) const BYTES: u32 = 1 << 31;
+
+#[inline]
+fn mapped_state(details: u32) -> u32 {
+    if details & BYTES == 0 { details } else { 0 }
+}
+
+#[inline]
+fn shift_state(shift: u32) -> u32 {
+    if shift == TRACED {
+        TRACED_BIT
+    } else if shift < 16 {
+        shift << 26
+    } else {
+        SHIFT_OTHER
+    }
+}
+
+#[inline]
+fn table_word(slot: u32, details: u32, packed: bool) -> u32 {
+    if details & BYTES != 0 {
+        details
+    } else if packed {
+        slot | (details & (3 << 28))
+    } else {
+        slot
+    }
+}
 
 /// The word that names constants or raw bytes at a short address.
 #[inline]
@@ -339,6 +367,12 @@ enum Keep {
     File(FileTexture),
 }
 
+/// Retired views only keep the resource alive. Their words and plane are no longer read.
+enum Retired {
+    Ours(Arc<Tex>),
+    File { _place: Arc<super::files_card::Made> },
+}
+
 /// How a slot shows a texture of ours: the view's words as the card takes them, and which plane they are of.
 #[derive(Clone, Copy)]
 struct How {
@@ -500,10 +534,8 @@ pub(crate) struct Views {
     strides: Mapped,
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
-    /// Packed shift/traced/stride shadow bits for each slot (`SHIFT_BITS | TRACED_BIT | SHIFT_OTHER | STRIDE_BIT`).
-    shift_of: Box<[AtomicU8]>,
-    /// The word that stands for the slot's constants by a short address (0: there is none).
-    short_of: Box<[AtomicU32]>,
+    /// Either a full short word with BYTES set or the mapped view state.
+    details: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
     /// The last packed table word. It uniquely determines the plain word.
@@ -526,7 +558,7 @@ pub(crate) struct Views {
     kept: Box<[AtomicU64]>,
     keeps: Box<[Shard<Map<u32, Keep>>]>,
     /// What was written over, until no list reads it.
-    old: Mutex<VecDeque<(u64, Keep)>>,
+    old: Mutex<VecDeque<(u64, Retired)>>,
     frame: AtomicU64,
     /// [`Views::let_go_of`].
     went: AtomicU64,
@@ -570,8 +602,7 @@ impl Views {
             shifts: Mapped::new(device, u64::from(SLOTS) * 4)?,
             strides: Mapped::new(device, u64::from(SLOTS) * 4)?,
             tables,
-            shift_of: (0..SLOTS).map(|_| AtomicU8::new(0)).collect(),
-            short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
+            details: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             places: Places::new(TITLE),
@@ -639,7 +670,11 @@ impl Views {
 
     /// Keeps something until no list reads it.
     fn past(&self, k: Keep) {
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+        let owner = match k {
+            Keep::Ours(t, _) => Retired::Ours(t),
+            Keep::File(t) => Retired::File { _place: t.into_place() },
+        };
+        self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), owner));
     }
 
     /// The heaps every list of ours sets.
@@ -739,14 +774,10 @@ impl Views {
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32, stride: u32) {
         assert!(slot < SLOTS);
         let at = slot as usize;
-        let prev = self.shift_of[at].load(Relaxed);
-        let new_shift = if shift == TRACED {
-            TRACED_BIT
-        } else if shift < 16 {
-            shift as u8
-        } else {
-            SHIFT_OTHER
-        };
+        debug_assert!(short == 0 || (short & BYTES != 0 && short & (3 << 28) == 0 && shift == 0 && stride == 0));
+        let old = self.details[at].load(Relaxed);
+        let prev = mapped_state(old);
+        let new_shift = shift_state(shift);
         let new_state = new_shift | if stride != 0 { STRIDE_BIT } else { 0 };
         if new_shift == SHIFT_OTHER || prev & SHIFT_STATE != new_shift {
             self.shifts.put(slot, shift);
@@ -757,11 +788,9 @@ impl Views {
         if self.va_of[at].load(Relaxed) != va {
             self.va_of[at].store(va, Relaxed);
         }
-        if self.short_of[at].load(Relaxed) != short {
-            self.short_of[at].store(short, Relaxed);
-        }
-        if prev != new_state {
-            self.shift_of[at].store(new_state, Release);
+        let next = short | new_state;
+        if next != old {
+            self.details[at].store(next, Release);
         }
         if slot < TITLE {
             self.tell(slot);
@@ -795,14 +824,14 @@ impl Views {
     /// How many dwords behind a multiple of 16 bytes the bytes of a slot's raw view begin.
     #[inline]
     pub(crate) fn shift(&self, slot: u32) -> u32 {
-        // (What is said of a structure is no shift.)
-        let state = self.shift_of[slot as usize].load(Acquire);
-        if state & TRACED_BIT != 0 { 0 } else { u32::from(state & SHIFT_BITS) / 4 }
+        // A short address is below space::SHORT and stored in 16-byte units. Its shift bits are always zero.
+        const { assert!(super::space::SHORT <= 1 << 32) };
+        (self.details[slot as usize].load(Acquire) >> 28) & 3
     }
 
     /// The slot shows a structure for rays.
     fn traced(&self, slot: u32) -> bool {
-        self.shift_of[slot as usize].load(Acquire) & TRACED_BIT != 0
+        mapped_state(self.details[slot as usize].load(Acquire)) & TRACED_BIT != 0
     }
 
     /// The word that names the slot itself; `packed`: the program takes a raw view's shift from it.
@@ -813,15 +842,12 @@ impl Views {
     /// The word a table has for the slot: a short address where its constants have one.
     #[inline]
     pub(crate) fn word(&self, slot: u32, packed: bool) -> u32 {
-        match self.short_of[slot as usize].load(Relaxed) {
-            0 => self.slot_word(slot, packed),
-            short => short,
-        }
+        table_word(slot, self.details[slot as usize].load(Acquire), packed)
     }
     /// Whether the slot's constants are named by a short address in tables.
     #[inline]
     pub(crate) fn is_short(&self, slot: u32) -> bool {
-        self.short_of[slot as usize].load(Relaxed) != 0
+        self.details[slot as usize].load(Acquire) & BYTES != 0
     }
     /// The card's address of the first byte the title's view shows (0: it is no view of bytes).
     #[inline]
@@ -1065,7 +1091,7 @@ impl Views {
         };
         drop(shard);
         if let Some(k) = before {
-            self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+            self.past(k);
         }
         turn
     }
@@ -1196,7 +1222,7 @@ impl Views {
         }
         let gone: VecDeque<_> = {
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
-            let (gone, others) = old.drain(..).partition(|(_, k)| is(k));
+            let (gone, others) = old.drain(..).partition(|(_, k)| matches!(k, Retired::Ours(t) if these.contains(&t.id)));
             *old = others;
             gone
         };
@@ -1883,7 +1909,7 @@ impl Views {
         {
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
             while old.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-                done.extend(old.pop_front());
+                done.extend(old.pop_front().map(|(_, owner)| owner));
             }
         }
         // (Released outside the lock: the last holder of a texture frees it.)
@@ -2128,6 +2154,32 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn retired_views_keep_only_the_owner_and_age() {
+        assert!(size_of::<(u64, Retired)>() < size_of::<(u64, Keep)>());
+    }
+
+    #[test]
+    fn short_words_and_view_flags_share_one_slot() {
+        let slot = SLOTS - 1;
+        for short in [short_word(0), short_word(48), short_word(super::super::space::SHORT - 16), BYTES | STRIDE_BIT | SHIFT_OTHER] {
+            assert_eq!((short >> 28) & 3, 0);
+            assert_eq!(mapped_state(short), 0);
+            assert_eq!(table_word(slot, short, true), short);
+            assert_eq!(table_word(slot, short, false), short);
+        }
+        for shift in 0..16 {
+            let details = shift_state(shift) | STRIDE_BIT;
+            assert_eq!(mapped_state(details) & SHIFT_STATE, shift << 26);
+            assert_eq!(table_word(slot, details, true), slot | ((shift / 4) << 28));
+            assert_eq!(table_word(slot, details, false), slot);
+        }
+        assert_eq!(shift_state(TRACED), TRACED_BIT);
+        assert_eq!(shift_state(16), SHIFT_OTHER);
+        assert_eq!(table_word(slot, TRACED_BIT | STRIDE_BIT, true), slot);
+        assert_eq!(table_word(slot, SHIFT_OTHER, true), slot);
+    }
 
     #[test]
     fn persistent_table_updates_keep_the_two_words_together() {

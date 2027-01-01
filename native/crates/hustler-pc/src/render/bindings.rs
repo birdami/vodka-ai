@@ -144,16 +144,16 @@ impl Bindings {
             return Err("code inside the binding data".to_owned());
         }
         let user_data = r.rows::<4>()?;
-        let _console_samplers = r.rows::<4>()?;
+        let _console_samplers = r.row_bytes::<4>()?;
         let static_samplers = r.rows::<10>()?.into_iter().map(static_sampler).collect();
-        let [root_cbvs, root_srvs, root_uavs] = [r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec()];
-        if !r.rows::<5>()?.is_empty() {
+        let [root_cbvs, root_srvs, root_uavs] = [r.bytes()?, r.bytes()?, r.bytes()?];
+        if !r.row_bytes::<5>()?.is_empty() {
             return Err("a view chosen by a root constant".to_owned());
         }
-        let halves = r.rows::<2>()?;
+        let halves = r.row_bytes::<2>()?;
         let _counts_for_a_log = [r.word()?, r.word()?, r.word()?];
-        let _constant_reads = r.rows::<4>()?;
-        let slot_views = r.rows::<2>()?;
+        let _constant_reads = r.row_bytes::<4>()?;
+        let slot_views = r.row_bytes::<2>()?;
         let taken_cbvs = r.rows::<3>()?;
         let taken_srvs = r.rows::<4>()?;
         let table_srvs = r.rows::<4>()?;
@@ -185,12 +185,17 @@ impl Bindings {
             .map(|&[t, slot, entry, max_bytes]| Ok(RawBuffer { register: byte(t, "a register")?, slot: byte(slot, "a table")?, entry, max_bytes }))
             .collect::<Result<Vec<_>, String>>()?;
         let root_cbvs = without_taken_out(root_cbvs, cbvs.iter().map(|c| c.register), u8::MAX, "b")?;
-        let root_srvs = without_taken_out(root_srvs, raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)), FIRST_SYSTEM - 1, "t")?;
+        let mut root_srvs = without_taken_out(root_srvs, raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)), FIRST_SYSTEM - 1, "t")?;
         let looked_up = structures.iter().filter(|s| s.places).map(|s| s.register);
         let pool = structures.iter().any(|s| s.places).then_some(POOL);
         let root_uavs = without_taken_out(root_uavs, looked_up.chain(pool), u8::MAX, "u")?;
-        let system = root_srvs.iter().any(|&t| t >= FIRST_SYSTEM);
-        let root_srvs: Vec<u8> = root_srvs.into_iter().filter(|&t| t < FIRST_SYSTEM).collect();
+        // VODKA Continued, 2026-12-31. The shared tables need only a flag once their register numbers are checked.
+        let total = root_srvs.len();
+        root_srvs.retain(|&t| t < FIRST_SYSTEM);
+        let system = root_srvs.len() != total;
+        if system && root_srvs.is_empty() {
+            root_srvs = Vec::new();
+        }
 
         let mut shifts = 0u32;
         for s in &raw_srvs {
@@ -232,13 +237,13 @@ impl Bindings {
             taken = u32::from(s.register) + u32::from(s.count);
         }
 
-        let halves = entries(halves.iter().map(|&[slot, word]| {
+        let halves = entries(halves, |[slot, word]| {
             // (This list counts in words of the table, a record has eight.)
             if word % 8 == 0 { Ok((byte(slot, "a table")?, word / 8)) } else { Err(format!("a half view at word {word} of a table")) }
-        }))?;
-        let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
+        })?;
+        let slot_entries = entries(slot_views, |[slot, entry]| {
             if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
-        }))?;
+        })?;
         Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
     }
 }
@@ -282,18 +287,30 @@ fn static_sampler([filter, u, v, w, lod_bias, max_anisotropy, comparison, border
 }
 
 /// `registers` of space 1 less those `taken_out` of a table, which must be the ones from [`FIRST_TAKEN_OUT`] to `last`, each once.
-fn without_taken_out(registers: Vec<u8>, taken_out: impl Iterator<Item = u8>, last: u8, what: &str) -> Result<Vec<u8>, String> {
-    let (mut named, own): (Vec<u8>, Vec<u8>) = registers.into_iter().partition(|r| (FIRST_TAKEN_OUT..=last).contains(r));
+fn without_taken_out(registers: &[u8], taken_out: impl Iterator<Item = u8>, last: u8, what: &str) -> Result<Vec<u8>, String> {
     let mut entries: Vec<u8> = taken_out.collect();
+    // VODKA Continued, 2026-12-31. Each promoted register has one entry. Reserve only the rest for the cached list.
+    let mut own = Vec::with_capacity(registers.len().saturating_sub(entries.len()));
+    let mut named = Vec::new();
+    for &r in registers {
+        if (FIRST_TAKEN_OUT..=last).contains(&r) {
+            named.push(r);
+        } else {
+            own.push(r);
+        }
+    }
     named.sort_unstable();
     entries.sort_unstable();
     if named != entries || named.windows(2).any(|p| p[0] == p[1]) {
         return Err(format!("registers {what}{named:?} of space 1 with entries for {entries:?}"));
     }
-    let mut each = own.clone();
-    each.sort_unstable();
-    if each.windows(2).any(|p| p[0] == p[1]) {
-        return Err(format!("a register of {what}{each:?} in space 1 twice"));
+    let mut seen = [false; 256];
+    for &r in &own {
+        if std::mem::replace(&mut seen[r as usize], true) {
+            let mut each = own;
+            each.sort_unstable();
+            return Err(format!("a register of {what}{each:?} in space 1 twice"));
+        }
     }
     Ok(own)
 }
@@ -307,8 +324,20 @@ fn shift_place(at: u8, taken: &mut u32) -> Result<u8, String> {
     Ok(at)
 }
 
-fn entries(rows: impl Iterator<Item = Result<(u8, u32), String>>) -> Result<Vec<(u8, u32)>, String> {
-    let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+fn words_of_row<const N: usize>(row: &[u8]) -> [u32; N] {
+    std::array::from_fn(|i| u32::from_le_bytes(row[4 * i..4 * i + 4].try_into().expect("four bytes")))
+}
+
+// VODKA Continued, 2026-12-31. Read checked pairs straight into the list kept by the pack.
+fn entries(bytes: &[u8], entry: impl Fn([u32; 2]) -> Result<(u8, u32), String>) -> Result<Vec<(u8, u32)>, String> {
+    let rows = bytes.chunks_exact(8);
+    let n = rows.len();
+    // At powers of two from 1,024 pairs up, a fresh allocation can cost more than growing to the same size.
+    let capacity = if n >= 1024 && n.is_power_of_two() { n / 2 } else { n };
+    let mut out = Vec::with_capacity(capacity);
+    for row in rows {
+        out.push(entry(words_of_row(row))?);
+    }
     out.sort_unstable();
     out.dedup();
     Ok(out)
@@ -342,10 +371,14 @@ impl<'a> Reader<'a> {
     }
 
     /// A list of rows of `N` words behind its length. (The bytes are taken first: an absurd length costs no memory.)
-    fn rows<const N: usize>(&mut self) -> Result<Vec<[u32; N]>, String> {
+    // VODKA Continued, 2026-12-31. Check skipped lists in place without allocating their decoded words.
+    fn row_bytes<const N: usize>(&mut self) -> Result<&'a [u8], String> {
         let n = self.word()? as usize;
-        let words = |row: &[u8]| std::array::from_fn(|i| u32::from_le_bytes(row[4 * i..4 * i + 4].try_into().expect("four bytes")));
-        Ok(self.take(n * 4 * N)?.chunks_exact(4 * N).map(words).collect())
+        self.take(n * 4 * N)
+    }
+
+    fn rows<const N: usize>(&mut self) -> Result<Vec<[u32; N]>, String> {
+        Ok(self.row_bytes::<N>()?.chunks_exact(4 * N).map(words_of_row).collect())
     }
 }
 
@@ -484,6 +517,38 @@ pub(crate) mod tests {
         // Word 24 of a table is in its record 3.
         assert_eq!(b.halves, [(1, 1), (2, 3)]);
         assert_eq!(b.slot_entries, [(2, 1), (2, 4)]);
+    }
+
+    #[test]
+    fn cached_table_entries_keep_order_and_validation_across_sizes() {
+        for n in [0, 1, 3, 1023, 1024, 1025] {
+            let mut data = Data::of(COMPUTE);
+            data.halves = (0..n).rev().map(|i| [3, 8 * (i / 2)]).collect();
+            data.slot_views = (0..n).rev().map(|i| [1, i]).collect();
+            let b = data.read().unwrap();
+            assert_eq!(b.halves, (0..(n + 1) / 2).map(|i| (3, i)).collect::<Vec<_>>());
+            assert_eq!(b.slot_entries, (0..n).map(|i| (1, i)).collect::<Vec<_>>());
+            if let Some(last) = data.halves.last_mut() {
+                last[1] = 7;
+                assert!(data.read().unwrap_err().contains("half view at word 7"));
+            }
+        }
+    }
+
+    #[test]
+    fn system_registers_are_checked_before_being_removed() {
+        let mut data = Data::of(COMPUTE);
+        data.roots[1] = vec![255, 252, 254, 253];
+        let b = data.read().unwrap();
+        assert!(b.system && b.root_srvs.is_empty());
+        data.roots[1] = vec![255, 3, 252, 1, 2];
+        let b = data.read().unwrap();
+        assert!(b.system);
+        assert_eq!(b.root_srvs, [3, 1, 2]);
+        data.roots[1].push(252);
+        assert_eq!(data.read().unwrap_err(), "a register of t[1, 2, 3, 252, 252, 255] in space 1 twice");
+        data.roots[1] = vec![255, 3, 128, 3];
+        assert_eq!(data.read().unwrap_err(), "registers t[128] of space 1 with entries for []");
     }
 
     #[test]

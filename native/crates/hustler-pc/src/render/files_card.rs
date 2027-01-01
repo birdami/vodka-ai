@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use larp_formats::texture::Layout;
@@ -122,18 +122,63 @@ fn destination(available: impl Iterator<Item = (usize, u64, u64, Option<Instant>
     available.max_by_key(|&(n, used, bytes, empty)| (used, empty.is_none(), empty, Reverse(bytes), Reverse(n))).map(|(n, ..)| n)
 }
 
+/// Trial moves never free space or use offsets. Keep one largest gap inline, including the single-gap case.
+#[derive(Clone, Debug, PartialEq)]
+struct Gaps {
+    longest: u64,
+    other: Vec<u64>,
+}
+
+impl Gaps {
+    fn of(stretches: &Stretches) -> Self {
+        let mut longest = 0;
+        let mut other = Vec::with_capacity(stretches.free.len().saturating_sub(1));
+        for &len in stretches.free.values() {
+            if longest != 0 {
+                other.push(len.min(longest));
+            }
+            longest = longest.max(len);
+        }
+        Self { longest, other }
+    }
+
+    /// As in Stretches::take, use the shortest sufficient gap. Equal lengths leave the same room.
+    fn take(&mut self, bytes: u64) -> bool {
+        if self.longest == 0 || self.longest < bytes {
+            return false;
+        }
+        if let Some((i, len)) = self.other.iter_mut().enumerate().filter(|(_, n)| **n >= bytes).min_by_key(|(_, n)| **n) {
+            *len -= bytes;
+            if *len == 0 {
+                self.other.swap_remove(i);
+            }
+        } else {
+            self.longest -= bytes;
+            if let Some((i, len)) = self.other.iter_mut().enumerate().max_by_key(|(_, n)| **n)
+                && *len > self.longest
+            {
+                std::mem::swap(&mut self.longest, len);
+                if *len == 0 {
+                    self.other.swap_remove(i);
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Only the placement state is needed when trying a move.
 #[derive(Clone)]
 struct TrialHeap {
     bytes: u64,
     used: u64,
     empty: Option<Instant>,
-    stretches: Stretches,
+    stretches: Gaps,
 }
 
 impl TrialHeap {
     fn of(h: &Heap) -> Self {
-        Self { bytes: h.bytes, used: h.used, empty: h.empty, stretches: h.stretches.clone() }
+        Self { bytes: h.bytes, used: h.used, empty: h.empty, stretches: Gaps::of(&h.stretches) }
     }
 }
 
@@ -154,6 +199,36 @@ struct Like {
     format: i32,
     /// Whether it may lie in the steps for small ones.
     small: bool,
+}
+
+impl Like {
+    fn of(key: &Key, layout: &Layout, base: u32) -> Self {
+        let l = &layout.desc;
+        let depth = if tiles::volume(layout) { l.depth >> base } else { l.depth };
+        Self {
+            dimension: key[0] as i32,
+            width: u64::from((l.width >> base).max(1)),
+            height: (l.height >> base).max(1),
+            depth: depth.max(1) as u16,
+            levels: (l.mips - base) as u16,
+            format: pc_format(key[8]) as i32,
+            small: Rows::of(layout, base, 1).bytes() <= STEP[1],
+        }
+    }
+
+    fn desc(self) -> D3D12_RESOURCE_DESC1 {
+        D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION(self.dimension),
+            Width: self.width,
+            Height: self.height,
+            DepthOrArraySize: self.depth,
+            MipLevels: self.levels,
+            Format: DXGI_FORMAT(self.format),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        }
+    }
 }
 
 /// Textures nobody has any more, with their memory, by what they were made by. (Each has a number: they go up in the order they came.)
@@ -295,16 +370,24 @@ enum Stand {
     Never,
 }
 
+/// CreatePlacedResource2 borrows the same ordered list for every file texture of a given PC format.
+fn cast_formats(format: u32) -> &'static [DXGI_FORMAT] {
+    // decode::members only lists formats through 99. Callers already applied pc_format.
+    static CASTS: [OnceLock<Vec<DXGI_FORMAT>>; 100] = [const { OnceLock::new() }; 100];
+    let Some(list) = CASTS.get(format as usize) else { return &[] };
+    list.get_or_init(|| {
+        if typeless(format) { Vec::new() } else { members(format).filter(|&m| m != format).map(|m| DXGI_FORMAT(m as i32)).collect() }
+    })
+}
+
 /// A texture of the files' on the card, with the levels from one on.
 pub(super) struct Tex {
     /// The original file name, even if its handle has gone by the time the copy finishes.
     pub(super) name: Option<super::files::Name>,
     me: Weak<Tex>,
     card: Arc<Card>,
-    desc: D3D12_RESOURCE_DESC1,
-    casts: Vec<DXGI_FORMAT>,
-    /// Bytes of its finest level.
-    finest: u64,
+    like: Like,
+    casts: &'static [DXGI_FORMAT],
     /// The file's level that is its first one, the first of the file's that is filled, and how many it has.
     pub(super) base: u32,
     pub(super) held: u32,
@@ -333,28 +416,13 @@ impl Tex {
         // (Some cards want whole blocks in the first level.)
         let broken = l.block > 1 && (!top(l.width).is_multiple_of(l.block) || !top(l.height).is_multiple_of(l.block));
         let base = if broken && !card.broken_blocks { 0 } else { held };
-        let format = pc_format(key[8]);
-        let casts = if typeless(format) { Vec::new() } else { members(format).filter(|&m| m != format).map(|m| DXGI_FORMAT(m as i32)).collect() };
-        let depth = if tiles::volume(layout) { (l.depth >> base).max(1) } else { l.depth.max(1) };
-        let desc = D3D12_RESOURCE_DESC1 {
-            Dimension: D3D12_RESOURCE_DIMENSION(key[0] as i32),
-            Width: u64::from((l.width >> base).max(1)),
-            Height: (l.height >> base).max(1),
-            DepthOrArraySize: depth as u16,
-            MipLevels: (l.mips - base) as u16,
-            Format: DXGI_FORMAT(format as i32),
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            ..Default::default()
-        };
-        let finest = Rows::of(layout, base, 1).bytes();
+        let like = Like::of(key, layout, base);
         Arc::new_cyclic(|me| Tex {
             name,
             me: me.clone(),
             card: card.clone(),
-            desc,
-            casts,
-            finest,
+            like,
+            casts: cast_formats(like.format as u32),
             base,
             held,
             levels: l.mips - base,
@@ -412,21 +480,16 @@ impl Tex {
         made.map(Arc::new)
     }
 
-    fn like(&self) -> Like {
-        let d = &self.desc;
-        let (dimension, format, small) = (d.Dimension.0, d.Format.0, self.finest <= STEP[1]);
-        Like { dimension, width: d.Width, height: d.Height, depth: d.DepthOrArraySize, levels: d.MipLevels, format, small }
-    }
-
     fn placed(&self, from: Option<&Place>) -> Result<Option<Made>, (Stand, String)> {
-        let like = self.like();
+        let like = self.like;
         if let Some((resource, place)) = self.card.spare(&like, &self.me) {
             self.card.counts.again.fetch_add(1, Relaxed);
             return Ok(Some(Made { card: self.card.clone(), resource, place, like }));
         }
         let device = &self.card.device;
+        let original = like.desc();
         let ask = |alignment: u64| {
-            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..self.desc };
+            let desc = D3D12_RESOURCE_DESC1 { Alignment: alignment, ..original };
             // SAFETY: a plain query.
             (unsafe { device.GetResourceAllocationInfo2(0, 1, &desc, None) }, desc)
         };
@@ -434,13 +497,13 @@ impl Tex {
         let kind = usize::from(small.is_none());
         let (info, desc) = small.unwrap_or_else(|| ask(0));
         if info.SizeInBytes == u64::MAX {
-            return Err((Stand::Never, format!("{:?}: no texture of a card's", self.desc)));
+            return Err((Stand::Never, format!("{:?}: no texture of a card's", original)));
         }
         let Some((heap, place)) = self.card.take(kind, info.SizeInBytes, &self.me, from).map_err(|why| (Stand::New, why))? else {
             return Ok(None);
         };
         let mut made: Option<ID3D12Resource> = None;
-        let casts = (!self.casts.is_empty()).then_some(&self.casts[..]);
+        let casts = (!self.casts.is_empty()).then_some(self.casts);
         // SAFETY: a stretch of a heap of ours that nobody else has; the description and the list live for the call.
         let created = unsafe { device.CreatePlacedResource2(&heap, place.at, &desc, D3D12_BARRIER_LAYOUT_COMMON, None, casts, &mut made) };
         match (created, made) {
@@ -449,7 +512,7 @@ impl Tex {
                 self.card.give(place);
                 let short = created.as_ref().is_err_and(|e| e.code() == E_OUTOFMEMORY);
                 self.card.full.fetch_or(short, Relaxed);
-                Err((if short { Stand::New } else { Stand::Never }, format!("{:?}: {created:?}", self.desc)))
+                Err((if short { Stand::New } else { Stand::Never }, format!("{:?}: {created:?}", original)))
             }
         }
     }
@@ -457,15 +520,15 @@ impl Tex {
     /// The number the card has for a level (the file's) of a slice.
     fn part(&self, level: u32, slice: u32) -> Option<u32> {
         let own = level.checked_sub(self.base).filter(|&l| l < self.levels)?;
-        let slices = if self.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(self.desc.DepthOrArraySize) };
+        let slices = if D3D12_RESOURCE_DIMENSION(self.like.dimension) == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(self.like.depth) };
         (slice < slices).then_some(own + slice * self.levels)
     }
 
     /// A view's words (`None`: of all there is) with the levels as this texture has them. `None`: the card has no such view of it.
     pub(super) fn view(&self, words: Option<&[u32; 10]>) -> Option<[u32; 10]> {
-        let (dimension, depth) = (self.desc.Dimension, u32::from(self.desc.DepthOrArraySize));
+        let (dimension, depth) = (D3D12_RESOURCE_DIMENSION(self.like.dimension), u32::from(self.like.depth));
         let volume = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        let own = self.desc.Format.0 as u32;
+        let own = self.like.format as u32;
         let mut w = words.copied().unwrap_or_else(|| {
             let mut w = [0u32; 10];
             (w[2], w[5]) = (D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, u32::MAX);
@@ -526,10 +589,42 @@ struct Room {
 pub(super) struct Upload {
     chunk: Arc<Chunk>,
     parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// Queue charge at the standard pitch, even when a dedicated buffer uses fewer bytes.
     bytes: u64,
     // Title data for F9. The staging reservation above includes alignment
     // and failed pieces and must still be used for queue limits.
     payload: u64,
+}
+
+// VODKA Continued, 2026-12-31. Pack dedicated file uploads without changing queue limits.
+/// Keep the original layout unless both requests stay dedicated and the shorter one saves a 64 KiB unit.
+fn pack_rows(rows: &mut [(u64, Rows)], charge: u64, format: DXGI_FORMAT, supported: bool) -> u64 {
+    if charge <= CHUNK / 2
+        || !supported
+        || !matches!(
+            format,
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        )
+    {
+        return charge;
+    }
+    let mut end = 0u64;
+    for (_, r) in rows.iter() {
+        if r.depth != 1 {
+            return charge;
+        }
+        end = end.next_multiple_of(PLACEMENT) + u64::from(r.row.next_multiple_of(64)) * u64::from(r.rows);
+    }
+    if end <= CHUNK / 2 || end.next_multiple_of(65536) >= charge.next_multiple_of(65536) {
+        return charge;
+    }
+    let mut at = 0u64;
+    for (offset, r) in rows {
+        *offset = at.next_multiple_of(PLACEMENT);
+        r.pitch = r.row.next_multiple_of(64);
+        at = *offset + r.bytes();
+    }
+    end
 }
 
 fn accepted(laid: bool, part: Option<u32>, r: &Rows) -> Option<(u32, u64)> {
@@ -616,6 +711,7 @@ pub(super) struct Card {
     sent: Mutex<u64>,
     /// Textures in blocks may begin with a level that ends within one.
     broken_blocks: bool,
+    unrestricted_pitch: bool,
     /// (Whoever wants both takes this before the heaps.)
     spares: Mutex<Spares>,
     heaps: Mutex<[Vec<Option<Heap>>; 2]>,
@@ -659,12 +755,15 @@ impl Card {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&desc).map_err(err("the files' queue"))?;
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
+            let mut pitch = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+            let query = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, (&raw mut pitch).cast(), size_of_val(&pitch) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
             Ok(Arc::new(Card {
                 queue,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("the files' fence"))?,
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
+                unrestricted_pitch: query.is_ok() && pitch.UnrestrictedBufferTextureCopyPitchSupported.as_bool(),
                 spares: Mutex::new(Spares { all: HashMap::new(), came: BTreeMap::new(), next: 0, bytes: 0, most: SPARE }),
                 heaps: Mutex::default(),
                 graves: Mutex::default(),
@@ -806,7 +905,7 @@ impl Card {
                 (h.stretches.longest >= bytes).then_some((n, h.used, h.bytes, h.empty))
             }));
             let Some(h) = pick.and_then(|n| open[n].as_mut()) else { return false };
-            if h.stretches.take(bytes).is_none() {
+            if !h.stretches.take(bytes) {
                 return false;
             }
             h.used += bytes;
@@ -1040,7 +1139,7 @@ impl Card {
     /// Lays pieces (level, slice) of a read out for `to`. Also which of them could be.
     pub(super) fn lay(&self, to: &Tex, read: &Read<'_>, pieces: &[(u32, u32)]) -> Option<(Upload, Vec<(u32, u32)>)> {
         let mut bytes = 0u64;
-        let rows: Vec<(u64, Rows)> = pieces
+        let mut rows: Vec<(u64, Rows)> = pieces
             .iter()
             .map(|&(level, _)| {
                 let r = Rows::of(read.image, level - read.shift, PITCH);
@@ -1049,16 +1148,21 @@ impl Card {
                 (at, r)
             })
             .collect();
-        let (chunk, at) = self.room(bytes, true).map_err(|why| self.failed(&why)).ok()?;
+        let color = self.unrestricted_pitch
+            && to.like.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+            && read.image.desc.block <= 1
+            && read.image.desc.element_bytes == 4;
+        let staged = pack_rows(&mut rows, bytes, DXGI_FORMAT(to.like.format), color);
+        let (chunk, at) = self.room(staged, true).map_err(|why| self.failed(&why)).ok()?;
         // SAFETY: a stretch of a mapped buffer that is this call's alone.
-        let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + at as usize) as *mut u8, bytes as usize) };
+        let memory = unsafe { std::slice::from_raw_parts_mut((chunk.cpu + at as usize) as *mut u8, staged as usize) };
         let laid = read.lay(pieces, &rows, memory);
         let (mut parts, mut done) = (Vec::with_capacity(pieces.len()), Vec::with_capacity(pieces.len()));
         let mut payload = 0;
         for ((&(level, slice), (from, r)), ok) in pieces.iter().zip(&rows).zip(laid) {
             if let Some((part, size)) = accepted(ok, to.part(level, slice), r) {
                 payload += size;
-                parts.push((part, r.footprint(to.desc.Format, at + from)));
+                parts.push((part, r.footprint(DXGI_FORMAT(to.like.format), at + from)));
                 done.push((level, slice));
             }
         }
@@ -1071,7 +1175,7 @@ impl Card {
         let (chunk, at) = self.room(most, false).map_err(|why| self.failed(&why)).ok()?;
         // SAFETY: as in `lay`.
         unsafe { std::ptr::write_bytes((chunk.cpu + at as usize) as *mut u8, 0, most as usize) };
-        let part = |&(level, slice): &(u32, u32)| Some((to.part(level, slice)?, Rows::of(layout, level, PITCH).footprint(to.desc.Format, at)));
+        let part = |&(level, slice): &(u32, u32)| Some((to.part(level, slice)?, Rows::of(layout, level, PITCH).footprint(DXGI_FORMAT(to.like.format), at)));
         // Zero-fill supplies no bytes from the title.
         Some(Upload { chunk, parts: pieces.iter().filter_map(part).collect(), bytes: most, payload: 0 })
     }
@@ -1163,7 +1267,7 @@ impl Card {
                 let (_allocator, list) = self.list()?;
                 for slice in 0..slices {
                     let part = from.part(level, slice).ok_or("a level it does not have")?;
-                    let rows = r.footprint(from.desc.Format, step * u64::from(slice));
+                    let rows = r.footprint(DXGI_FORMAT(from.like.format), step * u64::from(slice));
                     list.CopyTextureRegion(&of_rows(&to, rows), 0, 0, 0, &of_part(texture, part), None);
                 }
                 list.Close().map_err(err("a list that reads"))?;
@@ -1301,7 +1405,8 @@ fn fill(card: &Card, list: &ID3D12GraphicsCommandList7, jobs: &[Job], held: &mut
                     list.CopyTextureRegion(&of_part(&into.resource, *part), 0, 0, 0, &of_rows(&u.chunk.resource, *rows), None);
                 }
                 c.parts.fetch_add(u.parts.len() as u64, Relaxed);
-                c.uploaded.fetch_add(u.bytes, Relaxed);
+                let staged = if u.bytes > CHUNK / 2 { u.chunk.bytes } else { u.bytes };
+                c.uploaded.fetch_add(staged, Relaxed);
                 payload += u.payload;
             }
         }
@@ -1620,6 +1725,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matching_descriptions_keep_the_original_small_placement_rule() {
+        let make = |format| {
+            let mut key = described(3, 128, 256, 1, 1, format);
+            key[11] = 1;
+            Like::of(&key, &tiles::layout(&key).unwrap(), 0)
+        };
+        let (a, b) = (make(118), make(20));
+        assert!(a.small && !b.small);
+        assert_ne!(a, b);
+        assert_eq!(a.desc(), b.desc());
+    }
+
+    #[test]
+    fn file_texture_descriptions_keep_array_layers_and_reduce_volume_depth() {
+        for (dimension, slices) in [(3, 8), (4, 2)] {
+            let key = described(dimension, 128, 64, 8, 4, 28);
+            let layout = tiles::layout(&key).unwrap();
+            let d = Like::of(&key, &layout, 2).desc();
+            assert_eq!((d.Width, d.Height, d.DepthOrArraySize, d.MipLevels), (32, 16, slices, 2));
+            assert_eq!((d.Alignment, d.SampleDesc.Count, d.SampleDesc.Quality), (0, 1, 0));
+            assert_eq!(d.Layout, D3D12_TEXTURE_LAYOUT_UNKNOWN);
+            assert_eq!(d.Dimension.0, dimension as i32);
+            assert_eq!(d.Format, DXGI_FORMAT(28));
+        }
+    }
+
+    #[test]
+    fn file_texture_casts_match_the_ordered_family_and_share_their_storage() {
+        for key in (0..=255).chain([1024, u32::MAX]) {
+            let format = pc_format(key);
+            let expected: Vec<_> = if typeless(format) {
+                Vec::new()
+            } else {
+                members(format).filter(|&m| m != format).map(|m| DXGI_FORMAT(m as i32)).collect()
+            };
+            assert_eq!(cast_formats(format), expected);
+        }
+        assert_eq!(cast_formats(98), &[DXGI_FORMAT(99)]);
+        assert_eq!(cast_formats(55).len(), 5);
+        assert!(cast_formats(97).is_empty());
+        assert!(std::ptr::eq(cast_formats(98), cast_formats(98)));
+        assert!(std::ptr::eq(cast_formats(pc_format(118)), cast_formats(20)));
+    }
+
+    #[test]
+    fn shorter_file_rows_keep_both_uploads_dedicated() {
+        let check = |width, height, format, supported, expected| {
+            let image = tiles::layout(&described(3, width, height, 2, 1, 28)).unwrap();
+            let row = || Rows::of(&image, 0, PITCH);
+            let second = row().bytes().next_multiple_of(PLACEMENT);
+            let mut rows = [(0, row()), (second, row())];
+            let charge = second + row().bytes();
+            let size = pack_rows(&mut rows, charge, format, supported);
+            assert_eq!(rows[0].1.pitch, expected);
+            assert_eq!(rows[1].0, rows[0].1.bytes().next_multiple_of(PLACEMENT));
+            assert_eq!(rows[1].1.pitch, expected);
+            assert_eq!(size, rows[1].0 + rows[1].1.bytes());
+            assert_eq!(size > CHUNK / 2, charge > CHUNK / 2);
+        };
+        check(1025, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, true, 4160);
+        check(1025, 1024, DXGI_FORMAT_R8G8B8A8_UNORM, false, 4352);
+        check(1025, 1024, DXGI_FORMAT_R8G8B8A8_TYPELESS, true, 4352);
+        check(976, 1040, DXGI_FORMAT_R8G8B8A8_UNORM, true, 4096);
+        check(976, 256, DXGI_FORMAT_R8G8B8A8_UNORM, true, 4096);
+    }
+
+    #[test]
     fn upload_payload_excludes_gaps_failed_rows_and_missing_destinations() {
         let image = tiles::layout(&described(3, 1, 1, 2, 1, 28)).unwrap();
         let r = Rows::of(&image, 0, PITCH);
@@ -1668,6 +1840,28 @@ mod tests {
     }
 
     #[test]
+    fn trial_gaps_leave_the_same_room_as_real_allocations() {
+        let mut real = Stretches::default();
+        for (at, len) in [(0, 9), (10, 3), (15, 9), (26, 6)] {
+            real.give(at, len);
+        }
+        let mut trial = Gaps::of(&real);
+        for bytes in [10, 4, 7, 6, 3, 4, 2, 1, 2, 1, 1, 1] {
+            assert_eq!(trial.take(bytes), real.take(bytes).is_some());
+            assert_eq!(trial.longest, real.longest);
+            let mut expected: Vec<_> = real.free.values().copied().collect();
+            let mut actual = trial.other.clone();
+            if trial.longest != 0 {
+                actual.push(trial.longest);
+            }
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected);
+        }
+        assert!(real.free.is_empty());
+    }
+
+    #[test]
     fn what_has_no_stretch_elsewhere_stays_where_it_is() {
         // Two heaps of 16 with 6 free each, in stretches of 3: 12 are free, and none of them takes 4.
         let torn = || {
@@ -1675,7 +1869,7 @@ mod tests {
             assert_eq!([3, 5, 3, 5].map(|n| s.take(n)), [Some(0), Some(3), Some(8), Some(11)]);
             s.give(0, 3);
             s.give(8, 3);
-            Some(TrialHeap { bytes: 16, used: 10, empty: None, stretches: s })
+            Some(TrialHeap { bytes: 16, used: 10, empty: None, stretches: Gaps::of(&s) })
         };
         assert!(!all_fit(&[4], vec![torn(), torn()]));
         assert!(all_fit(&[3, 3, 3, 3], vec![torn(), torn()]));
@@ -1860,7 +2054,7 @@ mod tests {
         let (b, second) = make(128);
         let (c, third) = make(64);
         let (d, fourth) = make(64);
-        let like = d.like();
+        let like = d.like;
         drop((a, b, c, d));
         Worker::default().turn(&card, &mut |_| ());
         {
@@ -2274,7 +2468,7 @@ mod tests {
     fn partial(used: u64, free: u64) -> Option<TrialHeap> {
         let mut stretches = Stretches::of(used + free);
         stretches.take(used).unwrap();
-        Some(TrialHeap { bytes: used + free, used, empty: None, stretches })
+        Some(TrialHeap { bytes: used + free, used, empty: None, stretches: Gaps::of(&stretches) })
     }
 
     #[test]
@@ -2284,7 +2478,7 @@ mod tests {
         assert_eq!(torn.take(13), Some(0));
         torn.give(0, 3);
         torn.give(5, 4);
-        let heaps = vec![partial(4, 3), partial(4, 3), Some(TrialHeap { bytes: 16, used: 6, empty: None, stretches: torn })];
+        let heaps = vec![partial(4, 3), partial(4, 3), Some(TrialHeap { bytes: 16, used: 6, empty: None, stretches: Gaps::of(&torn) })];
         let original = |i: usize| heaps[i].clone();
         let mut open = heaps.clone();
         let mut outgoing = Vec::new();
@@ -2305,7 +2499,7 @@ mod tests {
         // The second source was the first destination. Both moves fit on the two heaps left open.
         assert!(Card::try_close(&mut open, &mut outgoing, 1, vec![4], original));
         assert!(open[0].is_none() && open[1].is_none());
-        assert!(open.iter().flatten().all(|h| h.stretches.free.is_empty()));
+        assert!(open.iter().flatten().all(|h| h.stretches.longest == 0));
         assert_eq!(outgoing, [4, 4]);
     }
 
@@ -2331,7 +2525,7 @@ mod tests {
         assert!(Card::try_close(&mut open, &mut outgoing, 0, vec![4], original));
         // The heap with four free is now the candidate. Its own three fit, but the earlier four no longer do.
         assert!(!Card::try_close(&mut open, &mut outgoing, 1, vec![3], original));
-        assert!(open[1].as_ref().unwrap().stretches.free.is_empty());
+        assert!(open[1].as_ref().unwrap().stretches.longest == 0);
         assert_eq!(outgoing, [4]);
     }
 
@@ -2343,7 +2537,7 @@ mod tests {
         assert_eq!(open[0].as_ref().unwrap().used, 16);
         assert_eq!(open[1].as_ref().unwrap().used, 11);
 
-        let empty = |at| Some(TrialHeap { bytes: 16, used: 0, empty: Some(at), stretches: Stretches::of(16) });
+        let empty = |at| Some(TrialHeap { bytes: 16, used: 0, empty: Some(at), stretches: Gaps::of(&Stretches::of(16)) });
         let now = Instant::now();
         let mut open = [empty(now - KEPT), empty(now)];
         assert!(Card::reserve(&mut open, &[6, 1]));
@@ -2355,9 +2549,10 @@ mod tests {
     fn the_fullest_heap_takes_the_first_move_even_when_an_earlier_stretch_fits() {
         const MIB: u64 = 1 << 20;
         // A has 4 + 3 free, B has 6. First fit puts C in A and wrongly promises B to D.
-        let mut a = partial(13 * MIB, 3 * MIB).unwrap();
-        a.stretches.give(0, 4 * MIB);
-        a.used -= 4 * MIB;
+        let mut s = Stretches::of(16 * MIB);
+        s.take(13 * MIB).unwrap();
+        s.give(0, 4 * MIB);
+        let a = TrialHeap { bytes: 16 * MIB, used: 9 * MIB, empty: None, stretches: Gaps::of(&s) };
         let heaps = vec![Some(a), partial(10 * MIB, 6 * MIB), partial(4 * MIB, 12 * MIB), partial(6 * MIB, 10 * MIB)];
         let original = |i: usize| heaps[i].clone();
         let mut open = heaps.clone();
@@ -2369,7 +2564,7 @@ mod tests {
         assert!(!all_fit(&[4 * MIB, 6 * MIB], heaps[..2].to_vec()));
         let b = open[1].as_ref().unwrap();
         assert_eq!((b.used, b.stretches.longest), (14 * MIB, 2 * MIB));
-        assert_eq!(open[0].as_ref().unwrap().stretches.free, heaps[0].as_ref().unwrap().stretches.free);
+        assert_eq!(open[0].as_ref().unwrap().stretches, heaps[0].as_ref().unwrap().stretches);
     }
 
     #[test]

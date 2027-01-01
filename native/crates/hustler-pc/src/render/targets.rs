@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Store resolved target planes in the descriptor cache entry.
 // VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 //! Views of the textures a recorder draws into.
 //!
@@ -8,6 +9,7 @@ use std::sync::Arc;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::decode::Part;
 use super::fast::Map;
 use super::layouts::{Bound, Layout, Range};
 use super::resources::{Name, What};
@@ -74,14 +76,35 @@ pub(crate) struct Target {
     /// The number of its texture.
     of: u32,
     pub(crate) at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    /// The part and layout for each plane it is bound with.
-    pub(crate) bound: Vec<(Range, Layout)>,
+    part: Part,
+    layouts: [Layout; 2],
+    count: u8,
 }
 
 impl Target {
+    fn new(shows: Shows, of: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE, words: [u32; 6], mut part: Part, depth: bool, planes: u32) -> Target {
+        let (layouts, count) = if depth {
+            // Depth views always start at plane zero. Each plane can be read-only independently.
+            part.plane = 0;
+            let layout = |p: u32| if words[2] >> p & 1 != 0 { Layout::DepthRead } else { Layout::Depth };
+            ([layout(0), layout(1)], planes.min(2) as u8)
+        } else {
+            ([Layout::Target; 2], 1)
+        };
+        Target { shows, format: words[0], of, at, part, layouts, count }
+    }
+
+    pub(super) fn layouts(&self) -> &[Layout] {
+        &self.layouts[..self.count as usize]
+    }
+
     /// What it is bound as, with its texture.
     pub(crate) fn with<'a>(&'a self, tex: &'a Arc<Tex>) -> impl Iterator<Item = Bound> + 'a {
-        self.bound.iter().map(|&(range, layout)| Bound { tex: tex.clone(), range, layout })
+        self.layouts().iter().enumerate().map(|(i, &layout)| Bound {
+            tex: tex.clone(),
+            range: Range::of_part(&self.part, self.part.plane + i as u32),
+            layout,
+        })
     }
 }
 
@@ -167,16 +190,24 @@ impl Targets {
                 }
             }
             heap.next += 1;
-            let bound = if depth {
-                // The view says for each plane whether it is only tested against.
-                (0..tex.planes.min(2))
-                    .map(|p| (Range::of_part(&part, p), if words[2] >> p & 1 != 0 { Layout::DepthRead } else { Layout::Depth }))
-                    .collect()
-            } else {
-                vec![(Range::of_part(&part, part.plane), Layout::Target)]
-            };
-            known.insert(handle, Target { shows, format: words[0], of: tex.id, at, bound });
+            known.insert(handle, Target::new(shows, tex.id, at, words, part, depth, tex.planes));
         }
         Ok((tex, &known[&handle]))
     }
+}
+
+#[test]
+fn target_planes_use_the_resolved_view() {
+    let shows = Shows { object: 1, shape: [0; 14], words: None };
+    let part = Part { first_mip: 2, mips: 1, first_slice: 4, slices: 3, plane: 1 };
+    let make = |depth, planes, flags| Target::new(shows, 2, Default::default(), [0, 0, flags, 0, 0, 0], part, depth, planes);
+    let colour = make(false, 2, 3);
+    assert_eq!(colour.part, part);
+    assert_eq!(colour.layouts(), [Layout::Target]);
+    let depth = make(true, 3, 1);
+    assert_eq!(depth.part, Part { plane: 0, ..part });
+    assert_eq!(depth.layouts(), [Layout::DepthRead, Layout::Depth]);
+    assert_eq!(make(true, 2, 2).layouts(), [Layout::Depth, Layout::DepthRead]);
+    assert_eq!(make(true, 1, 3).layouts(), [Layout::DepthRead]);
+    assert!(make(true, 0, 0).layouts().is_empty());
 }

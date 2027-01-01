@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Share the validated file walk with the stream count.
 // VODKA Continued, 2026-12-26. Adapted from relaymlg, Darner #1207, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1207 at 4fa35c61f298b21fb2f7bee75aee009f78431f94
 //! The game's files (docs/PC_SYSTEM.md, "Files"): where its drives are on this machine, how a file is opened and read, and what lies where in a
@@ -459,26 +460,23 @@ impl GameFile {
             first[..bytes.len().min(16)].copy_from_slice(&bytes[..bytes.len().min(16)]);
             first
         };
-        let (bytes, time) = (file.bytes, file.time);
-        let file: &'static File = Box::leak(Box::new(file));
-        let mut made =
-            GameFile { file, bytes, time, next: 0, table: std::ptr::null(), entries: 0, _0: 0, handle: INVALID_HANDLE_VALUE, mark: sixteen(&start) };
-        if start.len() >= BEFORE && start.starts_with(PACKED) {
+        let (bytes, table, entries, mark) = if start.len() >= BEFORE && start.starts_with(PACKED) {
             let word = |at: usize| u64::from_le_bytes(start[at..at + 8].try_into().unwrap_or_default());
             let entries = (word(0) >> 32) as u32;
             let table = BEFORE + entries as usize * 8;
-            if entries < 2 || (table + 16) as u64 > bytes {
+            if entries < 2 || (table + 16) as u64 > file.bytes {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, format!("a table of {entries} blocks does not fit into it")));
             }
             let mut head = vec![0; table + 16];
-            made.file.read(0, &mut head)?;
+            file.read(0, &mut head)?;
             let words: Box<[u64]> = head[BEFORE..table].chunks_exact(8).map(|word| u64::from_le_bytes(word.try_into().unwrap_or_default())).collect();
-            made.bytes = word(8) & 0xFF_FFFF_FFFF;
-            made.entries = entries;
-            made.table = Box::leak(words).as_ptr();
-            made.mark = sixteen(&head[table..]);
-        }
-        Ok(made)
+            (word(8) & 0xFF_FFFF_FFFF, Box::leak(words).as_ptr(), entries, sixteen(&head[table..]))
+        } else {
+            (file.bytes, std::ptr::null(), 0, sixteen(&start))
+        };
+        // Only a file the engine receives stays open for good.
+        let file = Box::leak(Box::new(file));
+        Ok(GameFile { file, bytes, time: file.time, next: 0, table, entries, _0: 0, handle: INVALID_HANDLE_VALUE, mark })
     }
 
     fn table(&self) -> &[u64] {
@@ -491,9 +489,22 @@ impl GameFile {
 
     /// What has to be read for the bytes of it from `at` on, to go to `to`. Nothing if the file does not have them, or not in that way: what is
     /// packed can only be had whole.
-    pub(super) fn reads(&self, mut at: u64, to: usize, bytes: u64) -> Option<Vec<Read>> {
-        let (from, end) = (at, at.checked_add(bytes)?);
+    pub(super) fn reads(&self, at: u64, to: usize, bytes: u64) -> Option<Vec<Read>> {
         let mut reads = Vec::new();
+        self.visit_reads(at, to, bytes, |read| reads.push(read))?;
+        Some(reads)
+    }
+
+    pub(super) fn read_count(&self, at: u64, bytes: u64) -> Option<usize> {
+        let mut count = 0;
+        self.visit_reads(at, 0, bytes, |_| count += 1)?;
+        Some(count)
+    }
+
+    /// A later block can still fail. Keep the plan private until the entire walk succeeds.
+    #[inline]
+    fn visit_reads(&self, mut at: u64, to: usize, bytes: u64, mut visit: impl FnMut(Read)) -> Option<()> {
+        let (from, end) = (at, at.checked_add(bytes)?);
         let table = self.table();
         if table.is_empty() {
             if end > self.bytes {
@@ -501,10 +512,10 @@ impl GameFile {
             }
             while at < end {
                 let n = (end - at).min(PIECE);
-                reads.push(Read { from: Source::File(self.file, at), stored: n as u32, packing: Packing::None, to: to + (at - from) as usize, bytes: n as u32 });
+                visit(Read { from: Source::File(self.file, at), stored: n as u32, packing: Packing::None, to: to + (at - from) as usize, bytes: n as u32 });
                 at += n;
             }
-            return Some(reads);
+            return Some(());
         }
         // The last block that does not begin behind it.
         let mut i = table.partition_point(|word| (word >> 30 & 0x3F_FFFF) <= at / PART).checked_sub(1)?;
@@ -518,7 +529,7 @@ impl GameFile {
                 return None;
             }
             let (place, stored) = if packing == Packing::None { (block.place + within, n) } else { (block.place, block.stored) };
-            reads.push(Read {
+            visit(Read {
                 from: Source::File(self.file, place),
                 stored: u32::try_from(stored).ok()?,
                 packing,
@@ -528,7 +539,7 @@ impl GameFile {
             at += n;
             i += 1;
         }
-        Some(reads)
+        Some(())
     }
 
     pub(super) fn file(&self) -> &'static File {

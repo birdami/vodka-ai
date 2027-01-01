@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Consume the learned list bytes before handing batches to the driver.
 //! The pipelines the game creates. What it describes one with is there only for the call, so it is written down then ([`of_stream`], [`of_compute`]),
 //! and read again when the game draws with it ([`pipeline`], [`super::programs`]). Lists of all it was ever seen to create ([`pipelines`]) are for
 //! the step that compiles them before play ([`super::ahead`]), and for tests.
@@ -196,6 +197,24 @@ pub(crate) fn pipelines(path: &Path) -> Result<Vec<Pipeline>, String> {
     list(&read(path)?, pipeline).map(|l| l.0)
 }
 
+// Keep each full batch near 4.5 MiB. Let the last one grow with the remaining records.
+const BATCH: usize = 8192;
+
+/// Check the entire list before giving any of it to the driver. A batch can then be
+/// freed after its last call, even if the driver stalls on a later pipeline.
+pub(super) fn batches(data: Vec<u8>) -> Result<impl Iterator<Item = Vec<Pipeline>>, String> {
+    let (mut full, mut last) = (Vec::new(), Vec::new());
+    list(&data, |record| {
+        let of = pipeline(record)?;
+        if last.len() == BATCH {
+            full.push(std::mem::take(&mut last));
+        }
+        last.push(of);
+        Ok(())
+    })?;
+    Ok(full.into_iter().chain([last]))
+}
+
 pub(super) fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -214,7 +233,7 @@ pub(super) fn count(data: &[u8]) -> u64 {
 }
 
 /// What is kept of each pipeline, and how many bytes of the list are whole.
-fn list<T>(data: &[u8], parse: impl Fn(&[u8]) -> Result<T, String>) -> Result<(Vec<T>, usize), String> {
+fn list<T>(data: &[u8], mut parse: impl FnMut(&[u8]) -> Result<T, String>) -> Result<(Vec<T>, usize), String> {
     let mut r = Reader(data.strip_prefix(TAG).ok_or("not a list of pipelines")?);
     let (mut out, mut whole) = (Vec::new(), TAG.len());
     while !r.0.is_empty() {
@@ -334,6 +353,34 @@ impl<'a> Reader<'a> {
     fn word(&mut self) -> Result<u32, String> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
     }
+}
+
+#[test]
+fn batches_keep_the_order_and_reject_a_bad_record_after_a_full_batch() {
+    let mut data = TAG.to_vec();
+    for hash in 0..=BATCH as u64 {
+        data.extend(11u32.to_le_bytes());
+        data.extend([1, COMPUTE]);
+        data.extend(hash.to_le_bytes());
+        data.push(0);
+    }
+    let folder = super::compiled::tests::folder("batches");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("list.bin");
+    data.extend(1u32.to_le_bytes());
+    std::fs::write(&path, &data).unwrap();
+    let mut parts = batches(read(&path).unwrap()).unwrap();
+    let first = parts.next().unwrap();
+    assert_eq!(first.len(), BATCH);
+    assert!(first.iter().enumerate().all(|(i, p)| p.compute == Some(i as u64)));
+    let last = parts.next().unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].compute, Some(BATCH as u64));
+    assert!(parts.next().is_none());
+
+    data.push(0);
+    std::fs::write(&path, &data).unwrap();
+    assert_eq!(batches(read(&path).unwrap()).err().unwrap(), pipelines(&path).err().unwrap());
 }
 
 #[test]

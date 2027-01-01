@@ -225,7 +225,7 @@ mod tests {
     #[test]
     #[ignore = "measures; in a release build, with nothing else going on"]
     fn what_the_three_cost() {
-        use crate::reverb::convolver::{BLOCK, Convolver, testing::spectra};
+        use crate::reverb::convolver::{BLOCK, Convolver, Scratch, testing::spectra};
         use crate::xma::testing::{Dice, RATE, heavy};
         use crate::xma::wave::Wave;
         let data = heavy(400);
@@ -279,10 +279,11 @@ mod tests {
         let response = spectra(&(0..233 * BLOCK).map(|_| dice.below(1000) as f32 * 1e-6).collect::<Vec<_>>());
         let mut block = [0.25; BLOCK];
         let mut convolver = Convolver::new();
+        let mut scratch = Scratch::new();
         convolver.begin(response.len());
         let one = each(|| {
             // SAFETY: a processor as the game needs it.
-            let echo = unsafe { convolver.block(&response, &block, [1.0; 2]) };
+            let echo = unsafe { convolver.block(&response, &block, [1.0; 2], &mut scratch) };
             block[0] = echo[5].clamp(-1.0, 1.0);
         });
         say("a block of a reverb of five seconds", one, 467.0);

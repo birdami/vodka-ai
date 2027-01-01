@@ -234,6 +234,47 @@ fn memory_waits_a_while_for_the_next() {
 }
 
 #[test]
+fn a_failed_commit_releases_only_the_requested_pages() {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery};
+
+    let mut p = pool(8 * PAGE, 8 * PAGE);
+    let state = |at: usize| {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query into a local structure.
+        assert_ne!(unsafe { VirtualQuery(Some(at as *const _), &mut info, size_of_val(&info)) }, 0);
+        info.State
+    };
+    p.kept.most = 3;
+    for i in 0..5 {
+        assert_eq!(p.take(0, 1), Some(i));
+    }
+    for i in 0..4 {
+        p.give(i, 0, 1);
+    }
+    assert_eq!(state(p.address(0)), MEM_RESERVE);
+    assert!((1..5).all(|i| state(p.address(i)) == MEM_COMMIT));
+
+    let base = p.at;
+    assert_eq!(p.take_with(2, 3, |at, bytes| {
+        assert_eq!((at, bytes), (base, 3 * PAGE));
+        false
+    }), None);
+    assert!((0..3).all(|i| state(p.address(i)) == MEM_RESERVE));
+    // Page three is in the same buddy block but outside the request. Page four is live.
+    assert!((3..5).all(|i| state(p.address(i)) == MEM_COMMIT));
+    assert_eq!((p.kept.pages, used(&p), p.counts.no_room), (1, PAGE, 1));
+
+    assert_eq!(p.take(2, 3), Some(0));
+    p.give(0, 2, 3);
+    p.give(4, 0, 1);
+    assert!(is_empty(&p));
+    assert_eq!((0..8).filter(|&i| state(p.address(i)) == MEM_COMMIT).count(), p.kept.pages as usize);
+    drop(p);
+    // SAFETY: the entire reservation belongs to this test and is no longer used.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE).unwrap() };
+}
+
+#[test]
 fn kept_pages_cross_words_without_releasing_live_neighbours() {
     let mut kept = Kept::new(320, 196);
     let mut gone = Vec::new();

@@ -3,6 +3,7 @@
 // VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-29. Check initial change capacity by texture kind.
+// VODKA Continued, 2026-12-31. Check upload capacity after the last reads are issued.
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
 use std::sync::atomic::AtomicBool;
@@ -215,9 +216,9 @@ fn a_texture_is_shown_when_its_last_byte_is_there() {
     p.issued(handle);
     assert!(p.reads_pending(handle));
     // Requests elsewhere are none of ours, and one past the end goes nowhere.
-    assert!(matches!(p.landing(at - 4096, 16), Landing::There) && matches!(p.landing(at + bytes.len() - 8, 16), Landing::Across));
+    assert!(matches!(p.landing(at - 4096, 16), Landing::There(0)) && matches!(p.landing(at + bytes.len() - 8, 16), Landing::Across));
     b.land(at, bytes, true);
-    assert!(!p.reads_pending(handle) && matches!(p.landing(at, 16), Landing::There));
+    assert!(!p.reads_pending(handle) && matches!(p.landing(at, 16), Landing::There(0)));
     assert!(matches!(f.view(handle, 41, 1, None), Seen::Coming));
     f.settle();
     // (The texture's first level is the file's third.)
@@ -960,6 +961,57 @@ fn readback_retains_only_the_first_complete_image() {
 }
 
 #[test]
+fn streamed_layout_identity_matches_the_full_key_except_for_padding() {
+    let mut all = HashMap::new();
+    let key = described(3, 256, 128, 1, 9, 98);
+    let layout = shared_layout(&mut all, &key, || panic!()).unwrap();
+    let mut padded = key;
+    (padded[1], padded[13]) = (7, 9);
+    let same = shared_layout(&mut all, &tiles::key(&padded), || panic!()).unwrap();
+    assert!(Arc::ptr_eq(&layout, &same));
+
+    // Zero and one sample both give the same geometry, but the descriptions differ.
+    let mut other = key;
+    other[9] = 0;
+    let distinct = shared_layout(&mut all, &other, || panic!()).unwrap();
+    assert_eq!(layout.size, distinct.size);
+    assert!(!Arc::ptr_eq(&layout, &distinct));
+    assert!(shared_layout(&mut all, &[0; 14], || {}).is_none());
+    assert!(shared_layout(&mut all, &[0; 14], || panic!()).is_none());
+}
+
+#[test]
+fn missing_pieces_ignore_an_incomplete_extension() {
+    let done = BTreeSet::from([(1, 1), (2, 0), (3, 0), (4, 1)]);
+    let missing = missing_pieces(1..3, 2, &done);
+    assert_eq!(missing, [(1, 0), (2, 1)]);
+    assert_eq!(missing.capacity(), 2);
+    assert_eq!(missing_pieces(3..3, 2, &done).capacity(), 0);
+    assert_eq!(missing_pieces(2..4, 1, &BTreeSet::from([(2, 0), (3, 0)])).capacity(), 0);
+}
+
+#[test]
+fn issued_reads_leave_room_for_one_blank_upload() {
+    for open in [1, 2] {
+        let mut uploads = Vec::new();
+        for left in (1..=open).rev() {
+            push_upload(&mut uploads, left, true, left);
+            assert_eq!(uploads.capacity(), open as usize + 1);
+        }
+        uploads.extend(Some(0));
+        assert_eq!(uploads.len(), uploads.capacity());
+        assert!(uploads.into_iter().eq((0..=open).rev()));
+    }
+    for (issued, open) in [(false, 1), (false, 2), (true, 3), (true, u32::MAX)] {
+        let mut uploads = Vec::new();
+        push_upload(&mut uploads, open, issued, open);
+        let mut ordinary = Vec::new();
+        ordinary.push(open);
+        assert_eq!(uploads.capacity(), ordinary.capacity());
+    }
+}
+
+#[test]
 fn streamed_whole_handles_reserve_one_change() {
     let key = described(3, 256, 256, 1, 5, 28);
     let content = Some(Content { path: 8, index: 3 });
@@ -1039,4 +1091,30 @@ fn blocks_of_memory_are_used_again() {
     assert_ne!(other.at, at);
     drop(other);
     assert_eq!(lock(&all.0).1, 8192 + 4096);
+}
+
+#[test]
+fn a_large_texture_copy_is_discarded_after_its_callback() {
+    let data = vec![43u8; 9 << 20];
+    let at = data.as_ptr() as u64;
+    for n in [8 << 20, 1 << 20, 9 << 20] {
+        with_copy(at, n, |value| {
+            let (digest, bytes) = value.unwrap();
+            assert!(bytes == &data[..n]);
+            assert_eq!(digest, sum(&data[..n]));
+        });
+        assert_eq!(COPY.with_borrow(Vec::capacity), if n > 8 << 20 { 0 } else { 8 << 20 });
+    }
+}
+
+#[test]
+fn a_growing_texture_copy_drops_the_buffer_that_would_have_doubled_past_the_limit() {
+    let data = vec![43u8; 7 << 20];
+    COPY.with_borrow_mut(|copy| *copy = Vec::new());
+    for (mib, kept) in [(6, 6), (1, 6), (7, 0)] {
+        with_copy(data.as_ptr() as u64, mib << 20, |value| {
+            assert!(value.unwrap().1 == &data[..mib << 20]);
+        });
+        assert_eq!(COPY.with_borrow(Vec::capacity), kept << 20);
+    }
 }

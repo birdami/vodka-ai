@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-31. Move serialized root signature bytes into the cache on a miss.
+// VODKA Continued, 2026-12-31. Release the empty startup queue after its producer finishes.
+// VODKA Continued, 2026-12-31. Size pipeline keys for compute, empty and long input layouts.
 // VODKA Continued, 2026-12-28. Notify the adaptive cache worker of uncached builds, pressure and long waits.
 // VODKA Continued, 2026-12-28. Adapt skuzadev's background worker limits and feedback (3b8f25be, 47fa12ac).
 // VODKA Continued, 2026-12-28. Sample successful cache loads and new builds for skuzadev's progress card (9ae1b881).
@@ -506,9 +509,9 @@ struct Shared {
     warning: AtomicU32,
     formats: Formats,
     /// By [`key`].
-    all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
+    all: Mutex<HashMap<Box<[u8]>, Arc<Made>>>,
     /// By their bytes, with the plans over each.
-    signatures: Mutex<HashMap<Vec<u8>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
+    signatures: Mutex<HashMap<Box<[u8]>, (ID3D12RootSignature, Vec<Arc<Plan>>)>>,
     queues: Mutex<Queues>,
     /// Something is in the queues, or it is over.
     work: Condvar,
@@ -528,6 +531,7 @@ struct Shared {
     activity: Activity,
     /// The log has the first pipeline that cannot be kept.
     said: AtomicBool,
+    release_startup: AtomicBool,
     /// Those a draw waited [`LONG`] for.
     long: AtomicU64,
     /// Goes up with [`Pipelines::turn`]. Begins with 1.
@@ -552,6 +556,21 @@ struct Queues {
 }
 
 impl Queues {
+    /// The startup producer has finished. An empty queue during production could still be refilled.
+    fn release_startup(queues: &Mutex<Queues>, finished: &AtomicBool) {
+        if !finished.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut q) = queues.try_lock() else { return };
+        if !q.ahead.is_empty() {
+            return;
+        }
+        let empty = std::mem::take(&mut q.ahead);
+        finished.store(false, Ordering::Relaxed);
+        drop(q);
+        drop(empty);
+    }
+
     fn report_waiting(warning: &AtomicU32, pressure: Option<Pressure>) {
         let next = pressure.map_or(0, Pressure::encode);
         if warning.swap(next, Ordering::Release) != next && pressure.is_some_and(|p| !p.commit && p.slots == 1) {
@@ -664,6 +683,7 @@ impl Pipelines {
             from_disk_micros: AtomicU64::new(0),
             activity: Activity::default(),
             said: AtomicBool::new(false),
+            release_startup: AtomicBool::new(false),
             long: AtomicU64::new(0),
             turn: PaddedTurn(AtomicU32::new(1)),
             there: Mutex::default(),
@@ -708,6 +728,10 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD)
+    }
+
+    pub(super) fn startup_queued(&self) {
+        self.shared.release_startup.store(true, Ordering::Release);
     }
 
     // The advisor samples off the renderer. A queue count must not lock
@@ -858,6 +882,7 @@ impl Pipelines {
         /// So many at a time: this goes on beside the game.
         const AT_A_TIME: usize = 256;
         let s = &*self.shared;
+        Queues::release_startup(&s.queues, &s.release_startup);
         let now = s.turn.0.fetch_add(1, Ordering::SeqCst) + 1;
         let free: Vec<_> = {
             let mut going = lock(&s.going);
@@ -873,17 +898,30 @@ impl Pipelines {
         let over = (count - self.most + self.most / 16).min(AT_A_TIME);
         let until = now - STAYS;
         let mut there = std::mem::take(&mut *lock(&s.there));
-        let mut idle: Vec<(u32, Instant, usize)> = there
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| Some((m.last.load(Ordering::Relaxed), m.there()?.born, i)))
-            .filter(|(last, ..)| *last <= until)
-            .collect();
+        // VODKA Continued, 2026-12-31. Release temporary lists before returning the surviving states.
+        let mut idle: Vec<(u32, Instant, usize)> = Vec::new();
+        for (i, m) in there.iter().enumerate() {
+            let last = m.last.load(Ordering::Relaxed);
+            let Some(state) = m.there() else { continue };
+            if last <= until {
+                if idle.len() == idle.capacity() && idle.len() > there.len() / 2 {
+                    idle.reserve_exact(there.len() - idle.len());
+                }
+                idle.push((last, state.born, i));
+            }
+        }
         idle.sort_unstable_by(|a, b| sooner((a.0, a.1), (b.0, b.1)));
-        let (mut went, states): (Vec<usize>, Vec<_>) = idle.iter().take(over).filter_map(|&(.., i)| Some((i, there[i].take(until)?))).unzip();
+        let (mut went, states): (Vec<usize>, Vec<_>) = idle.into_iter().take(over).filter_map(|(.., i)| Some((i, there[i].take(until)?))).unzip();
         went.sort_unstable();
-        went.iter().rev().for_each(|&i| drop(there.swap_remove(i)));
-        lock(&s.there).append(&mut there);
+        went.into_iter().rev().for_each(|i| drop(there.swap_remove(i)));
+        {
+            let mut current = lock(&s.there);
+            if current.capacity() == 0 && there.capacity() == there.len() {
+                *current = there;
+            } else {
+                current.append(&mut there);
+            }
+        }
         if !states.is_empty() {
             s.gone.fetch_add(states.len() as u64, Ordering::AcqRel);
             lock(&s.going).push_back((Instant::now(), states));
@@ -904,20 +942,21 @@ impl Pipelines {
     }
 }
 
+// VODKA Continued, 2026-12-31. Move pending queues out together without copying their entries.
 impl Drop for Pipelines {
     /// What is being made is waited for, what is not begun is given up.
     fn drop(&mut self) {
-        let left: Vec<Arc<Made>> = {
+        let (now, soon, ahead) = {
             let mut q = lock(&self.shared.queues);
             q.over = true;
             let Queues { now, soon, ahead, .. } = &mut *q;
-            now.drain(..).chain(soon.drain(..)).chain(ahead.drain(..)).collect()
+            (std::mem::take(now), std::mem::take(soon), std::mem::take(ahead))
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
-        for made in left {
+        for made in now.into_iter().chain(soon).chain(ahead) {
             if made.begin().is_some() {
                 made.finish(Err("given up: the renderer ends".to_owned()));
             }
@@ -939,10 +978,11 @@ impl Shared {
     fn ask(&self, of: &Pipeline, quad: bool, urgency: u8) -> Arc<Made> {
         let quad = quad && of.compute.is_none();
         let key = key(of, quad);
-        let known = lock(&self.all).get(&key).cloned();
+        let known = lock(&self.all).get(key.as_slice()).cloned();
         let made = known.unwrap_or_else(|| {
             let name = compiled::name(NAMELESS, &key);
             let fresh = Arc::new(self.describe(of, quad, name).unwrap_or_else(|why| Made::refused(why, name)));
+            let key = stored_key(key);
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
             lock(&self.all).entry(key).or_insert(fresh).clone()
         });
@@ -980,13 +1020,14 @@ impl Shared {
 
     fn for_programs(&self, of: &Pipeline, quad: bool, programs: Programs) -> Result<(Arc<Plan>, Recipe), String> {
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
-        let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
-        match &programs.pixel {
-            Pixel::None => {}
-            Pixel::Of(p) => stages.push((p.stage, &p.bindings)),
-            Pixel::MaskAlone => stages.push((Stage::Quad, &QUAD_MASK_BINDINGS)),
-        }
-        let rootsig::Signature { bytes, plan } = rootsig::build(&stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
+        // VODKA Continued, 2026-12-31. At most two stages need to live through signature lookup and the sampler check.
+        let first = (programs.first.stage, &*programs.first.bindings);
+        let stages: &[(Stage, &Bindings)] = match &programs.pixel {
+            Pixel::None => &[first],
+            Pixel::Of(p) => &[first, (p.stage, &p.bindings)],
+            Pixel::MaskAlone => &[first, (Stage::Quad, &QUAD_MASK_BINDINGS)],
+        };
+        let rootsig::Signature { bytes, plan } = rootsig::build(stages, inputs).map_err(|e| format!("{programs}: {e}"))?;
         let name = compiled::name(compiled::name(NAMELESS, &key(of, quad)), &bytes);
         let (signature, plan) = self.signature(bytes, plan)?;
         let rectangles = if of.graphics.as_ref().is_some_and(|g| g.topology == TOPOLOGY_RECTANGLES) { Rectangles::GeometryStage } else { Rectangles::No };
@@ -1000,12 +1041,13 @@ impl Shared {
     /// The one object of a root signature, and of a plan over it.
     fn signature(&self, bytes: Vec<u8>, plan: Plan) -> Result<(ID3D12RootSignature, Arc<Plan>), String> {
         let mut all = lock(&self.signatures);
-        if !all.contains_key(&bytes) {
+        let (signature, plans) = if let Some(found) = all.get_mut(bytes.as_slice()) {
+            found
+        } else {
             // SAFETY: a root signature D3D12 wrote itself.
             let made = unsafe { self.device.CreateRootSignature(0, &bytes) }.map_err(|e| format!("the card refuses a root signature: {e}"))?;
-            all.insert(bytes.clone(), (made, Vec::new()));
-        }
-        let (signature, plans) = all.get_mut(&bytes).expect("put in above");
+            all.entry(bytes.into_boxed_slice()).or_insert_with(|| (made, Vec::with_capacity(1)))
+        };
         let plan = plans.iter().find(|p| ***p == plan).cloned().unwrap_or_else(|| {
             plans.push(Arc::new(plan));
             plans[plans.len() - 1].clone()
@@ -1569,10 +1611,24 @@ fn blend(engine: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BL
     out
 }
 
+// VODKA Continued, 2026-12-31. Keep spare capacity out of the pipeline map on a miss.
+fn stored_key(bytes: Vec<u8>) -> Box<[u8]> {
+    // Shrinking in place can leave the original allocator block attached to the cache.
+    if bytes.len() == bytes.capacity() { bytes.into_boxed_slice() } else { Box::from(bytes.as_slice()) }
+}
+
 /// Everything a pipeline is made of, in bytes: the same bytes are the same pipeline. The structures are taken apart without a rest, so
 /// that a field added to one of them is missed here by the compiler and not by the game.
 pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1024);
+    // Four tagged hashes and a quad byte, then 123 fixed words for graphics.
+    // Keep the single pass for ordinary layouts. Thirteen nine-byte names already cross 1 KiB.
+    let capacity = match &p.graphics {
+        None => 37,
+        Some(g) if g.inputs.is_empty() => 529,
+        Some(g) if g.inputs.len() <= 12 => 1024,
+        Some(g) => 529 + g.inputs.iter().map(|i| 28 + i.name.len().next_multiple_of(4)).sum::<usize>(),
+    };
+    let mut out = Vec::with_capacity(capacity);
     let Pipeline { compute, mesh, vertex, pixel, graphics } = p;
     out.push(u8::from(quad));
     for program in [compute, mesh, vertex, pixel] {
@@ -1653,6 +1709,34 @@ pub(crate) mod tests {
         assert!(refused.request(AHEAD, &asked, &failed));
         assert!(refused.request(NOW, &asked, &failed));
         assert_eq!((asked.load(Ordering::Acquire), failed.load(Ordering::Acquire)), (3, 2));
+    }
+
+    #[test]
+    fn only_release_the_drained_startup_queue_after_the_last_request() {
+        let queues = Mutex::new(Queues::default());
+        let finished = AtomicBool::new(false);
+        let cap = || lock(&queues).ahead.capacity();
+        lock(&queues).ahead.reserve(32);
+        let full = cap();
+        Queues::release_startup(&queues, &finished);
+        assert_eq!(cap(), full);
+        lock(&queues).ahead.push_back(queued_job(1));
+        finished.store(true, Ordering::Release);
+        Queues::release_startup(&queues, &finished);
+        assert_eq!(cap(), full);
+        let job = {
+            let mut q = lock(&queues);
+            let job = q.ahead.pop_front().unwrap();
+            q.soon.push_back(queued_job(2));
+            Queues::release_startup(&queues, &finished);
+            assert_eq!(q.ahead.capacity(), full);
+            job
+        };
+        Queues::release_startup(&queues, &finished);
+        assert_eq!(cap(), 0);
+        assert_eq!(job.name, 1);
+        assert_eq!(lock(&queues).soon.front().unwrap().name, 2);
+        assert!(!finished.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1811,6 +1895,46 @@ pub(crate) mod tests {
         let integer = DXGI_FORMAT_R32_UINT;
         assert_eq!(enabled(&blend(&each, &drawing_to(&[integer]))), [false, true, true, true, true, true, true, true]);
         assert_eq!(enabled(&blend(&each, &drawing_to(&[integer; 8]))), [false; 8]);
+    }
+
+    #[test]
+    fn stored_pipeline_keys_preserve_bytes_and_reuse_full_vectors() {
+        let mut all = HashMap::new();
+        for capacity in [3, 1024] {
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.extend([1, 2, 3]);
+            let start = bytes.as_ptr();
+            let stored = stored_key(bytes);
+            if capacity == 3 {
+                assert_eq!(stored.as_ptr(), start);
+            }
+            assert_eq!(&*stored, &[1, 2, 3]);
+            all.entry(stored).or_insert(capacity);
+        }
+        assert_eq!(all.len(), 1);
+        assert_eq!(all.get(&[1, 2, 3][..]), Some(&3));
+    }
+
+    #[test]
+    fn key_capacity_tracks_small_and_long_descriptions() {
+        let compute = Pipeline { compute: Some(1), mesh: None, vertex: None, pixel: None, graphics: None };
+        let mut p = described(1, Some(2), Graphics { inputs: Vec::new(), ..state() });
+        let check = |p: &Pipeline, bytes, capacity| {
+            for quad in [false, true] {
+                let encoded = key(p, quad);
+                assert_eq!(encoded.len(), bytes);
+                assert_eq!(encoded.capacity(), capacity);
+            }
+        };
+        check(&compute, 37, 37);
+        check(&p, 529, 529);
+        let input = Input { name: b"POSITION\0".to_vec(), index: 0, format: DXGI_FORMAT_R32G32_FLOAT, slot: 0, offset: 0, per_instance: false, step: 0 };
+        p.graphics.as_mut().unwrap().inputs = vec![input.clone(); 12];
+        check(&p, 1009, 1024);
+        p.graphics.as_mut().unwrap().inputs.push(input);
+        check(&p, 1049, 1049);
+        p.graphics.as_mut().unwrap().inputs[0].name = b"TEX\0".to_vec();
+        check(&p, 1041, 1041);
     }
 
     /// Whatever is changed in a description, another pipeline comes of it.

@@ -281,7 +281,25 @@ impl FreeTiles {
 }
 
 /// A granule of a window: its step, how many granules the window begins earlier, and the number in it.
-type Place = (u32, u8, u32);
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Place(u64);
+
+impl Place {
+    fn new(step: u32, earlier: u8, granule: u32) -> Place {
+        // window_from has already checked the step. Keep every bit of the granule.
+        const _: () = assert!(SPAN / STEP <= 1 << 24);
+        debug_assert!(u64::from(step) < SPAN / STEP);
+        Place((u64::from(step) << 40) | (u64::from(earlier) << 32) | u64::from(granule))
+    }
+
+    fn window(self) -> (u32, u8) {
+        ((self.0 >> 40) as u32, (self.0 >> 32) as u8)
+    }
+
+    fn granule(self) -> u32 {
+        self.0 as u32
+    }
+}
 
 /// Contiguous CPU-only ordinary memory allocated at `a.cpu + card` via `VirtualAlloc`.
 struct VirtualMem(*mut std::ffi::c_void);
@@ -1057,7 +1075,7 @@ impl Space {
                 // (Nobody waits for a lock when everything has stopped.)
                 let books = self.backing.try_lock().ok();
                 let held = books.as_ref().map_or("?".into(), |b| b.held.get(&g).copied().unwrap_or(0).to_string());
-                let shows = books.as_ref().is_some_and(|b| b.shown.contains_key(&(step as u32, earlier as u8, ((va - w.va) / GRANULE) as u32)));
+                let shows = books.as_ref().is_some_and(|b| b.shown.contains_key(&Place::new(step as u32, earlier as u8, ((va - w.va) / GRANULE) as u32)));
                 return Some(format!(
                     "the title's {address:#x} in the window of {:#x} that begins {earlier} granules early: {}, held by {held}, {} there{}",
                     step * STEP,
@@ -1720,10 +1738,10 @@ impl Space {
         }
         b.vacant.insert(n);
         places.sort_unstable();
-        for of_window in places.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let (step, earlier, _) = of_window[0];
+        for of_window in places.chunk_by(|a, b| a.window() == b.window()) {
+            let (step, earlier) = of_window[0].window();
             let Ok(window) = self.window_from(step.into(), earlier.into()) else { continue };
-            let rows: Vec<Row> = of_window.chunk_by(|a, b| a.2 + 1 == b.2).map(|r| Row { to: r[0].2, from: 0, tiles: r.len() as u32 }).collect();
+            let rows: Vec<Row> = of_window.chunk_by(|a, b| a.granule() + 1 == b.granule()).map(|r| Row { to: r[0].granule(), from: 0, tiles: r.len() as u32 }).collect();
             self.mapper.map(&window.resource, None, &rows);
         }
         Some(heap)
@@ -1829,7 +1847,7 @@ impl Space {
         }
         for r in &runs {
             for i in 0..r.tiles {
-                let (place, tile) = ((r.window as u32, r.earlier as u8, r.to + i), (r.heap, r.from + i));
+                let (place, tile) = (Place::new(r.window as u32, r.earlier as u8, r.to + i), (r.heap, r.from + i));
                 b.shown.insert(place, tile);
                 if let Some(shows) = b.heaps[r.heap as usize].shows.get_mut(tile.1 as usize) {
                     if shows.len() > 4 {
@@ -2412,6 +2430,29 @@ mod tests {
 
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn places_keep_window_order_and_every_bit_of_the_granule() {
+        let mut keys = Vec::new();
+        for step in [0, 1, (SPAN / STEP - 1) as u32] {
+            for shift in [0, 1, 2] {
+                for granule in [0, 1, 32767, 32768, 65535, 65536, u32::MAX] {
+                    let key = Place::new(step, shift, granule);
+                    assert_eq!(key.window(), (step, shift));
+                    assert_eq!(key.granule(), granule);
+                    keys.push(key);
+                }
+            }
+        }
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut map = Map::default();
+        for (i, &key) in keys.iter().enumerate() {
+            assert_eq!(map.insert(key, i), None);
+        }
+        for (i, &key) in keys.iter().enumerate() {
+            assert_eq!(map.remove(&key), Some(i));
+        }
+    }
 
     #[test]
     fn a_partial_direct_write_counts_only_the_completed_granules() {

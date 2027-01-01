@@ -20,6 +20,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{Error, PCSTR, s, w};
 
+use crate::reverb::convolver::Scratch;
 use crate::{Sound, lock, timing};
 
 /// Where a thread is to look: the reverb stream, the voice, the Opus stream of that number.
@@ -323,15 +324,16 @@ impl Sound {
         );
         let mut opus = timing::Window::default();
         let mut reverb = timing::Window::default();
+        let mut scratch = Scratch::new();
         lock(&self.crew.orders).awake += 1;
         loop {
             let (job, sent) = self.crew.wait();
             let Some(sent) = sent else {
-                self.work(job);
+                self.work_with(job, &mut scratch);
                 continue;
             };
             let start = Instant::now();
-            self.work(job);
+            self.work_with(job, &mut scratch);
             match job {
                 Job::Packet(_) => opus.finish("apu", worker, sent, start),
                 Job::Block(_) => reverb.finish("dsp", worker, sent, start),
@@ -340,10 +342,18 @@ impl Sound {
         }
     }
 
-    /// Does what there is to do where `job` says.
+    #[cfg(test)]
     pub fn work(&self, job: Job) {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::new(Scratch::new());
+        }
+        SCRATCH.with_borrow_mut(|scratch| self.work_with(job, scratch));
+    }
+
+    /// Does what there is to do where `job` says.
+    fn work_with(&self, job: Job, scratch: &mut Scratch) {
         let done = catch_unwind(AssertUnwindSafe(|| match job {
-            Job::Block(at) => self.compute_block(at),
+            Job::Block(at) => self.compute_block(at, scratch),
             Job::Voice(at) => self.decode_voice(at),
             Job::Packet(at) => self.decode_packet(at),
         }));
