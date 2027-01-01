@@ -716,6 +716,9 @@ impl Views {
     pub(crate) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.ring(slot).card(slot)
     }
+    pub(super) unsafe fn clear(&self, list: &ID3D12GraphicsCommandList7, slot: u32, resource: &ID3D12Resource) {
+        unsafe { list.ClearUnorderedAccessViewFloat(self.card(slot), self.plain.at(slot), resource, &[0.0; 4], &[]) };
+    }
     #[inline]
     pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.samplers.card(slot)
