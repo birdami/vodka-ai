@@ -77,7 +77,7 @@ fn record(value: Option<&str>) -> Record {
 
 fn kept() -> Record {
     static KEPT: OnceLock<Record> = OnceLock::new();
-    *KEPT.get_or_init(|| record(std::env::var("LARP_D3D12_DRED").ok().as_deref()))
+    *KEPT.get_or_init(|| record(Some(std::env::var("LARP_D3D12_DRED").as_deref().unwrap_or("faults"))))
 }
 
 /// What follows in the list is this.

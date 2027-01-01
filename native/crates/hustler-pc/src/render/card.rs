@@ -393,6 +393,20 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
     device.ok_or_else(|| "no Direct3D 12 device".into())
 }
 
+/// Test build: says what is known of a lost device once, wherever the loss is met first.
+fn watch_for_loss(device: ID3D12Device) {
+    let spawned = std::thread::Builder::new().name("device loss".into()).spawn(move || {
+        // SAFETY: a plain query.
+        while unsafe { device.GetDeviceRemovedReason() }.is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        tracing::error!("PC renderer: TESTBUILD device lost{}", crash::told(&device));
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "PC renderer: the device is not watched");
+    }
+}
+
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
@@ -456,6 +470,7 @@ pub(super) fn make() -> Result<(), String> {
         if !super::only_collects() && super::only_compiles().is_none() && std::env::var_os("VODKA_NATIVE_VALIDATE").is_none() {
             observed::adapter(name, said.VendorId, driver);
         }
+        watch_for_loss(device.clone());
         let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, rx_9000: is_radeon_rx_9000(said.VendorId, &said.Description), nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         return Ok(());
     }
