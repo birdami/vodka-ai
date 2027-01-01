@@ -19,7 +19,8 @@ include!("../../../../../crates/larp-gpu/src/dlss/nr/runtime/shared.rs");
 const SIGNED: &str = "2BC19BC09A7B89DD44F73E2AC0108FCC586E2154BDD0830F242F4F040E28789F";
 
 pub(in crate::render::dlss) struct Models {
-    signed: Vec<LocalCopy>,
+    /// In the order NGX searches. All of them stay pinned.
+    signed: Vec<Compatibility>,
     compat: Option<Compatibility>,
     card: Card,
     direct: bool,
@@ -91,7 +92,7 @@ fn models(desc: &DXGI_ADAPTER_DESC1, driver: Option<u32>, dirs: &[String]) -> Re
                 streamline::verify_signed_by(&path, SIGNER).map_err(|_| INVALID)?;
             }
             copy.recheck(&path)?;
-            signed.push(copy);
+            signed.push(Compatibility { copy, path });
         }
     }
     let mut compat = None;
@@ -124,19 +125,26 @@ fn models(desc: &DXGI_ADAPTER_DESC1, driver: Option<u32>, dirs: &[String]) -> Re
 enum Route {
     Ngx,
     OpenNr,
+    /// NVIDIA's signed model without the core, which does not know it.
+    SignedDirect,
 }
 
 fn route(card: Card, driver: Option<u32>, signed: bool, compat: bool, probe: Capabilities) -> Result<Route, &'static str> {
     if driver.is_some_and(|v| v < MIN_DRIVER) || probe.needs_update() {
         return Err(UPDATE);
     }
-    // Only the signed model goes through the core. An older core can omit
-    // all three keys on Blackwell. In that case require a known driver.
-    if signed && (probe.available == Some(1) || (card == Card::Blackwell && driver.is_some() && probe.silent())) {
+    // Only the signed model goes through the core.
+    if signed && probe.available == Some(1) {
         if probe.init_result.is_some_and(|v| !succeeded(v)) {
             return Err("Feature 18 initialization failed");
         }
         return Ok(Route::Ngx);
+    }
+    // An older core can omit all three keys on Blackwell, and then refuses to
+    // create the feature as out of date. As in Normal, the signed model runs
+    // without it there. That requires a known driver.
+    if signed && card == Card::Blackwell && driver.is_some() && probe.silent() {
+        return Ok(Route::SignedDirect);
     }
     if compat && driver.is_some() && card != Card::Blackwell {
         return Ok(Route::OpenNr);
@@ -155,8 +163,9 @@ fn conflicts(card: Card, generated: u32) -> bool {
 impl Models {
     pub(in crate::render::dlss) fn select(mut self, map: &Map) -> Result<Self, &'static str> {
         let probe = Capabilities::read(map);
-        self.direct = self.route(probe)? == Route::OpenNr;
-        tracing::info!(?probe, driver = ?self.driver, direct = self.direct, "DLSS NR capability probe");
+        let route = self.route(probe)?;
+        self.direct = route != Route::Ngx;
+        tracing::info!(?probe, driver = ?self.driver, ?route, direct = self.direct, "DLSS NR capability probe");
         Ok(self)
     }
 
@@ -178,18 +187,21 @@ impl Backend {
         let probe = caps.probe();
         #[cfg(test)]
         eprintln!("DLSS NR: {:?}, driver {:?}, {probe:?}", models.card, models.driver);
-        if models.route(probe)? == Route::Ngx {
-            return Ok(Self::SignedNgx(Calls {
-                create: ngx.create,
-                evaluate: ngx.evaluate,
-                release: ngx.release,
-            }));
-        }
+        let model = match models.route(probe)? {
+            Route::Ngx => {
+                return Ok(Self::SignedNgx(Calls {
+                    create: ngx.create,
+                    evaluate: ngx.evaluate,
+                    release: ngx.release,
+                }));
+            }
+            Route::OpenNr => models.compat.as_ref(),
+            Route::SignedDirect => models.signed.first(),
+        };
         if !models.direct || models.blocked() {
-            return Err("openNR unavailable with current frame generation settings".into());
+            return Err("DLSS NR cannot run directly with the current frame generation settings".into());
         }
-        let compat = models.compat.as_ref().ok_or(MISSING)?;
-        let (calls, session) = direct::Session::open(compat, device, caps)?;
+        let (calls, session) = direct::Session::open(model.ok_or(MISSING)?, device, caps)?;
         Ok(Self::Direct(calls, session))
     }
 }
@@ -218,7 +230,14 @@ mod tests {
             };
             assert_eq!(route(card, new, true, true, update), Err(UPDATE));
         }
-        assert_eq!(route(Card::Blackwell, new, true, false, silent), Ok(Route::Ngx));
+        // The core refuses to create a feature it said nothing about.
+        assert_eq!(route(Card::Blackwell, new, true, false, silent), Ok(Route::SignedDirect));
+        for answered in [
+            Capabilities { available: Some(0), ..silent },
+            Capabilities { init_result: Some(0xBAD0_0001), ..silent },
+        ] {
+            assert!(route(Card::Blackwell, new, true, true, answered).is_err());
+        }
         assert!(route(Card::Blackwell, new, false, true, silent).is_err());
         assert!(route(Card::Blackwell, None, true, false, silent).is_err());
         for card in [Card::Legacy, Card::Ada] {
