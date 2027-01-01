@@ -3,6 +3,7 @@
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub(crate) type Map<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Sum>>;
+pub(crate) type Set<K> = std::collections::HashSet<K, BuildHasherDefault<Sum>>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Sum(u64);

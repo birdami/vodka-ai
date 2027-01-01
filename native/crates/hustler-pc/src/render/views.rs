@@ -456,10 +456,118 @@ fn changed_structures(all: &mut Map<u32, Structure>, there: impl Fn(u32, &Struct
 }
 
 struct Shown {
-    /// Its object, or its address where the view has no object.
-    what: u64,
+    slot: u32,
     says: Says,
     turn: u32,
+}
+
+const SMALL_SHOWS: usize = 8;
+const DEMOTE_SHOWS: usize = 4;
+
+enum ShowsRow {
+    Small(Vec<Shown>),
+    Many(Map<u32, Shown>),
+}
+
+impl ShowsRow {
+    fn new(first: Shown) -> Self {
+        Self::Small(vec![first])
+    }
+
+    fn insert(&mut self, shown: Shown) {
+        match self {
+            ShowsRow::Small(v) => {
+                if let Some(existing) = v.iter_mut().find(|s| s.slot == shown.slot) {
+                    *existing = shown;
+                    return;
+                }
+                if v.len() >= SMALL_SHOWS {
+                    let mut map = Map::with_capacity_and_hasher(v.len() + 4, Default::default());
+                    for entry in v.drain(..) {
+                        map.insert(entry.slot, entry);
+                    }
+                    map.insert(shown.slot, shown);
+                    *self = ShowsRow::Many(map);
+                } else {
+                    v.push(shown);
+                }
+            }
+            ShowsRow::Many(m) => {
+                m.insert(shown.slot, shown);
+            }
+        }
+    }
+
+    fn remove_if(&mut self, slot: u32, turn: u32) -> bool {
+        match self {
+            ShowsRow::Small(v) => {
+                if let Some(i) = v.iter().position(|s| s.slot == slot && s.turn == turn) {
+                    v.swap_remove(i);
+                }
+                v.is_empty()
+            }
+            ShowsRow::Many(m) => {
+                if m.get(&slot).is_some_and(|s| s.turn == turn) {
+                    m.remove(&slot);
+                }
+                match m.len() {
+                    0 => true,
+                    1..=DEMOTE_SHOWS => {
+                        *self = ShowsRow::Small(m.drain().map(|(_, s)| s).collect());
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    fn into_vec(self) -> Vec<Shown> {
+        match self {
+            ShowsRow::Small(v) => v,
+            ShowsRow::Many(m) => m.into_values().collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            ShowsRow::Small(v) => v.len(),
+            ShowsRow::Many(m) => m.len(),
+        }
+    }
+}
+
+#[derive(Default)]
+#[repr(align(64))]
+struct ShowsShard(Mutex<Map<u64, ShowsRow>>);
+
+#[derive(Default)]
+#[repr(align(64))]
+struct SlotOwnersShard(Mutex<Map<u32, (u64, u32)>>);
+
+fn unlink_from_shard(by_what: &mut Map<u64, ShowsRow>, key: u64, slot: u32, turn: u32) {
+    if let Some(row) = by_what.get_mut(&key)
+        && row.remove_if(slot, turn)
+    {
+        by_what.remove(&key);
+    }
+}
+
+fn insert_into_shard(by_what: &mut Map<u64, ShowsRow>, key: u64, shown: Shown) {
+    match by_what.get_mut(&key) {
+        Some(row) => row.insert(shown),
+        None => {
+            by_what.insert(key, ShowsRow::new(shown));
+        }
+    }
+}
+
+const _: () = assert!(SHARDS.is_power_of_two());
+
+#[inline]
+fn what_shard(what: u64) -> usize {
+    (what.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHARDS.trailing_zeros())) as usize
 }
 
 /// Different recorders usually take different blocks of the ring. Keep their
@@ -572,8 +680,12 @@ pub(crate) struct Views {
     places: Places,
     shapes: Shapes,
     described: Samplers,
-    /// The slots that show textures of the files' kind. Such a texture is ours as soon as something is copied into it.
-    shows: Box<[Shard<Map<u32, Shown>>]>,
+    /// The slots that show textures of the files' kind, indexed by object/address so `became_ours` is O(1).
+    shows: Box<[ShowsShard]>,
+    /// Sparse reverse index (`slot -> (key, turn)`) so reassigning or retiring a slot unlinks its old key immediately.
+    show_owners: Box<[SlotOwnersShard]>,
+    /// One bit per persistent slot marking whether `show_owners` has an entry, so non-file `turn()` calls skip locking.
+    show_noted: Box<[AtomicU64]>,
     /// Views of textures of ours nothing was done with so far, by the object: their slots show nothing.
     unborn: Mutex<Map<usize, Vec<Unborn>>>,
     /// Persistent views of structures for rays, by their slots, and who knows what is built.
@@ -638,7 +750,9 @@ impl Views {
             places: Places::new(TITLE),
             shapes: Shapes::new(SHAPES),
             described: Samplers::new(),
-            shows: (0..SHARDS).map(|_| Shard::new()).collect(),
+            shows: (0..SHARDS).map(|_| ShowsShard::default()).collect(),
+            show_owners: (0..SHARDS).map(|_| SlotOwnersShard::default()).collect(),
+            show_noted: (0..(TITLE as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             unborn: Mutex::default(),
             structures: Mutex::default(),
             rays: OnceLock::new(),
@@ -1081,6 +1195,10 @@ impl Views {
 
     /// The slot shows something else from now on: what it showed goes when no list reads it. Its turn.
     fn turn(&self, slot: u32, keep: Option<Keep>) -> u32 {
+        self.turn_slot(slot, keep, true)
+    }
+
+    fn turn_slot(&self, slot: u32, keep: Option<Keep>, unnote: bool) -> u32 {
         // (A draw's view is gone before any texture it can show.)
         if Self::of_ring(slot) {
             return 0;
@@ -1091,6 +1209,9 @@ impl Views {
                 && w.load(Relaxed) != 0
             {
                 w.store(0, Release);
+            }
+            if unnote {
+                self.unnote(slot);
             }
             return turn;
         }
@@ -1113,6 +1234,9 @@ impl Views {
             }
         };
         drop(shard);
+        if unnote {
+            self.unnote(slot);
+        }
         if let Some(k) = before {
             self.past(k);
         }
@@ -1162,6 +1286,10 @@ impl Views {
                     // (Its own slot shows nothing any more: neither to those that borrowed that.)
                     // SAFETY: the caller's.
                     unsafe { self.give_views(place, 0, record) };
+                    let _making = self.places.making(place);
+                    if self.places.of(place) != place {
+                        self.turn(place, None);
+                    }
                 }
                 return;
             }
@@ -1467,30 +1595,93 @@ impl Views {
 
     /// The slot's next turn shows `what`, a texture of the files' kind.
     fn note(&self, slot: u32, what: u64, says: &Says) {
-        if !Self::of_ring(slot) {
-            let turn = self.turns[slot as usize].load(Relaxed) + 1;
-            let shown = Shown { what, says: says.clone(), turn };
-            self.shows[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner()).insert(slot, shown);
+        if !Self::of_ring(slot) && what != 0 {
+            let turn = self.turns[slot as usize].load(Relaxed).wrapping_add(1);
+            let shown = Shown { slot, says: says.clone(), turn };
+            let old = {
+                let mut owners = self.show_owners[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = owners.insert(slot, (what, turn));
+                self.show_noted[(slot as usize) >> 6].fetch_or(1u64 << (slot & 63), Release);
+                prev
+            };
+            let new_shard = what_shard(what);
+            if let Some((prev_key, prev_turn)) = old.filter(|&(key, _)| key != what) {
+                let old_shard = what_shard(prev_key);
+                if old_shard == new_shard {
+                    let mut shard = self.shows[new_shard].0.lock().unwrap_or_else(|e| e.into_inner());
+                    unlink_from_shard(&mut shard, prev_key, slot, prev_turn);
+                    insert_into_shard(&mut shard, what, shown);
+                    return;
+                }
+                let mut shard = self.shows[old_shard].0.lock().unwrap_or_else(|e| e.into_inner());
+                unlink_from_shard(&mut shard, prev_key, slot, prev_turn);
+            }
+            let mut shard = self.shows[new_shard].0.lock().unwrap_or_else(|e| e.into_inner());
+            insert_into_shard(&mut shard, what, shown);
+        }
+    }
+
+    /// Removes `slot`'s reverse link and unlinks it from its previous key when transitioning to a non-file view.
+    fn unnote(&self, slot: u32) {
+        let word = (slot as usize) >> 6;
+        let bit = 1u64 << (slot & 63);
+        if self.show_noted[word].load(Acquire) & bit == 0 {
+            return;
+        }
+        let old = {
+            let mut owners = self.show_owners[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
+            let old = owners.remove(&slot);
+            self.show_noted[word].fetch_and(!bit, Release);
+            old
+        };
+        if let Some((key, turn)) = old {
+            let mut shard = self.shows[what_shard(key)].0.lock().unwrap_or_else(|e| e.into_inner());
+            unlink_from_shard(&mut shard, key, slot, turn);
+        }
+    }
+
+    /// Clears `slot`'s reverse link only if it still points to `(key, turn)`.
+    fn unnote_if(&self, slot: u32, key: u64, turn: u32) {
+        let word = (slot as usize) >> 6;
+        let bit = 1u64 << (slot & 63);
+        if self.show_noted[word].load(Acquire) & bit == 0 {
+            return;
+        }
+        let mut owners = self.show_owners[slot as usize % SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
+        if owners.get(&slot) == Some(&(key, turn)) {
+            owners.remove(&slot);
+            self.show_noted[word].fetch_and(!bit, Release);
         }
     }
 
     /// A texture of the files' kind is ours from now on: the slots that show it are written anew. How many there were.
     pub(crate) fn became_ours(&self, object: usize, address: u64) -> usize {
+        let keys = [object as u64, address];
         let mut n = 0;
-        for shard in &self.shows {
-            let slots: Vec<(u32, Says)> = {
-                let mut shard = shard.0.lock().unwrap_or_else(|e| e.into_inner());
-                // (Slots that show something else by now are forgotten on the way.)
-                shard.retain(|&slot, s| s.turn.wrapping_sub(self.turns[slot as usize].load(Relaxed)) < 1 << 31);
-                shard.iter().filter(|(_, s)| s.what != 0 && (s.what == object as u64 || s.what == address)).map(|(&slot, s)| (slot, s.says.clone())).collect()
+        for (idx, &key) in keys.iter().enumerate() {
+            if key == 0 || (idx == 1 && key == keys[0]) {
+                continue;
+            }
+            let Some(row) = self.shows[what_shard(key)].0.lock().unwrap_or_else(|e| e.into_inner()).remove(&key) else {
+                continue;
             };
-            n += slots.len();
-            for (slot, r) in &slots {
-                {
-                    let _making = self.places.making(*slot);
-                    self.describe(*slot, r);
+            for s in row.into_vec() {
+                self.unnote_if(s.slot, key, s.turn);
+                if s.turn.wrapping_sub(self.turns[s.slot as usize].load(Relaxed)) >= 1 << 31 {
+                    continue;
                 }
-                self.tell_borrowers(*slot);
+                let mut updated = false;
+                {
+                    let _making = self.places.making(s.slot);
+                    if s.turn.wrapping_sub(self.turns[s.slot as usize].load(Relaxed)) < 1 << 31 {
+                        self.describe(s.slot, &s.says);
+                        updated = true;
+                    }
+                }
+                if updated {
+                    n += 1;
+                    self.tell_borrowers(s.slot);
+                }
             }
         }
         n
@@ -1844,7 +2035,8 @@ impl Views {
         match self.files.plain(address, shape) {
             Some(handle) => self.streamed(slot, handle, shape, words),
             None => {
-                self.turn(slot, None);
+                // Keep the note just recorded by `describe_with` so a later `became_ours` still finds this slot.
+                self.turn_slot(slot, None, false);
                 self.why_of("a texture in the title's memory that nobody can lay out", || format!("slot {slot}: {address:#x}, {shape:x?}"));
                 self.null(slot, words.map_or(4, |w| w[1].clamp(2, 10)));
             }
@@ -2208,10 +2400,26 @@ impl Writer {
         unsafe {
             std::ptr::copy(from as *const Words, to as *mut Words, count as usize);
             let first = get::<u64>(self.first);
-            for record in (0..u64::from(count)).map(|i| to + 32 * i) {
-                let place = record.wrapping_sub(first) / 32;
-                if first != 0 && place < u64::from(TITLE) {
-                    self.views.entry(place as u32, record);
+            if first == 0 || count == 0 {
+                return;
+            }
+            let heap_bytes = 32 * u64::from(TITLE);
+            if to >= first {
+                let off = to - first;
+                if off < heap_bytes {
+                    let start = (off / 32) as u32;
+                    let n = count.min(TITLE - start);
+                    for i in 0..n {
+                        self.views.entry(start + i, to + 32 * u64::from(i));
+                    }
+                }
+            } else if first - to < 32 * u64::from(count) {
+                for i in 0..u64::from(count) {
+                    let record = to + 32 * i;
+                    let place = record.wrapping_sub(first) / 32;
+                    if place < u64::from(TITLE) {
+                        self.views.entry(place as u32, record);
+                    }
                 }
             }
         }
@@ -3246,6 +3454,150 @@ mod tests {
         assert!(!v.is_coming(101));
         assert_eq!(reads(101), row(&rows_a));
         assert_eq!(shown_tex(101), before, "unchanged memory keeps its texture");
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn became_ours_indexes_by_what_and_prunes_stale_turns() {
+        assert!(size_of::<ShowsShard>() >= 64);
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let v = Views::new(&gpu.device, space, textures, tables, Files::new(&gpu.device).expect("files")).expect("views");
+
+        let obj = 0x1234_5000usize;
+        let addr = 0x2_0000_1000u64;
+        // Two slots note the same `obj`, one notes `addr`, and one becomes stale before `became_ours`.
+        v.note(10, obj as u64, &NOTHING);
+        v.turns[10].fetch_add(1, Relaxed);
+        v.note(11, obj as u64, &NOTHING);
+        v.turns[11].fetch_add(1, Relaxed);
+        v.note(12, addr, &NOTHING);
+        v.turns[12].fetch_add(1, Relaxed);
+        // Overwrite slot 11 so its previous note is stale (turn advances past noted turn).
+        v.turns[11].fetch_add(1, Relaxed);
+        // `what == 0` and ring slots are ignored.
+        v.note(13, 0, &NOTHING);
+        v.note(RING, obj as u64, &NOTHING);
+
+        // Matching `obj` and `addr` rewrites only live slots 10 and 12 (2 total), skipping stale slot 11.
+        assert_eq!(v.became_ours(obj, addr), 2);
+        // Second call with no new notes finds 0 live entries.
+        assert_eq!(v.became_ours(obj, addr), 0);
+        // Identical object and address keys are deduplicated and processed once.
+        v.note(14, 0x5555, &NOTHING);
+        v.turns[14].fetch_add(1, Relaxed);
+        assert_eq!(v.became_ours(0x5555, 0x5555), 1);
+
+        // Per-key and per-shard pruning stay bounded when many stale notes accumulate.
+        for s in 20..36u32 {
+            v.note(s, 0x7777, &NOTHING);
+            v.turns[s as usize].fetch_add(2, Relaxed); // immediately stale
+        }
+        v.note(36, 0x7777, &NOTHING);
+        v.turns[36].fetch_add(1, Relaxed);
+        assert_eq!(v.became_ours(0x7777, 0), 1);
+
+        let total_shows = |v: &Views| -> usize {
+            v.shows.iter().map(|s| s.0.lock().unwrap().values().map(ShowsRow::len).sum::<usize>()).sum()
+        };
+        let total_keys = |v: &Views| -> usize {
+            v.shows.iter().map(|s| s.0.lock().unwrap().len()).sum()
+        };
+        let total_owners = |v: &Views| -> usize {
+            v.show_owners.iter().map(|s| s.0.lock().unwrap().len()).sum()
+        };
+
+        // Repeated slot reassignment across 1,024 keys using 256 persistent slots (without `became_ours`)
+        // must keep stored entries strictly bounded to 256 and drop emptied old keys (leaving 32 live keys).
+        let mut next_slot = 0u32;
+        for _pass in 0..2 {
+            for i in 0..1024u64 {
+                let key = (1u64 << 34) + i * 65536;
+                for _ in 0..8 {
+                    let slot = 100 + (next_slot % 256);
+                    next_slot += 1;
+                    v.note(slot, key, &NOTHING);
+                    v.turns[slot as usize].fetch_add(1, Relaxed);
+                }
+            }
+        }
+        assert_eq!(total_shows(&v), 256);
+        assert_eq!(total_keys(&v), 32);
+        assert_eq!(total_owners(&v), 256);
+        // Retiring all 256 slots to non-file views via `turn(slot, None)` clears both maps completely.
+        for slot in 100..356u32 {
+            v.turn(slot, None);
+        }
+        assert_eq!(total_shows(&v), 0);
+        assert_eq!(total_keys(&v), 0);
+        assert_eq!(total_owners(&v), 0);
+
+        // `in_memory` -> `None` fallback must preserve the fresh note so a subsequent `became_ours` still fires.
+        let unlaid_key = 0x5555_1000u64;
+        v.note(499, unlaid_key, &NOTHING);
+        v.in_memory(499, 0, &[0u32; 14], None);
+        assert_eq!(total_shows(&v), 1);
+        assert_eq!(v.became_ours(unlaid_key as usize, 0), 1);
+        assert_eq!(total_shows(&v), 0);
+        assert_eq!(total_owners(&v), 0);
+
+        // Delayed `became_ours(A)` after reassigning a slot from A to B (including when A and B share a shard)
+        // must ignore A without disturbing B, and `became_ours(B)` must update the slot once.
+        let key_a = 0x4000_0000u64;
+        let key_b = (1u64..1024).map(|i| key_a + i * 4096).find(|&k| what_shard(k) == what_shard(key_a)).expect("same-shard key");
+        assert_eq!(what_shard(key_a), what_shard(key_b));
+        v.note(500, key_a, &NOTHING);
+        v.turns[500].fetch_add(1, Relaxed);
+        v.note(500, key_b, &NOTHING);
+        v.turns[500].fetch_add(1, Relaxed);
+        assert_eq!(v.became_ours(key_a as usize, 0), 0);
+        assert_eq!(total_shows(&v), 1);
+        assert_eq!(v.became_ours(key_b as usize, 0), 1);
+        assert_eq!(total_shows(&v), 0);
+        assert_eq!(total_owners(&v), 0);
+
+        // Single-key fan-out (>8 slots) promotes to `ShowsRow::Many`, keeps hysteresis at 5, and demotes at 4 -> empty.
+        let hot_key = 0x8888_0000u64;
+        for slot in 600..664u32 {
+            v.note(slot, hot_key, &NOTHING);
+            v.turns[slot as usize].fetch_add(1, Relaxed);
+        }
+        assert!(matches!(v.shows[what_shard(hot_key)].0.lock().unwrap().get(&hot_key), Some(ShowsRow::Many(_))));
+        for slot in 605..664u32 {
+            v.turn(slot, None);
+        }
+        assert!(matches!(v.shows[what_shard(hot_key)].0.lock().unwrap().get(&hot_key), Some(ShowsRow::Many(m)) if m.len() == 5));
+        v.turn(604, None);
+        assert!(matches!(v.shows[what_shard(hot_key)].0.lock().unwrap().get(&hot_key), Some(ShowsRow::Small(rows)) if rows.len() == 4));
+        for slot in 600..604u32 {
+            v.turn(slot, None);
+        }
+        assert!(!v.shows[what_shard(hot_key)].0.lock().unwrap().contains_key(&hot_key));
+        assert_eq!(total_shows(&v), 0);
+        assert_eq!(total_keys(&v), 0);
+        assert_eq!(total_owners(&v), 0);
+
+        // Writer::copied skips non-persistent ranges and handles partial tail overlaps cleanly.
+        let address = 7u64 << 30;
+        let _ = v.space.hold(address, 65536).expect("buffer memory");
+        let memory = vec![0u64; 4 * (TITLE as usize + 4)];
+        let heap = memory.as_ptr() as u64;
+        let writer = Writer::new(v.clone(), (&raw const heap) as usize);
+        let src = [0u64; 16];
+        writer.constants(src.as_ptr() as u64, address + 64, 64);
+        writer.constants(src.as_ptr() as u64 + 32, address + 128, 64);
+        let entries_before = v.counts.entries.load(Relaxed);
+        // Copy completely outside the persistent heap: 0 entries recorded.
+        writer.copied(heap + 32 * u64::from(TITLE), src.as_ptr() as u64, 2);
+        assert_eq!(v.counts.entries.load(Relaxed), entries_before);
+        // Copy starting at `TITLE - 1` with `count = 2` (tail overlap): processes slot `TITLE - 1` only.
+        writer.copied(heap + 32 * u64::from(TITLE - 1), src.as_ptr() as u64, 2);
+        assert_eq!(v.counts.entries.load(Relaxed), entries_before + 1);
+        assert_eq!(v.va(TITLE - 1), v.space.va(address + 64));
+
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }
