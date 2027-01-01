@@ -177,12 +177,22 @@ pub(super) enum Assets {
     Raw(Box<raw::Flight>, Option<ID3D12Resource>),
 }
 
+/// The raw reflections' part of what a list keeps alive. The dedicated upscale list attaches its ordinary references last. What another part of this
+/// list keeps (the water's split record, for one) goes along until the same fence.
+fn raw_of(assets: &mut Option<Assets>) -> &mut raw::Flight {
+    if let Some(Assets::Shared(held)) = assets {
+        let mut work = Box::<raw::Flight>::default();
+        work.keep.push(Box::new(held.clone()));
+        *assets = Some(Assets::Raw(work, None));
+    }
+    let assets = assets.get_or_insert_with(|| Assets::Raw(Box::default(), None));
+    let Assets::Raw(work, _) = assets else { unreachable!("list already sealed") };
+    work
+}
+
 impl Open {
     fn raw(&mut self) -> &mut raw::Flight {
-        // The dedicated upscale list attaches its ordinary references last.
-        let assets = self.assets.get_or_insert_with(|| Assets::Raw(Box::default(), None));
-        let Assets::Raw(work, _) = assets else { unreachable!("list already sealed") };
-        work
+        raw_of(&mut self.assets)
     }
 
     fn retain(&mut self, held: impl Send + Sync + 'static) {
@@ -1633,15 +1643,36 @@ impl Recorder {
                 return;
             }
             // (The water's reflections at full size have a record of their own.)
-            let indirect = record.map(|record| self.water_record(pipe, made, record).unwrap_or(record.address));
-            let list = commands(&self.open);
-            self.tracker.emit(list);
+            let water = record.and_then(|record| self.water_record(pipe, made, record));
+            let indirect = match water {
+                Some(water::Call::Record(at)) => Some(at),
+                _ => record.map(|record| record.address),
+            };
+            self.tracker.emit(commands(&self.open));
             let began = slow::begins();
-            match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
-                Some(address) => {
-                    if !self.indirect(2, address) {
-                        return;
+            let mut split = false;
+            let mut run_original = true;
+            if let Some(water::Call::Parts(at, parts)) = water {
+                match self.water_parts(pipe, made, pipe_state, at, parts) {
+                    water::Split::Skipped => {}
+                    water::Split::Ran => {
+                        split = true;
+                        run_original = false;
+                    }
+                    water::Split::Failed => {
+                        split = true;
+                        run_original = false;
+                    }
+                }
+            }
+            if run_original {
+                let list = commands(&self.open);
+                match indirect {
+                    None => list.Dispatch(groups[0], groups[1], groups[2]),
+                    Some(address) => {
+                        if !self.indirect(2, address) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1673,8 +1704,12 @@ impl Recorder {
                 }
             }
             if listing::on() {
-                let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
-                self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
+                let what = if split {
+                    "water resolve in parts".to_string()
+                } else {
+                    indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"))
+                };
+                self.write_down(pipe, &what, if split { None } else { indirect.map(|a| (2, a)) }, Some((made, 0)), None);
             }
             if listing::watches() {
                 self.tell_of_writes(pipe, made, &format!("{groups:?} {indirect:x?}"));

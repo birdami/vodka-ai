@@ -154,7 +154,8 @@ fn an_in_place_indirect_cull_can_be_resolved_before_the_fence() {
             });
             let other = Arc::new(dlss::raw::Ticket::default());
             assert!(state.cull(frame, size, &other, true, Some(source.clone()), no_copy).is_err());
-            assert!(state.cull(frame, size, &flight.ticket, false, Some(after.clone()), no_copy).is_err());
+            // Rays from elsewhere are left alone, without a copy.
+            state.cull(frame, size, &flight.ticket, false, Some(after.clone()), no_copy).unwrap();
             let gate = passes.predicate(device, list, &args, offset).unwrap();
             let common = D3D12_RESOURCE_STATE_COMMON;
             let dst = D3D12_RESOURCE_STATE_COPY_DEST;
