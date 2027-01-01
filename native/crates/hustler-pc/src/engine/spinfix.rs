@@ -611,7 +611,7 @@ unsafe fn install_sites(base: usize) -> Result<(), String> {
 
 /// # Safety
 /// See the engine install contract. Native verifies the build before loading it.
-pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     if !ttas_spinfix_enabled() || base == 0 {
         return Ok(());
     }
@@ -624,6 +624,16 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lock_is_replaced_only_after_the_scene_and_the_input_compared_it() {
+        let start = include_str!("../start.rs");
+        let at = |text: &str| start.find(text).unwrap_or_else(|| panic!("{text}"));
+        let replaced = at("engine::spinfix::install(");
+        for earlier in ["engine::install(", "scene::install(", "hustler_input::install("] {
+            assert!(at(earlier) < replaced, "{earlier}");
+        }
+    }
 
     #[test]
     fn intel_long_pause_and_spin_cap_overrides() {

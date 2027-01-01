@@ -277,6 +277,8 @@ fn set_up() -> Result<Option<usize>, String> {
         system::install(title::BUILD, base, game)?;
         render::framewarp::install();
         hustler_input::install(title::BUILD, base, host)?;
+        // After the scene and the input: both compare the entry of the lock that this replaces.
+        engine::spinfix::install(base)?;
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();

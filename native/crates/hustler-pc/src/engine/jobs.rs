@@ -18,9 +18,6 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-#[path = "spinfix.rs"]
-mod spinfix;
-
 /// A call in the engine's code, and the function it is to.
 struct Call {
     at: usize,
@@ -438,7 +435,6 @@ unsafe extern "system" fn wake(event: usize) -> i32 {
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    unsafe { spinfix::install(base) }?;
     let asked = std::env::var("LARP_PC_JOB_LOOK").ok();
     let processors = crate::system::threads::effective_engine_threads();
     let looks = asked.as_deref().and_then(looks).unwrap_or_else(|| {

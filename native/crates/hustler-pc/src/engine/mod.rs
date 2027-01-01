@@ -19,6 +19,7 @@ pub mod effects;
 pub mod first_person;
 mod beside;
 pub(crate) mod halves;
+pub(crate) mod spinfix;
 pub(crate) mod jobs;
 mod latency;
 pub(crate) mod order;
