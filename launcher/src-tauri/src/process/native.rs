@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-30. Ask Native whether its last preparation still fits.
 // VODKA Continued, 2026-12-29. Pass controller camera preferences to hosted Play.
 // VODKA Continued, 2026-12-28. Check for empty programs before and after Native repair.
 // VODKA Continued, 2026-12-28. Honor the saved Skip intro videos choice on hosted play.
@@ -60,6 +61,54 @@ fn command_for_adapter(normal: &Command, config: &Config, root: &Path, kind: Kin
 /// What it says before it prepares, and before the game starts (`PREPARING` and `STARTING` in `native/apps/launcher`).
 const PREPARING: &str = "Preparing now.";
 const STARTING: &str = "Starting the game.";
+
+/// What `check` answers (`CURRENT` and `OUTDATED` there).
+const CURRENT: &str = "The preparation matches.";
+const OUTDATED: &str = "The preparation is out of date.";
+/// The check reads the game's shaders and no more. Longer than this and something is wrong.
+const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The Play command, asking only whether the last preparation still fits. Native writes and starts nothing for it.
+pub(super) fn check_of(play: &Command) -> Command {
+    let mut child = crate::platform::command(play.get_program());
+    child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    if let Some(folder) = play.get_current_dir() {
+        child.current_dir(folder);
+    }
+    for (key, value) in play.get_envs() {
+        match value {
+            Some(value) => child.env(key, value),
+            None => child.env_remove(key),
+        };
+    }
+    child.arg("check").args(play.get_args().skip(1));
+    child
+}
+
+/// `None` when it cannot say: a renderer from before `check`, or one that failed.
+fn said(output: &str) -> Option<bool> {
+    output.lines().find_map(|line| match line.trim_end() {
+        CURRENT => Some(true),
+        OUTDATED => Some(false),
+        _ => None,
+    })
+}
+
+pub(super) fn answer(mut check: Command) -> Option<bool> {
+    let mut child = check.spawn().ok()?;
+    let began = std::time::Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if began.elapsed() > CHECK_LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // A few lines at most, which fit in the pipe.
+    let output = child.wait_with_output().ok()?;
+    output.status.success().then(|| said(&String::from_utf8_lossy(&output.stdout))).flatten()
+}
 
 /// How far a start of the native renderer is. The game's window comes minutes after the program if shaders are missing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -452,6 +501,34 @@ mod tests {
         assert_eq!(stage(&line("stdout", "PROGRESS 64/25905")), None);
         let starter = include_str!("../../../../native/apps/launcher/src/main.rs");
         for (name, text) in [("PREPARING", PREPARING), ("STARTING", STARTING)] {
+            assert!(starter.contains(&format!("const {name}: &str = \"{text}\";")), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_check_is_the_play_command_with_another_first_word() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = config(temp.path());
+        let root = temp.path().join("app");
+        let normal = prepare_command(&config, &root, Kind::Play).unwrap();
+        let play = command_for_adapter(&normal, &config, &root, Kind::Play, true).unwrap();
+        let check = check_of(&play);
+        assert_eq!(check.get_program(), play.get_program());
+        assert_eq!(check.get_current_dir(), play.get_current_dir());
+        assert_eq!(check.get_envs().collect::<Vec<_>>(), play.get_envs().collect::<Vec<_>>());
+        let (mut asked, mut played) = (check.get_args(), play.get_args());
+        assert_eq!(asked.next(), Some(std::ffi::OsStr::new("check")));
+        assert_eq!(played.next(), Some(std::ffi::OsStr::new("play")));
+        assert_eq!(asked.collect::<Vec<_>>(), played.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_a_plain_answer_to_the_check_counts() {
+        assert_eq!(said("DLSS is off: no files.\r\nThe preparation matches.\r\n"), Some(true));
+        assert_eq!(said("The preparation is out of date.\n"), Some(false));
+        assert_eq!(said("vodka-native plan|prepare|play <game folder>"), None);
+        let starter = include_str!("../../../../native/apps/launcher/src/main.rs");
+        for (name, text) in [("CURRENT", CURRENT), ("OUTDATED", OUTDATED)] {
             assert!(starter.contains(&format!("const {name}: &str = \"{text}\";")), "{name}");
         }
     }

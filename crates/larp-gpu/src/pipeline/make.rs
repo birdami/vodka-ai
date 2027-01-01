@@ -560,16 +560,18 @@ impl Pending {
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
     /// if a draw has asked for it or if it cannot be made (which is kept
-    /// as the answer); a graphics pipeline nothing has asked for is
+    /// as the answer, unless only memory was short:
+    /// [`Pending::release_out_of_memory`]); a graphics pipeline nothing has asked for is
     /// released, its blob on disk, and stands as not queued again. That
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self, prebind_on_worker: bool) {
-        if self.made.get().is_some() {
-            return;
-        }
-        let build = || match &self.base {
+        self.make_from(prebind_on_worker, || self.build());
+    }
+
+    fn build(&self) -> Option<HostPipeline> {
+        match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
                 tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
                 None
@@ -584,7 +586,14 @@ impl Pending {
                 }
                 made
             }
-        };
+        }
+    }
+
+    /// [`Pending::make`] with what `build` answers.
+    fn make_from(&self, prebind_on_worker: bool, build: impl Fn() -> Option<HostPipeline> + Copy) {
+        if self.made.get().is_some() {
+            return;
+        }
         // Scope both the normal description and the lost-warm-release fallback.
         let host = || {
             if super::pso_observer().is_some() {
@@ -615,6 +624,8 @@ impl Pending {
             notify_done();
             return;
         }
+        // What an earlier job on this thread left, if it panicked.
+        let _ = super::host::take_out_of_memory();
         let is_compute = self.computes();
         // (The world's first ones are made even so where the driver's cache is new.)
         let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX
@@ -672,6 +683,15 @@ impl Pending {
             notify_done();
             return;
         };
+        if self.release_out_of_memory(made.is_none(), super::host::take_out_of_memory()) {
+            if OUT_OF_MEMORY.fetch_add(1, Ordering::Relaxed) == 0 {
+                tracing::warn!(
+                    "pipelines: the PC is out of memory, those nothing has asked for yet are made when a draw or dispatch asks (said once)"
+                );
+            }
+            notify_done();
+            return;
+        }
         let compute = made.is_some() && is_compute;
         let keep = made.is_none() || compute || keep_preload || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -803,6 +823,14 @@ impl Pending {
             self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         }
         !asked
+    }
+
+    /// Releases a pipeline the host had no memory for, if nothing has asked
+    /// for it: the first draw or dispatch with it has it made then. Any
+    /// other failure is the answer for good, and so is this one once asked
+    /// for, as whoever asked may be waiting for it.
+    fn release_out_of_memory(&self, failed: bool, out_of_memory: bool) -> bool {
+        failed && out_of_memory && self.release_unasked(true)
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop_any`]):
@@ -986,6 +1014,9 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Pipelines released because the host had no memory for them
+/// ([`Pending::release_out_of_memory`]).
+static OUT_OF_MEMORY: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -4475,6 +4506,7 @@ fn say_drained() {
             preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
+            released_out_of_memory = OUT_OF_MEMORY.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
@@ -5287,6 +5319,73 @@ mod tests {
         assert!(!asked.release_if_unasked());
         assert_eq!(asked.queue_state.load(Ordering::Relaxed), MAKING);
         assert!(!asked.warmed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_preload_without_memory_is_made_when_a_draw_asks() {
+        for stage in ["pixel", "compute"] {
+            let mut queue = Queue::new();
+            let p = Arc::new(Pending::new(vec![test_shader(stage, "0123456789abcdef")], None));
+            assert_eq!(queue.push(&p, QUEUED), Some(true));
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+            assert!(p.release_out_of_memory(true, true));
+            assert!(p.made.get().is_none());
+            assert_eq!(p.pending_state(), None);
+            // The title's creation does not repeat it while memory is short.
+            assert_eq!(queue.push(&p, QUEUED), None);
+            p.asked.store(0, Ordering::Relaxed);
+            assert_eq!(queue.push(&p, REQUESTED), Some(true));
+            assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+            assert!(queue.pop(0).is_none());
+        }
+    }
+
+    #[test]
+    fn a_make_without_memory_publishes_nothing_until_it_is_asked_for() {
+        use super::super::host::note_refusal;
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        let refused = |error: windows::core::HRESULT| move || {
+            note_refusal(&error.into());
+            None
+        };
+        for stage in ["pixel", "compute"] {
+            let new = || Pending::new(vec![test_shader(stage, "0123456789abcdef")], None);
+            let p = new();
+            assert!(claim_without_workers(&p, QUEUED));
+            p.make_from(false, refused(E_OUTOFMEMORY));
+            assert!(p.made.get().is_none(), "{stage}: the shortage was kept as the answer");
+            assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+            // A draw asks: made anew, and this answer counts.
+            p.asked.store(0, Ordering::Relaxed);
+            assert!(claim_without_workers(&p, REQUESTED));
+            let calls = std::cell::Cell::new(0);
+            p.make_from(false, || {
+                calls.set(calls.get() + 1);
+                refused(E_OUTOFMEMORY)()
+            });
+            assert_eq!(calls.get(), 1);
+            assert!(matches!(p.made.get(), Some(None)), "{stage}: whoever asked must get an answer");
+
+            // Any other failure stays the answer, also right after a job on
+            // this thread that ran out of memory and never said so.
+            let p = new();
+            assert!(claim_without_workers(&p, QUEUED));
+            note_refusal(&E_OUTOFMEMORY.into());
+            p.make_from(false, refused(E_INVALIDARG));
+            assert!(matches!(p.made.get(), Some(None)), "{stage}");
+        }
+    }
+
+    #[test]
+    fn a_failure_stays_the_answer_if_it_would_repeat_or_a_draw_waits() {
+        let p = Pending::new(Vec::new(), None);
+        assert!(claim_without_workers(&p, QUEUED));
+        assert!(!p.release_out_of_memory(true, false));
+        assert!(!p.release_out_of_memory(false, true));
+        p.asked.store(0, Ordering::Relaxed);
+        assert!(!p.release_out_of_memory(true, true));
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(!p.warmed.load(Ordering::Relaxed));
     }
 
     #[test]

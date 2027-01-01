@@ -80,6 +80,25 @@ test('a fix for Linux is only marked there, and damaged data shows the tags agai
   assert.equal(newsTag('frame_generation'), 'Updated')
 })
 
+test('an update to 1.1.4 tags what it added and changed, also where the older tag was cleared', () => {
+  const p = player({ 'vodka.news': JSON.stringify({ from: '', cleared: ['renderer@1.1.2'] }) })
+  p.start('1.1.4')
+  assert.deepEqual(['anti_lag', 'pathTracing', 'renderer', 'preset'].map(newsTag), ['New', 'New', 'Updated', 'Updated'])
+  const later = player()
+  later.start('1.1.3', true)
+  later.start('1.1.4')
+  assert.deepEqual(['anti_lag', 'pathTracing', 'renderer', 'preset'].map(newsTag), [undefined, 'New', 'Updated', 'Updated'])
+})
+
+test('the presets above the Graphics list count as seen like the rows in it', () => {
+  const p = player()
+  p.start('1.1.4')
+  const places = { '#graphics-top [data-news]': 'preset', '#settings-content [data-news]': 'renderer' }
+  globalThis.document = { querySelectorAll: selector => selector.split(', ').map(part => ({ dataset: { news: places[part] } })) }
+  noteNews()
+  assert.deepEqual(JSON.parse(p.stored['vodka.news']).cleared.sort(), ['preset@1.1.4', 'renderer@1.1.4'])
+})
+
 test('every tag belongs to an option of the launcher', () => {
   const raw = Object.keys(news).filter(key => /_/.test(key)).map(key => ({ key, advanced: true }))
   const keys = new Set([...settingsSections(raw).flatMap(section => section.keys), ...launchFields.map(field => field.key)])

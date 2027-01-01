@@ -127,6 +127,18 @@ mod tests_preparation;
 #[cfg(all(test, target_os = "linux"))]
 mod tests_linux;
 
+/// Whether Native's last preparation still fits the game, its programs and the card. `None` when Native is not
+/// chosen or cannot say.
+pub(crate) fn native_preparation_current(config: Config) -> Option<bool> {
+    #[cfg(windows)]
+    if native::chosen(&config, Kind::Play) {
+        return native::answer(native::check_of(&benchmark_command(config).ok()?));
+    }
+    #[cfg(not(windows))]
+    let _ = config;
+    None
+}
+
 /// The Play command for a VIrage benchmark: the same environment and core
 /// arguments as Play, without saving settings or reserving the runner.
 #[cfg(windows)]

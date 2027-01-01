@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-30. Say whether the last preparation still matches, without playing.
+// VODKA Continued, 2026-12-30. Remove older preparations and their finished shaders after a new one.
 // VODKA Continued, 2026-12-29. Keep the desktop texture cache limit across Native restarts.
 // VODKA Continued, 2026-12-29. Keep the prepared Native generation locked during VIrage runs.
 // VODKA Continued, 2026-12-29. Keep the desktop controller camera override for Play and restart.
@@ -44,6 +46,7 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod benchmark;
+mod reuse;
 #[cfg(windows)]
 mod family;
 #[path = "../../../game_options.rs"]
@@ -63,7 +66,7 @@ const DEFAULT_DSTORAGE_GB: u64 = 15;
 #[path = "../../../dlss_int8.rs"]
 mod int8;
 
-const USAGE: &str = "vodka-native plan|prepare|play <game folder> [--nvidia | --no-nvidia] [--mfg | --dlss-int8 MODE [--dlss-int8-fg]] [--resolution auto|WIDTHxHEIGHT] [--ultrawide] [--mods [--mods-dir FOLDER]] [--vise-dir FOLDER] [--fetch] [--allow-nvidia-profile] [--warmup-learned] [--dred off|faults|hw|full] [--controller-only[=auto|xbox|playstation] | --bindings FILE] [--intro show|skip] [--shader-progress shown|hidden] [--launcher-config FILE] [--card-budget MB] [--stream-budget MB] [--dstorage-cache-gb GiB]\nFor standalone play or plan, --mods enables DLL and ASI mods in the standalone mods folder. Use --mods-dir with --mods to search an existing absolute folder first.\nUse --vise-dir with a trusted, enabled VISE installation for standalone plan or play. This is independent of --mods.\nFor standalone play or plan, --ultrawide with Auto reads uw-options.ini in the standalone ultrawide folder and uses the display size by default. An explicit preset sets the size directly.\nUse --intro show or --intro skip with plan or play to override Skip intro videos for the first start.\nUse --launcher-config with plan or play to read Skip intro videos, Steadier sound and its audio overrides, game thread overrides, game language, theme, VSync, mip bias, Resizable BAR, async compute, cinematic bars, learned warmup, Reflex and TAA overrides, tearing, recording worker count, offline add-on choices, desktop resolution and display, ultrawide, budgets, texture cache, shader progress, Rain Fix (on by default), Weather Fix (opt-in), GPU diagnostic overrides, the Super Resolution and Ray Reconstruction presets and DualSense triggers, trigger strength, haptics and light bar. Use Play native in the launcher to inherit all 19 DualSense settings.ini choices. Native stays on Series X.\nUse --dstorage-cache-gb only with plan or play. Use 0 to bypass the texture disk cache.\nUse memory budgets only with plan or play. Each takes at least 512 MB.\nUse --bindings with standalone plan or play for an existing absolute .ini file. In-game edits write to this file.\nUse --controller-only only with plan or play. Omit the icon style to keep native prompts.\nUse --dred only with plan or play. Full diagnostics can slow the game.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.\nFor standalone plan or play only, --mfg or --dlss-int8 requires NVIDIA preparation and the matching verified SDK package. Modes are auto-precision, auto-performance, m-int8, m-perf, l-int8 and l-perf. Add --dlss-int8-fg for INT8 frame generation.\nPrepare with --nvidia to remember NVIDIA support. Plan or play with --no-nvidia to skip it once.";
+const USAGE: &str = "vodka-native plan|prepare|play|check <game folder> [--nvidia | --no-nvidia] [--mfg | --dlss-int8 MODE [--dlss-int8-fg]] [--resolution auto|WIDTHxHEIGHT] [--ultrawide] [--mods [--mods-dir FOLDER]] [--vise-dir FOLDER] [--fetch] [--allow-nvidia-profile] [--warmup-learned] [--dred off|faults|hw|full] [--controller-only[=auto|xbox|playstation] | --bindings FILE] [--intro show|skip] [--shader-progress shown|hidden] [--launcher-config FILE] [--card-budget MB] [--stream-budget MB] [--dstorage-cache-gb GiB]\nFor standalone play or plan, --mods enables DLL and ASI mods in the standalone mods folder. Use --mods-dir with --mods to search an existing absolute folder first.\nUse --vise-dir with a trusted, enabled VISE installation for standalone plan or play. This is independent of --mods.\nFor standalone play or plan, --ultrawide with Auto reads uw-options.ini in the standalone ultrawide folder and uses the display size by default. An explicit preset sets the size directly.\nUse --intro show or --intro skip with plan or play to override Skip intro videos for the first start.\nUse --launcher-config with plan or play to read Skip intro videos, Steadier sound and its audio overrides, game thread overrides, game language, theme, VSync, mip bias, Resizable BAR, async compute, cinematic bars, learned warmup, Reflex and TAA overrides, tearing, recording worker count, offline add-on choices, desktop resolution and display, ultrawide, budgets, texture cache, shader progress, Rain Fix (on by default), Weather Fix (opt-in), GPU diagnostic overrides, the Super Resolution and Ray Reconstruction presets and DualSense triggers, trigger strength, haptics and light bar. Use Play native in the launcher to inherit all 19 DualSense settings.ini choices. Native stays on Series X.\nUse --dstorage-cache-gb only with plan or play. Use 0 to bypass the texture disk cache.\nUse memory budgets only with plan or play. Each takes at least 512 MB.\nUse --bindings with standalone plan or play for an existing absolute .ini file. In-game edits write to this file.\nUse --controller-only only with plan or play. Omit the icon style to keep native prompts.\nUse --dred only with plan or play. Full diagnostics can slow the game.\nCheck says whether the last preparation still matches, and writes nothing.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.\nFor standalone plan or play only, --mfg or --dlss-int8 requires NVIDIA preparation and the matching verified SDK package. Modes are auto-precision, auto-performance, m-int8, m-perf, l-int8 and l-perf. Add --dlss-int8-fg for INT8 frame generation.\nPrepare with --nvidia to remember NVIDIA support. Plan or play with --no-nvidia to skip it once.";
 const TOOLS: [&str; 4] = [
     "hustler.exe",
     "hustler_game.dll",
@@ -76,6 +79,8 @@ enum Action {
     Plan,
     Prepare,
     Play,
+    /// Play's question, without playing: is what was prepared still what Play would take?
+    Check,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -569,13 +574,22 @@ fn isolated(key: &OsStr) -> bool {
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
+    run_step(cmd, false).map(|_| ())
+}
+
+// Only packtool's normal rejection can request a clean retry. A worker
+// stopped by the player can also make shadermaker exit 1.
+fn run_step(cmd: &mut Command, retry: bool) -> Result<bool> {
     let status = cmd
         .status()
         .map_err(|err| format!("Cannot start {:?}: {err}", cmd.get_program()))?;
+    if retry && status.code() == Some(1) {
+        return Ok(false);
+    }
     if !status.success() {
         return Err(format!("{:?} exited with {status}", cmd.get_program()).into());
     }
-    Ok(())
+    Ok(true)
 }
 
 // Windows can reuse a PID. Never truncate evidence from an earlier session.
@@ -716,10 +730,11 @@ fn lock(root: &Path) -> Result<File> {
 }
 
 fn output_hash(dir: &Path) -> Result<String> {
-    digest(
-        &["larp.exe", "hustler_game.dll", "render.pack"].map(|f| dir.join(f)),
-        b"vodka-native-v1",
-    )
+    output_with_pack(dir, &dir.join("render.pack"))
+}
+
+fn output_with_pack(dir: &Path, pack: &Path) -> Result<String> {
+    digest(&[dir.join("larp.exe"), dir.join("hustler_game.dll"), pack.to_owned()], b"vodka-native-v1")
 }
 
 // Each preparation writes a new generation. This file is the only publication point.
@@ -730,6 +745,61 @@ fn publish(root: &Path, id: &str, key: &str, output: &str, nvidia: bool) -> Resu
     File::options().write(true).open(&path)?.sync_all()?;
     fs::rename(path, root.join("current"))?;
     Ok(())
+}
+
+fn is_id(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map_while(io::Result::ok)
+}
+
+// Only the published generation can be played. An older one, or one that was
+// broken off, is never opened again and takes more than 1 GB. Its program goes
+// first: Windows refuses that while it runs, and then its other files stay too.
+fn remove_older(root: &Path, published: &str) -> usize {
+    let mut removed = 0;
+    for entry in entries(root) {
+        let name = entry.file_name();
+        let older = name.to_str().is_some_and(|n| is_id(n) && n != published);
+        // A link is not a directory here. What it leads to stays.
+        if !older || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let dir = entry.path();
+        match fs::remove_file(dir.join("larp.exe")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+            _ => removed += usize::from(fs::remove_dir_all(dir).is_ok()),
+        }
+    }
+    removed
+}
+
+// Windows keeps the finished shaders of a program under a number that belongs to
+// its path, about 1 GB for each generation (docs/PC_RENDER.md). The game notes
+// that number beside its pipelines. A generation just published has a new path
+// and was not played yet, so every number noted is of an older program. AMD's
+// driver keeps archives of its own, and their notes have other names.
+fn remove_finished_shaders(root: &Path, local: &Path) {
+    for note in entries(&root.join("cache").join("pipelines").join("pc")) {
+        let name = note.file_name();
+        let Some(number) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("finished-")?.strip_suffix(".bin"))
+            .filter(|n| (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        let shaders = local.join("D3DSCache").join(number);
+        let _ = fs::remove_dir_all(&shaders);
+        if matches!(shaders.try_exists(), Ok(false)) {
+            let _ = fs::remove_file(note.path());
+        }
+    }
 }
 
 struct Generation {
@@ -751,7 +821,7 @@ impl Generation {
         let invalid = "Invalid native generation. Run prepare again.";
         let mut lines = note.lines();
         let id = lines.next().ok_or(invalid)?;
-        if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_id(id) {
             return Err(invalid.into());
         }
         let key = lines.next().ok_or(invalid)?.to_owned();
@@ -780,6 +850,21 @@ impl Generation {
     }
 }
 
+/// What `check` answers. The launcher reads these lines (`launcher/src-tauri/src/process/native.rs`).
+const CURRENT: &str = "The preparation matches.";
+const OUTDATED: &str = "The preparation is out of date.";
+
+/// Whether the last preparation was made for what is there now. `key` is only asked when there is one.
+fn preparation_matches(root: &Path, key: impl FnOnce() -> Result<String>) -> Result<bool> {
+    let Ok(Some(current)) = Generation::read(root) else {
+        return Ok(false);
+    };
+    if ["larp.exe", "hustler_game.dll", "render.pack"].iter().any(|f| !current.dir.join(f).is_file()) {
+        return Ok(false);
+    }
+    Ok(current.key == key()?)
+}
+
 // The game's virtual drive expects ordinary Win32 paths. Keep the canonical
 // path for preparation and only shorten a drive path that still resolves
 // to exactly the same folder. UNC and volume prefixes have different rules.
@@ -805,6 +890,7 @@ impl Session {
             "plan" => Action::Plan,
             "prepare" => Action::Prepare,
             "play" => Action::Play,
+            "check" => Action::Check,
             _ => return Err(USAGE.into()),
         };
         let mut resolution = None;
@@ -1503,18 +1589,10 @@ impl Session {
                 .arg(package))
             .map_err(|e| format!("{e}. Install the pinned SDK files or use prepare --fetch."))?;
         }
-        let pack = dir.join("render.pack");
-        run(self
-            .tool("shadermaker.exe")
-            .env("VODKA_NATIVE_ADAPTER", adapter)
-            .arg("make")
-            .arg(&self.game)
-            .arg(&pack)
-            .arg("--cache")
-            .arg(self.root.join("cache")))?;
+        let source = reuse::Source::new(self)?;
+        source.prepare(self, &dir, adapter)?;
         // created.bin includes speculative pipelines with no usable plain shader.
         // The native validator checks actual drawn.bin dependencies.
-        run(self.tool("packtool.exe").arg("check").arg(&pack))?;
         run(self
             .runtime(&dir, true)
             .env("VODKA_NATIVE_ADAPTER", adapter))?;
@@ -1522,7 +1600,20 @@ impl Session {
         if key != new_key || adapter != new_adapter {
             return Err("Inputs changed during preparation. Retry prepare.".into());
         }
-        publish(&self.root, &id, key, &output_hash(&dir)?, self.nvidia)
+        let output = output_hash(&dir)?;
+        if let Err(why) = source.record(&dir, key, &output) {
+            eprintln!("Native: could not record shader reuse information: {why}");
+        }
+        publish(&self.root, &id, key, &output, self.nvidia)?;
+        // This only frees disk space, so nothing of it can fail the preparation.
+        let removed = remove_older(&self.root, &id);
+        if removed > 0 {
+            println!("Removed older preparations: {removed}.");
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA") {
+            remove_finished_shaders(&self.root, Path::new(&local));
+        }
+        Ok(())
     }
 
     fn verify_play(&self) -> io::Result<()> {
@@ -1551,14 +1642,15 @@ impl Session {
                 return Err(format!("Missing or empty Native tool: {name}").into());
             }
         }
-        let _held = if self.action == Action::Plan {
+        let reads_only = matches!(self.action, Action::Plan | Action::Check);
+        let _held = if reads_only {
             None
         } else {
             fs::create_dir_all(&self.root)?;
             Some(lock(&self.root)?)
         };
         #[cfg(windows)]
-        if self.hosted && self.action != Action::Plan {
+        if self.hosted && !reads_only {
             family::begin()?;
         }
         if self.hosted
@@ -1575,12 +1667,26 @@ impl Session {
             let sdk = self.sdk();
             self.optional = ["amd", "intel"].into_iter().filter(|name| self.has(&sdk, name)).collect();
         }
+        if self.action == Action::Check {
+            let matches = preparation_matches(&self.root, || Ok(self.key()?.0))?;
+            println!("{}", if matches { CURRENT } else { OUTDATED });
+            return Ok(());
+        }
         if self.action == Action::Prepare {
             // (On Windows 10 the card can only be asked with Microsoft's files.)
             if self.fetch && self.windows_10 {
                 self.fetch_packages()?;
             }
             let (key, adapter) = self.key()?;
+            // A new generation is a new place for the program, and the engine compiles every pipeline again for a new place.
+            if let Ok(Some(current)) = Generation::read(&self.root)
+                && current.nvidia == self.nvidia
+                && let Ok(dir) = current.selected(&key)
+                && self.packages().iter().all(|package| self.has(&dir, package))
+            {
+                println!("The native renderer is already prepared.");
+                return Ok(());
+            }
             return self.prepare(&key, &adapter);
         }
         let current = Generation::read(&self.root);
