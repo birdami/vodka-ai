@@ -2617,7 +2617,7 @@ impl ProgressCounts {
     }
 }
 
-// Ordered by increasing priority for the two-tick window.
+// Ordered by increasing priority within the activity window.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ProgressWork {
     #[default]
@@ -2642,27 +2642,34 @@ struct ProgressText {
 
 struct ProgressWindow {
     previous: ProgressCounts,
-    last: Activity,
+    made: u64,
+    // Ten polls at 250 ms keep short gaps in driver work off the banner.
+    recent: [Activity; 10],
 }
 
 impl ProgressWindow {
     fn new(baseline: ProgressCounts) -> Self {
-        Self { previous: baseline, last: Activity::default() }
+        Self { previous: baseline, made: 0, recent: Default::default() }
     }
 
     fn tick(&mut self, now: ProgressCounts, waiting: u64, of: u64, listing: bool) -> ProgressText {
         let current = now.since(self.previous);
         self.previous = now;
+        let made = of.saturating_sub(waiting);
+        if waiting == 0 || made < self.made {
+            self.recent.fill(Activity::default());
+        }
+        self.made = made;
         if waiting == 0 {
-            self.last = Activity::default();
             if of == 0 || listing {
                 return ProgressText { headline: "Checking the shader cache", detail: None, meter: false };
             }
             return ProgressText { headline: "Finishing up", detail: None, meter: true };
         }
-        let loading = current.loading || self.last.loading;
-        let work = current.work.max(self.last.work);
-        self.last = current;
+        self.recent.rotate_right(1);
+        self.recent[0] = current;
+        let loading = self.recent.iter().any(|sample| sample.loading);
+        let work = self.recent.iter().map(|sample| sample.work).max().unwrap_or_default();
         let (headline, detail) = if loading {
             let detail = match work {
                 ProgressWork::Compiling => Some("Compiling missing shaders"),
@@ -2678,6 +2685,90 @@ impl ProgressWindow {
             (headline, None)
         };
         ProgressText { headline, detail, meter: true }
+    }
+}
+
+/// Rounded seconds, so the banner only changes when its displayed estimate changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Eta(u64);
+
+impl Eta {
+    fn from_seconds(seconds: f64) -> Self {
+        if seconds < 10.0 {
+            return Self(0);
+        }
+        let step = if seconds < 60.0 { 5 } else if seconds < 300.0 { 30 } else { 60 };
+        Self((seconds.min(86_400.0) / step as f64).round() as u64 * step)
+    }
+
+    fn detail(self, work: Option<&str>) -> String {
+        let mut label = match self.0 {
+            0 => "under 10s left".to_owned(),
+            86_400 => "a day or more left".to_owned(),
+            s if s < 60 => format!("about {s}s left"),
+            s if s.is_multiple_of(60) => format!("about {}m left", s / 60),
+            s => format!("about {}m {}s left", s / 60, s % 60),
+        };
+        if let Some(work) = work {
+            format!("{work} ({label})")
+        } else {
+            label[..1].make_ascii_uppercase();
+            label
+        }
+    }
+}
+
+#[derive(Default)]
+struct EtaEstimator {
+    start: Option<(Instant, u64)>,
+    last: Option<(Instant, u64)>,
+    rate: f64,
+    shown: Option<(Instant, Eta)>,
+}
+
+impl EtaEstimator {
+    fn tick(&mut self, now: Instant, made: u64, waiting: u64) -> Option<Eta> {
+        let reset = self.last.is_some_and(|(at, count)| {
+            made < count || now.duration_since(at) >= Duration::from_secs(30)
+        });
+        if waiting == 0 || reset {
+            *self = Self::default();
+        }
+        if waiting == 0 {
+            return None;
+        }
+        let (start, initial) = *self.start.get_or_insert((now, made));
+        let (last, previous) = *self.last.get_or_insert((now, made));
+        // Sample on completions. A quiet interval freezes the label and is
+        // included in the next rate sample, unless the stall reset it above.
+        if made == previous && let Some((_, eta)) = self.shown {
+            return Some(eta);
+        }
+        if made > previous {
+            self.last = Some((now, made));
+        }
+        let elapsed = now.duration_since(start).as_secs_f64();
+        let completed = made - initial;
+        if elapsed < 3.0 || completed < 32 {
+            return None;
+        }
+        let overall = completed as f64 / elapsed;
+        let dt = now.duration_since(last).as_secs_f64();
+        if self.rate == 0.0 {
+            self.rate = overall;
+        } else if dt > 0.0 {
+            // Four second half-life, independent of the polling interval.
+            let weight = 1.0 - (-dt / 4.0).exp2();
+            self.rate += weight * ((made - previous) as f64 / dt - self.rate);
+        }
+        if let Some((at, eta)) = self.shown
+            && now.duration_since(at) < Duration::from_secs(1)
+        {
+            return Some(eta);
+        }
+        let eta = Eta::from_seconds(waiting as f64 / (0.75 * self.rate + 0.25 * overall));
+        self.shown = Some((now, eta));
+        Some(eta)
     }
 }
 
@@ -2721,6 +2812,7 @@ fn progress(baseline: ProgressCounts) {
         let mut empty_since: Option<Instant> = None;
         let mut shown = None;
         let mut window = ProgressWindow::new(baseline);
+        let mut estimator = EtaEstimator::default();
         let mut stall = StallWatch::default();
         let mut cache_check = CacheCheck::default();
         let quiet = hide_banner || matches!(banner.as_str(), "off" | "0");
@@ -2735,6 +2827,7 @@ fn progress(baseline: ProgressCounts) {
             // Advance even while hidden so one batch cannot label the next.
             let counts = ProgressCounts::sample();
             let text = window.tick(counts, waiting, of, LISTING.load(Ordering::Acquire));
+            let eta = estimator.tick(Instant::now(), made, waiting);
             let hold = HOLD.load(Ordering::Relaxed);
             // Before the queue's line, which it takes the place of.
             let checking = !quiet && WARMING_CACHE.load(Ordering::Relaxed) && drivercache::adaptive();
@@ -2806,10 +2899,10 @@ fn progress(baseline: ProgressCounts) {
             } else {
                 None
             };
-            let state = (text, made, of, pressure);
+            let state = (text, made, of, pressure, eta);
             if visible && shown != Some(state) {
                 shown = Some(state);
-                crate::overlay::show_progress(progress_panel(text, made, of, pressure));
+                crate::overlay::show_progress(progress_panel(text, made, of, pressure, eta));
             } else if !visible && shown.take().is_some() {
                 crate::overlay::hide_top();
             }
@@ -2821,7 +2914,9 @@ fn progress(baseline: ProgressCounts) {
     }
 }
 
-fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>) -> larp_overlay::Notice {
+fn progress_panel(
+    text: ProgressText, made: u64, of: u64, pressure: Option<Pressure>, eta: Option<Eta>,
+) -> larp_overlay::Notice {
     let warning = pressure.map(|Pressure { resource, slots, ceiling, reclaiming }| {
         let resource = match resource {
             // Trimming file-backed pages cannot return commit.
@@ -2835,7 +2930,10 @@ fn progress_panel(text: ProgressText, made: u64, of: u64, pressure: Option<Press
     });
     larp_overlay::Notice::Progress {
         headline: text.headline.into(),
-        detail: text.detail.map(str::to_owned),
+        detail: match eta {
+            Some(eta) => Some(eta.detail(text.detail)),
+            None => text.detail.map(str::to_owned),
+        },
         done: (text.meter && of != 0).then_some((made, of)),
         warning,
     }
@@ -4881,7 +4979,7 @@ mod tests {
         let checking = ProgressText { headline: "Checking the shader cache", detail: None, meter: false };
         for (of, listing) in [(0, true), (0, false), (10, true)] {
             assert_eq!(window.tick(empty, 0, of, listing), checking);
-            assert!(matches!(progress_panel(checking, of, of, None), larp_overlay::Notice::Progress {
+            assert!(matches!(progress_panel(checking, of, of, None, None), larp_overlay::Notice::Progress {
                 done: None, detail: None, warning: None, ..
             }));
         }
@@ -4892,7 +4990,7 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_banner_mixes_two_ticks_then_expires_at_equal_counts() {
+    fn progress_window_expires_mixed_activity_independently_after_ten_ticks() {
         let baseline = ProgressCounts { hits: 30, misses: 11, ..Default::default() };
         let mut window = ProgressWindow::new(baseline);
         let cold = ProgressCounts { misses: 12, ..baseline };
@@ -4902,6 +5000,9 @@ mod tests {
         let mixed = window.tick(warm, 4, 12, false);
         assert_eq!(mixed.headline, "Loading shaders from the cache");
         assert_eq!(mixed.detail, Some("Compiling missing shaders"));
+        for _ in 2..10 {
+            assert_eq!(window.tick(warm, 4, 12, false), mixed);
+        }
         let loading = window.tick(warm, 4, 12, false);
         assert_eq!(loading.headline, mixed.headline);
         assert_eq!(loading.detail, None);
@@ -4909,6 +5010,97 @@ mod tests {
         let stale = window.tick(warm, 4, 12, false);
         assert_eq!(stale.headline, "Preparing shaders");
         assert_eq!(stale.detail, None);
+    }
+
+    #[test]
+    fn progress_window_keeps_recent_lower_priority_work_and_resets_on_a_new_batch() {
+        let mut window = ProgressWindow::new(ProgressCounts::default());
+        let mut counts = ProgressCounts { misses: 1, ..Default::default() };
+        for tick in 0..10 {
+            counts.makes += 1;
+            assert_eq!(window.tick(counts, 20 - tick, 20, false).headline, "Compiling shaders");
+        }
+        counts.disk += 1;
+        let loading = window.tick(counts, 10, 20, false);
+        assert_eq!(loading.headline, "Loading shaders from the cache");
+        assert_eq!(loading.detail, Some("Preparing shaders"));
+        counts.misses += 1;
+        assert_eq!(window.tick(counts, 9, 20, false).detail, Some("Compiling missing shaders"));
+        let fresh = window.tick(counts, 5, 5, false);
+        assert_eq!(fresh, ProgressText { headline: "Preparing shaders", detail: None, meter: true });
+    }
+
+    #[test]
+    fn progress_eta_waits_for_time_and_completions_in_each_batch() {
+        let mut estimator = EtaEstimator::default();
+        let start = Instant::now();
+        let mut tick = |ms, made, waiting| estimator.tick(start + Duration::from_millis(ms), made, waiting);
+        assert_eq!(tick(0, 500, 1_000), None);
+        assert_eq!(tick(2_750, 532, 968), None);
+        assert_eq!(tick(3_000, 532, 968), Some(Eta(90)));
+        assert_eq!(tick(3_250, 533, 0), None);
+        assert_eq!(tick(3_500, 533, 900), None);
+        assert_eq!(tick(6_500, 564, 869), None);
+        assert_eq!(tick(7_500, 565, 360), Some(Eta(45)));
+        assert_eq!(tick(7_750, 1, 900), None);
+        assert_eq!(tick(10_750, 31, 870), None);
+        assert_eq!(tick(11_750, 41, 860), Some(Eta(90)));
+    }
+
+    #[test]
+    fn progress_eta_smooths_rate_changes_and_limits_label_updates() {
+        let mut estimator = EtaEstimator::default();
+        let start = Instant::now();
+        assert_eq!(estimator.tick(start, 0, 1_000), None);
+        assert_eq!(estimator.tick(start + Duration::from_secs(4), 40, 960), Some(Eta(90)));
+        // Rate doubles for one half-life. Both the EMA and batch rate are now 15 per second.
+        let at = start + Duration::from_secs(8);
+        assert_eq!(estimator.tick(at, 120, 880), Some(Eta(60)));
+        for i in 1..4 {
+            assert_eq!(estimator.tick(at + Duration::from_millis(i * 250), 120 + i * 40, 880 - i * 40), Some(Eta(60)));
+        }
+        let next = estimator.tick(at + Duration::from_secs(1), 280, 720).unwrap();
+        assert!(next.0 < 60 && next.0 > 10);
+    }
+
+    #[test]
+    fn progress_eta_freezes_during_a_lull_and_restarts_after_a_stall() {
+        let mut estimator = EtaEstimator::default();
+        let start = Instant::now();
+        let mut tick = |s, made| estimator.tick(start + Duration::from_secs(s), made, 1_000 - made);
+        assert_eq!(tick(0, 0), None);
+        assert_eq!(tick(4, 40), Some(Eta(90)));
+        assert_eq!(tick(33, 40), Some(Eta(90)));
+        assert_eq!(tick(34, 40), None);
+        assert_eq!(tick(35, 41), None);
+        assert_eq!(tick(38, 120), Some(Eta(45)));
+    }
+
+    #[test]
+    fn progress_eta_uses_rounded_buckets_and_preserves_work_and_counts() {
+        for (seconds, label) in [
+            (9.9, "Under 10s left"),
+            (10.0, "About 10s left"),
+            (46.0, "About 45s left"),
+            (59.0, "About 1m left"),
+            (147.0, "About 2m 30s left"),
+            (718.0, "About 12m left"),
+            (1e20, "A day or more left"),
+        ] {
+            assert_eq!(Eta::from_seconds(seconds).detail(None), label);
+        }
+        let text = ProgressText {
+            headline: "Loading shaders from the cache",
+            detail: Some("Compiling missing shaders"),
+            meter: true,
+        };
+        let notice = progress_panel(text, 2_128, 83_478, None, Some(Eta(150)));
+        assert_eq!(notice, larp_overlay::Notice::Progress {
+            headline: text.headline.into(),
+            detail: Some("Compiling missing shaders (about 2m 30s left)".into()),
+            done: Some((2_128, 83_478)),
+            warning: None,
+        });
     }
 
     #[test]
@@ -4956,7 +5148,7 @@ mod tests {
             meter: true,
         };
         for (made, of) in [(0, 0), (123_456, 654_321), (u64::MAX, u64::MAX)] {
-            let notice = progress_panel(text, made, of, None);
+            let notice = progress_panel(text, made, of, None, None);
             assert_eq!(notice, larp_overlay::Notice::Progress {
                 headline: text.headline.into(),
                 detail: text.detail.map(str::to_owned),
@@ -5956,11 +6148,11 @@ mod tests {
             (6527, 2500, "Low on free RAM, 2 of 8 workers"),
         ] {
             assert!(queue.paused(2, || Some((commit << 20, phys << 20))));
-            let notice = progress_panel(text, 17, 42, queue.pressure(8, false));
+            let notice = progress_panel(text, 17, 42, queue.pressure(8, false), None);
             let larp_overlay::Notice::Progress { warning, .. } = notice else { panic!("missing progress") };
             assert_eq!(warning.as_deref(), Some(message));
             // A trim returns RAM, never commit.
-            let notice = progress_panel(text, 17, 42, queue.pressure(8, true));
+            let notice = progress_panel(text, 17, 42, queue.pressure(8, true), None);
             let larp_overlay::Notice::Progress { warning, .. } = notice else { panic!("missing progress") };
             let freeing = warning.unwrap().starts_with("Freeing shader cache memory, ");
             assert_eq!(freeing, message.contains("RAM"));
@@ -5968,7 +6160,7 @@ mod tests {
         }
         assert_eq!(queue.pressure(2, false), None);
         assert!(!queue.paused(2, || Some((3 * GIB, 3 * GIB))));
-        let notice = progress_panel(text, 17, 42, queue.pressure(8, false));
+        let notice = progress_panel(text, 17, 42, queue.pressure(8, false), None);
         assert!(matches!(notice, larp_overlay::Notice::Progress { warning: None, .. }));
         assert!(queue.paused(2, || Some((GIB, GIB))));
         assert!(queue.pop(0).is_some());

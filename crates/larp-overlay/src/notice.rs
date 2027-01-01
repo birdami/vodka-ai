@@ -267,6 +267,27 @@ mod tests {
     }
 
     #[test]
+    fn progress_eta_fits_one_detail_line_without_moving_the_meter() {
+        let panel = |detail: &str| progress("Loading shaders from the cache", Some(detail), Some((2_128, 83_478)), None);
+        let plain = panel("Compiling missing shaders");
+        for detail in [
+            "About 2m 30s left",
+            "Compiling missing shaders (about 4m 30s left)",
+            "Compiling missing shaders (about 1439m left)",
+            "Compiling missing shaders (a day or more left)",
+            "Compiling missing shaders (under 10s left)",
+            "Preparing shaders (about 45s left)",
+        ] {
+            let layout = panel(detail);
+            assert_eq!(layout.lines.len(), 4);
+            assert_eq!(layout.lines[0].text, detail);
+            assert_eq!(layout.lines[2].text, "2,128 of 83,478 pipelines ready");
+            assert_eq!(layout.size.height, plain.size.height);
+            assert_eq!(layout.meter, plain.meter);
+        }
+    }
+
+    #[test]
     fn progress_handles_unknown_and_large_totals() {
         let notice = |done| Notice::Progress {
             headline: "Preparing shaders".into(),
