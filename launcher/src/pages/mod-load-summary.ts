@@ -13,8 +13,8 @@ export class ModLoadSummary {
   add(line: DiagnosticLogLine): boolean {
     if (line.category !== 'game' || line.source === 'launcher') return false
     if (!line.text.includes('mod') && !line.text.includes('Mod ')) return false
-    const text = line.text.trim().replace(/^(?:\d\S*Z\s+)?(?:INFO|WARN)\s+(?:vodka|larp)::mods:\s+/, '')
-    if (text === 'mods: off (LARP_NO_MODS=1)') {
+    const text = line.text.trim().replace(/^(?:\d\S*Z\s+)?(?:INFO|WARN)\s+(?:vodka|larp|hustler_pc)::mods:\s+/, '')
+    if (text === 'mods: off (LARP_NO_MODS=1)' || text === 'native mods: off (LARP_NO_MODS=1)') {
       if (this.disabled) return false
       this.disabled = true
       return true
@@ -45,8 +45,8 @@ export class ModLoadSummary {
   }
 
   text(): string {
-    if (this.disabled) return t('Mods are off')
-    const parts = [t('Mods')]
+    // The VISE adapter can load independently when mods are off.
+    const parts = [this.disabled ? t('Mods are off') : t('Mods')]
     if (this.loaded.size) parts.push(t('Active') + ' ' + this.loaded.size)
     if (this.failed.size) parts.push(t('Failed') + ' ' + this.failed.size + ' → ' + t('Logs'))
     // ViceHook is the only ASI host. A handoff does not confirm a load.
