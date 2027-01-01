@@ -1,4 +1,4 @@
-//! Ported from tyr0nsur (GPL-3.0-or-later).
+//! Ported from Darner (tyr0nsur/Darner, crates/darner-game/src/prompts/font.rs, GPL-3.0-or-later).
 // Punctuation prompts by vimm (bbf3c07a) and Darner (6e3c8043), GPL-3.0-or-later.
 
 //! Glyph outlines from the host's fonts, for the key caps' labels. It reads

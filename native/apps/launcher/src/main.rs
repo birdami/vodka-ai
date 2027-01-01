@@ -546,6 +546,10 @@ fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
 /// What the player chose in VODKA's launcher. (Not what steers a renderer: those are other switches here.)
 fn is_launchers(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
+    // The warning about the shader cache tells the player to set this one.
+    if key == "LARP_PC_RENDER_RESET_CACHE" {
+        return true;
+    }
     key.starts_with("LARP_")
         && ![
             "LARP_PC_",
