@@ -282,7 +282,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "Hilos de CPU para el renderizado. Deja Auto salvo para hacer pruebas.",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "Acelera DLSS en las RTX 20/30 y permite generar fotogramas con DLSS directamente, sin MFG Unlocker.",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "Los valores negativos (-0,5 a -1,0) afinan las texturas. Si bajas demasiado, parpadearán.",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "Limita la memoria de carga de texturas en MB (mínimo 512, p. ej. 4096 para 4 GB). Déjalo vacío para máxima calidad.",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "Presupuesto de streaming de texturas en MB (mínimo 512). Déjalo vacío para usar el límite automático de esta GPU. Un valor manual puede ser menor o mayor; un valor mayor conserva más detalle de textura y usa más VRAM.",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "Límite de presupuesto de VRAM en MB (mínimo 512, p. ej. 8192 para 8 GB). Déjalo vacío para el valor predeterminado.",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "VRAM adicional reservada para texturas. Déjalo vacío para usar Auto.",
   "Matches keyboard keys to your in-game controller layout.": "Adapta las teclas a la configuración del mando en el juego.",

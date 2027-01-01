@@ -283,7 +283,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "用于渲染的 CPU 线程数。除非进行测试，否则请保留自动设置。",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "在 RTX 20/30 上加速 DLSS，并直接提供 DLSS 帧生成功能，无需 MFG Unlocker。",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "负值（-0.5 到 -1.0）可使纹理更清晰。数值过低会导致闪烁。",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "限制纹理流送内存用量（MB，最低 512，例如 4 GB 填 4096）。留空可获得最佳画质。",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "纹理流送预算（MB，最低 512）。留空则使用此 GPU 的自动上限。手动值可以更低或更高；数值越高，保留的纹理细节越多，占用的 VRAM 也越多。",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "VRAM 预算上限（MB，最低 512，例如 8 GB 填 8192）。留空使用默认值。",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "为纹理额外预留的显存（VRAM）。留空则自动分配。",
   "Matches keyboard keys to your in-game controller layout.": "让键盘按键与游戏内手柄布局保持一致。",

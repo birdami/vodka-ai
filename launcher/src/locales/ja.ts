@@ -283,7 +283,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "描画に使う CPU スレッド数です。テスト時以外は「自動」を推奨します。",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "RTX 20/30 で DLSS を高速化し、MFG Unlocker なしで DLSS フレーム生成を直接利用できるようにします。",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "負の値（-0.5～-1.0）でテクスチャが鮮明になります。下げすぎるとちらつきます。",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "テクスチャのストリーミング用メモリの上限（MB、最小512、例：4 GBは4096）。最高画質にするには空欄にします。",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "テクスチャのストリーミング予算（MB、最低 512）。空欄にすると、この GPU の自動上限を使用します。手動の値はより小さくも大きくも設定できます。値を大きくすると、より多くのテクスチャ詳細が保たれ、VRAM をより多く使用します。",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "VRAM予算の上限（MB、最小512、例：8 GBは8192）。既定値にするには空欄にします。",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "テクスチャ用に追加で確保する VRAM。空欄で自動設定になります。",
   "Matches keyboard keys to your in-game controller layout.": "キーボードの割り当てをゲーム内のコントローラー配置に合わせます。",

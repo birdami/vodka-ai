@@ -269,7 +269,7 @@ export default {
   "CPU threads for rendering. Leave on Auto unless testing.": "Số luồng CPU dùng để render. Để Tự động trừ khi đang thử nghiệm.",
   "Speeds up DLSS on RTX 20/30 and provides DLSS Frame Generation directly without MFG Unlocker.": "Tăng tốc DLSS trên RTX 20/30 và cung cấp DLSS Frame Generation trực tiếp mà không cần MFG Unlocker.",
   "Negative values (-0.5 to -1.0) sharpen textures. Too low causes shimmer.": "Giá trị âm (-0.5 đến -1.0) làm texture sắc nét hơn. Quá thấp sẽ gây nhấp nháy.",
-  "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.": "Giới hạn bộ nhớ streaming texture tính bằng MB (tối thiểu 512, ví dụ 4096 cho 4 GB). Để trống để có chất lượng tốt nhất.",
+  "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.": "Ngân sách streaming texture tính bằng MB (tối thiểu 512). Để trống để dùng giới hạn tự động của GPU này. Giá trị thủ công có thể thấp hơn hoặc cao hơn; giá trị cao hơn giữ nhiều chi tiết texture hơn và dùng nhiều VRAM hơn.",
   "VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.": "Giới hạn ngân sách VRAM tính bằng MB (tối thiểu 512, ví dụ 8192 cho 8 GB). Để trống để dùng Mặc định.",
   "Extra VRAM reserved for textures. Leave blank for Auto.": "VRAM bổ sung dành riêng cho texture. Để trống để dùng Tự động.",
   "Matches keyboard keys to your in-game controller layout.": "Ánh xạ phím bàn phím theo bố cục tay cầm trong game.",
