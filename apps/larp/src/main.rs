@@ -5,7 +5,6 @@
 
 mod agility;
 mod batch_contexts;
-mod beside;
 mod census;
 mod copyback;
 mod evidence;

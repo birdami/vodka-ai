@@ -1297,11 +1297,7 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
-    let record = || {
-        let result = larp_hle::modules::placement::with_recording_priority(|| original(phase));
-        crate::beside::recorded();
-        result
-    };
+    let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
     if !larp_tracy::ON {
         return record();
     }
@@ -1315,16 +1311,11 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// Whether the phase hook is in place.
-pub fn phase_hook_placed() -> bool {
-    PHASE_INVOKE.load(Ordering::Acquire) != 0
-}
-
-/// Install the phase hook for profiling, opt-in recording priority or compute work beside the drawing.
+/// Install the phase hook for profiling or opt-in recording priority.
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority && !crate::beside::wanted() {
+    if !larp_tracy::ON && !priority {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
