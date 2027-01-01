@@ -403,18 +403,28 @@ fn retry_interrupted_get_with<T, E: std::error::Error + 'static>(
         Err(error) => error,
     };
     let mut cause: &(dyn std::error::Error + 'static) = &error;
+    // rustls reports an interrupted handshake as UnexpectedEof. Only retry it
+    // during connection setup, never for a short response or a certificate error.
+    let connecting = cause.downcast_ref::<reqwest::Error>()
+        .is_some_and(|request| request.is_connect() && !request.is_timeout());
     loop {
         if let Some(io) = cause.downcast_ref::<std::io::Error>()
-            && matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+            && (matches!(io.kind(), BrokenPipe | ConnectionAborted | ConnectionReset)
+                || (connecting && io.kind() == std::io::ErrorKind::UnexpectedEof))
         {
             // Back off once, then surface any further failure.
             wait(Duration::from_millis(250));
             return send();
         }
-        let Some(next) = cause.source() else {
+        // hyper can wrap the handshake error in io::ErrorKind::Other.
+        // io::Error::source skips the wrapped error itself.
+        if let Some(inner) = cause.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()) {
+            cause = inner;
+        } else if let Some(next) = cause.source() {
+            cause = next;
+        } else {
             return Err(error);
-        };
-        cause = next;
+        }
     }
 }
 
@@ -991,6 +1001,43 @@ mod tests {
             let _ = std::io::copy(&mut stream, &mut std::io::sink());
         });
         (url, server)
+    }
+
+    #[test]
+    fn handshake_eof_retries_once_but_a_plaintext_block_page_does_not() {
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        for blocked in [false, true] {
+            let (url, server) = transfer_fixture("https", move |stream| {
+                if blocked {
+                    stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").unwrap();
+                }
+            });
+            let mut attempts = 0;
+            let result = retry_interrupted_get_with(
+                || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        return client.get(&url).send();
+                    }
+                    assert!(!blocked && attempts == 2);
+                    let (second, responder) = transfer_fixture("http", |stream| {
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                    });
+                    let response = client.get(second).send();
+                    responder.join().unwrap();
+                    response
+                },
+                |delay| assert_eq!(delay, Duration::from_millis(250)),
+            );
+            server.join().unwrap();
+            if blocked {
+                assert!(result.unwrap_err().is_connect());
+                assert_eq!(attempts, 1);
+            } else {
+                assert_eq!(result.unwrap().text().unwrap(), "ok");
+                assert_eq!(attempts, 2);
+            }
+        }
     }
 
     #[test]
