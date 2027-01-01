@@ -75,6 +75,18 @@ fn preload_pressure(sample: Option<(u64, u64)>) -> PreloadPressure {
     }
 }
 
+/// Runs a pass for what was requested. One that stopped before its scan
+/// answered nothing, so the request stays for the next pass. Returns whether
+/// it scanned.
+fn answer(pending: &AtomicBool, pass: impl FnOnce() -> bool) -> bool {
+    let requested = pending.swap(false, Ordering::Acquire);
+    let scanned = pass();
+    if requested && !scanned {
+        pending.store(true, Ordering::Release);
+    }
+    scanned
+}
+
 // Coalesce a burst from its first completion, without letting continuous
 // compilation push the deadline back. A completion during a scan requests
 // one more pass after the cooldown. Only the idle worker owns this timer.
@@ -180,8 +192,7 @@ impl BurstTimer {
                 }
             }
             if delay == Some(Duration::ZERO) {
-                PENDING.swap(false, Ordering::Acquire);
-                let scanned = inspect(preload);
+                let scanned = answer(&PENDING, || inspect(preload));
                 self.checked(Instant::now(), scanned);
                 continue;
             }
@@ -754,6 +765,24 @@ fn take_out(view: &CacheView) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_that_did_not_scan_leaves_its_request() {
+        let pending = AtomicBool::new(true);
+        assert!(!answer(&pending, || false));
+        assert!(pending.load(Ordering::Relaxed), "the next pass still has to answer it");
+        assert!(answer(&pending, || true));
+        assert!(!pending.load(Ordering::Relaxed));
+        // Nobody asked: a check of its own leaves no request behind.
+        assert!(!answer(&pending, || false));
+        assert!(!pending.load(Ordering::Relaxed));
+        // One that comes while a pass scans waits for the next.
+        assert!(answer(&pending, || {
+            pending.store(true, Ordering::Release);
+            true
+        }));
+        assert!(pending.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn preload_pressure_can_retrim_before_drawn_preloads_expire() {

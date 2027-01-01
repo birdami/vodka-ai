@@ -223,6 +223,18 @@ fn preload_pressure(sample: Option<(u64, u64)>) -> PreloadPressure {
     }
 }
 
+/// Runs a pass for what was requested. One that stopped before its scan
+/// answered nothing, so the request stays for the next pass. Returns whether
+/// it scanned.
+fn answer(pending: &AtomicBool, pass: impl FnOnce() -> bool) -> bool {
+    let requested = pending.swap(false, Ordering::Acquire);
+    let scanned = pass();
+    if requested && !scanned {
+        pending.store(true, Ordering::Release);
+    }
+    scanned
+}
+
 // Coalesce a burst from its first completion, without letting continuous
 // compilation push the deadline back. A completion during a scan requests
 // one more pass after the cooldown. Only the idle worker owns this timer.
@@ -351,8 +363,7 @@ impl BurstTimer {
                 }
             }
             if delay == Some(Duration::ZERO) {
-                PENDING.swap(false, Ordering::Acquire);
-                let scanned = inspect(preload);
+                let scanned = answer(&PENDING, || inspect(preload));
                 self.checked(Instant::now(), scanned);
                 continue;
             }
@@ -1076,10 +1087,11 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             return None;
         };
         let preload = early && look.is_none();
-        let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low);
+        // Before the requests are taken: this pass answers none of them.
         if preload && !preload_still_low() {
             return None;
         }
+        let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low);
         let done = &mut state.done;
         let views = find();
         done.retain(|view| views.contains(view));
@@ -2030,6 +2042,31 @@ mod tests {
         timer.completed(due);
         assert_eq!(timer.preload_delay(due + BurstTimer::PRELOAD_GAP, || free(1940)), step);
         assert!(timer.preload_delay(due + BurstTimer::COOLDOWN, || free(1940)).is_zero());
+    }
+
+    #[test]
+    fn a_pass_that_did_not_scan_leaves_its_request() {
+        let pending = AtomicBool::new(true);
+        assert!(!answer(&pending, || false));
+        assert!(pending.load(Ordering::Relaxed), "the next pass still has to answer it");
+        assert!(answer(&pending, || true));
+        assert!(!pending.load(Ordering::Relaxed));
+        // Nobody asked: a check of its own leaves no request behind.
+        assert!(!answer(&pending, || false));
+        assert!(!pending.load(Ordering::Relaxed));
+        // One that comes while a pass scans waits for the next.
+        assert!(answer(&pending, || {
+            pending.store(true, Ordering::Release);
+            true
+        }));
+        assert!(pending.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_preload_pass_stops_before_it_takes_the_requests() {
+        let run = include_str!("drivercache.rs").split("\nfn run(").nth(1).unwrap();
+        let stops = run.find("if preload && !preload_still_low()").unwrap();
+        assert!(stops < run.find("take_retrim(look)").unwrap());
     }
 
     #[test]
