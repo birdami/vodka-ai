@@ -705,7 +705,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow) |
-| `LARP_NATIVE_BY_HAND=0`, `=1` | the programs of `shaders/by_hand` in the place of the pack's: on no card, on any card. Otherwise on Radeon RX 9000 cards alone |
+| `LARP_NATIVE_BY_HAND=0`, `=1` | the programs of `shaders/by_hand` in the place of the pack's: on no card, on any card. Otherwise on Radeon RX 9000 and NVIDIA cards |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

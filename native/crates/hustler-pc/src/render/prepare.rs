@@ -374,10 +374,10 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         return;
     }
     let Ok(head) = compiled::card(device) else { return };
-    compiled_for(&head, places, card::is_amd(), false, card::is_rx_9000());
+    compiled_for(&head, places, card::is_amd(), false, card::is_rx_9000() || card::is_nvidia());
 }
 
-fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: bool) {
+fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, by_hand_default: bool) {
     let Some(folder) = folder(places) else { return };
     if !looks() || collect::only_collects() {
         return;
@@ -392,7 +392,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
     }
     let shadows = crate::settings::smooth_shadows();
     let mut ready = Ready::new(&folder, &program, head, &files).with_shadows(shadows);
-    ready.of = super::by_hand::warmup_key(ready.of, rx_9000);
+    ready.of = super::by_hand::warmup_key(ready.of, amd, by_hand_default);
     if std::env::var("VODKA_NATIVE_WARMUP_LEARNED").as_deref() == Ok("1") {
         // The existing worker already processes this list, including quad variants.
         ready = ready.with_learned(&own_list(places));

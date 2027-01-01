@@ -110,11 +110,11 @@ const SHADERS: &[(&str, &str, &str)] = &[
 /// The programs of `render/by_hand.rs`: the name, its folder in `native/shaders/by_hand`, and what it needs besides [`BY_HAND`].
 const PROGRAMS: &[(&str, &str, &str)] = &[
     ("191ecaed66eea3b1.compute", "compute", ""),
+    ("2561af9577c47289.compute", "compute", ""),
     ("2da4beb386509b77.compute", "compute", ""),
     ("2dc364df5d3278b8.compute", "compute", ""),
     ("2f03a2df10503cef.compute", "compute", ""),
     ("34fb51b8a0312e82.compute", "compute", ""),
-    ("39f0e9aeb156a61c.compute", "compute", ""),
     ("488b12f581b37bfc.compute", "compute", ""),
     ("4ee6e34d8e008c63.mesh", "mesh", "-Gis"),
     ("71883e40620a567a.compute", "compute", ""),
@@ -124,6 +124,7 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
     ("8f9eb68d0c6dd5cf.compute", "compute", ""),
     ("93cbd0fbe56c13e3.compute", "compute", ""),
     ("940c2635dc1312f4.compute", "compute", "-enable-16bit-types"),
+    ("ab5455fc6abb804f.compute", "compute", ""),
     ("b7a81f5b96f4ca93.mesh", "mesh", ""),
     ("b8f3f7979d6bbc50.compute", "compute", ""),
     ("bad01f53f53248e5.compute", "compute", ""),
@@ -132,6 +133,8 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
     ("f0c91b4d2578f5bf.compute", "compute", "-enable-16bit-types"),
 ];
 const BY_HAND: &str = "-E main -HV 2021 -O3 -Qstrip_reflect";
+/// Mesh programs that also carry a `-D LARP_USER_ZERO=1` `.z.dxil` variant for NVIDIA packs.
+const USER_ZERO_MESHES: &[&str] = &["792314eae4f7da77.mesh", "ea2eadde55090b27.mesh"];
 
 fn compile(dxc: &std::ffi::OsStr, options: &str, input: PathBuf, output: PathBuf) {
     let status = Command::new(dxc)
@@ -171,8 +174,12 @@ fn main() {
         compile(&dxc, options, PathBuf::from("shaders").join(input), out.join(output));
     }
     for &(name, folder, also) in PROGRAMS {
-        let profile = if name.ends_with(".mesh") { "ms_6_6" } else { "cs_6_6" };
+        let is_mesh = name.ends_with(".mesh");
+        let profile = if is_mesh { "ms_6_6" } else { "cs_6_6" };
         let input = PathBuf::from("../../shaders/by_hand").join(folder).join(format!("{name}.hlsl"));
-        compile(&dxc, &format!("-T {profile} {BY_HAND} {also}"), input, out.join(format!("{name}.dxil")));
+        compile(&dxc, &format!("-T {profile} {BY_HAND} {also}"), input.clone(), out.join(format!("{name}.dxil")));
+        if USER_ZERO_MESHES.contains(&name) {
+            compile(&dxc, &format!("-T {profile} {BY_HAND} -D LARP_USER_ZERO=1 {also}"), input, out.join(format!("{name}.z.dxil")));
+        }
     }
 }
