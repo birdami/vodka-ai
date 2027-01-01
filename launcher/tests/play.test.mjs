@@ -9,12 +9,12 @@ import { launcherScript, statements } from './launcher-source.mjs'
 // Exercise the actual page logic, mocking only the host, storage and queues.
 const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
-  'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
+  'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation', 'noteNativeStart',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
-  'preparedFor', 'keptPreparations', 'keepPreparation', 'keptReady',
+  'preparedFor', 'keptPreparations', 'keepPreparation', 'keptReady', 'preparationKey', 'ownRecords', 'nativeIsCurrent', 'forgetNativeAnswer',
   'playHeading', 'homeText', 'statusText', 'activityText', 'updateTopbarLiveChip', 'updateActionbar', 'updateShaderDrawer', 'runtimeNote', 'dlssFgStackState',
   'requestPlayAfterFocus', 'renderFactsBarInner']
-const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart', 'PREPARED_KEY']
+const variables = ['TITLE_CASE', 'activeInputs', 'preparedProfiles', 'preparedInputs', 'launchAfter', 'focusAfterStart', 'PREPARED_KEY', 'nativeQuestion', 'nativeAnswer']
 const parts = statements.filter(node =>
   (ts.isFunctionDeclaration(node) && names.includes(node.name?.text)) ||
   (ts.isVariableStatement(node) && variables.includes(node.declarationList.declarations[0].name.getText())))
@@ -62,6 +62,110 @@ test('Play when done is consumed once and only a successful current run establis
   assert.equal(s.finishPreparation(), false)
   s.values.depth_of_field = 'off'
   assert.equal(s.shadersReady(), false)
+})
+
+test('a native preparation that ends well is remembered although it reports no translation counts', () => {
+  const storage = new Map()
+  const s = fixture(true, storage)
+  s.config.launch.renderer = 'native'
+  s.beginPreparation()
+  s.setPlayWhenDone(true)
+  s.process = { kind: 'shaders', active: false }
+  s.shaderStats.ingest('PROGRESS 5/5')
+  assert.equal(s.finishPreparation(), true)
+  assert.equal(s.shadersReady(), true)
+
+  const again = fixture(true, storage)
+  again.config.launch.renderer = 'native'
+  assert.equal(again.shadersReady(), true)
+  again.config.launch.renderer = 'normal'
+  assert.equal(again.shadersReady(), false)
+
+  s.beginPreparation()
+  s.process = { kind: 'shaders', active: false, failed: true }
+  assert.equal(s.finishPreparation(), false)
+  assert.equal(s.shadersReady(), false)
+})
+
+// The benchmark runs the renderer you play with, so it asks the same record: preparing for one is preparing for the other.
+test('what Native Play prepared is ready for the benchmark and its variants', () => {
+  const s = fixture()
+  s.config.launch.renderer = 'native'
+  s.process = { kind: 'play', active: true }
+  s.beginPreparation()
+  s.noteNativeStart('INFO hustler_pc::start: everything is in place; the game begins')
+  assert.equal(s.shadersReady(), true)
+  assert.equal(s.shadersReady('series-s'), true)
+})
+
+test('native Play counts as prepared only once the game begins', () => {
+  const begins = 'INFO hustler_pc::start: everything is in place; the game begins'
+  const play = s => {
+    s.process = { kind: 'play', active: true }
+    s.beginPreparation()
+  }
+  const native = fixture()
+  native.config.launch.renderer = 'native'
+  play(native)
+  assert.equal(native.noteNativeStart('INFO hustler_pc::start: the player closed the game before it was prepared'), false)
+  assert.equal(native.shadersReady(), false)
+  assert.equal(native.noteNativeStart(begins), true)
+  assert.equal(native.shadersReady(), true)
+  play(native)
+  assert.equal(native.shadersReady(), true)
+
+  const normal = fixture()
+  play(normal)
+  assert.equal(normal.noteNativeStart(begins), false)
+  assert.equal(normal.shadersReady(), false)
+})
+
+test('Native and normal readiness are kept apart', () => {
+  const storage = new Map(), s = fixture(true, storage)
+  const play = () => {
+    s.process = { kind: 'play', active: true }
+    s.beginPreparation()
+    s.noteNativeStart('everything is in place; the game begins')
+  }
+  // Native alone says nothing of Legacy.
+  s.config.launch.renderer = 'native'
+  play()
+  assert.equal(s.shadersReady(), true)
+  assert.equal(s.shadersReady(undefined, 'normal'), false)
+  assert.equal(s.shadersReady('series-s', 'normal'), false)
+
+  s.config.launch.renderer = 'normal'
+  s.process = { kind: 'shaders', active: false }
+  s.shaderStats.ingest('prepared 5/5 shaders (3 cached, 2 newly translated, 3 pipelines, 0 skipped)')
+  s.beginPreparation()
+  s.finishPreparation()
+
+  // And a native start leaves what was prepared for the normal one, also for the next launcher.
+  s.config.launch.renderer = 'native'
+  play()
+  for (const launcher of [s, fixture(true, storage)]) {
+    launcher.config.launch.renderer = 'native'
+    assert.equal(launcher.shadersReady(), true)
+    assert.equal(launcher.shadersReady(undefined, 'normal'), true)
+    assert.equal(launcher.shadersReady('series-s', 'normal'), true)
+  }
+})
+
+test('a Native record kept under the profile alone is still found', () => {
+  const storage = new Map(), s = fixture(true, storage)
+  s.config.launch.renderer = 'native'
+  s.process = { kind: 'play', active: true }
+  s.beginPreparation()
+  s.noteNativeStart('everything is in place; the game begins')
+  // As a launcher from before each renderer had its own record kept it.
+  const kept = JSON.parse(storage.get('vodka.prepared-shaders'))
+  storage.set('vodka.prepared-shaders', JSON.stringify({ 'series-s': kept['native series-s'] }))
+  const next = fixture(true, storage)
+  next.config.launch.renderer = 'native'
+  assert.equal(next.shadersReady(), true)
+  // It is Native's alone.
+  next.config.launch.renderer = 'normal'
+  assert.equal(next.shadersReady(), false)
 })
 
 test('prepared shaders are still ready after the launcher is started again', () => {
