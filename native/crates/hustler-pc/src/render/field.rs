@@ -284,13 +284,24 @@ impl Field {
         self.lock().leaving.push_back((now, at, bytes, Of { addresses: false, memory: true }));
     }
 
-    pub(super) fn frame(&self, now: u64) {
+    #[cfg(test)]
+    fn frame(&self, now: u64) {
+        self.frame_keeping(now, &[]);
+    }
+
+    /// Every release ages normally. Only ranges containing an outstanding command's address must wait longer.
+    pub(super) fn frame_keeping(&self, now: u64, pinned: &[u64]) {
         let mut b = self.lock();
         // Reuse the batch across consecutive refusals. Give back one heap per idle
         // frame so a brief gap between retries only costs one new heap per idle frame.
         let unused = if std::mem::take(&mut b.refused) { None } else { b.spare.pop() };
+        let mut waiting = Vec::new();
         while b.leaving.front().is_some_and(|(since, ..)| since + FRAMES <= now) {
-            let (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
+            let piece @ (_, at, bytes, of) = b.leaving.pop_front().expect("just seen");
+            if pinned.iter().any(|p| (at..at + bytes).contains(p)) {
+                waiting.push(piece);
+                continue;
+            }
             if of.memory {
                 for n in blocks_of(at, bytes) {
                     b.blocks[n].pieces -= 1;
@@ -306,6 +317,9 @@ impl Field {
             if of.addresses {
                 b.join(at, bytes);
             }
+        }
+        for piece in waiting.into_iter().rev() {
+            b.leaving.push_front(piece);
         }
         let mut freed = Vec::new();
         while b.empty.front().is_some_and(|&(since, _, at)| since + KEPT <= now || card::is_done_with(at)) {

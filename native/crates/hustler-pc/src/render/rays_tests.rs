@@ -22,6 +22,27 @@ fn rays() -> Option<(Gpu, Rays)> {
     Some((gpu, rays))
 }
 
+impl Rays {
+    fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
+        let prepared = self.prepare(address, target, built.top, beside)?;
+        let mut recording = self.recording();
+        assert!(recording.current(address, &prepared));
+        recording.publish(address, built);
+        Some(prepared.place())
+    }
+}
+
+#[test]
+fn packed_sources_distinguish_reused_file_records() {
+    let live = FileOwner { record: 22, source: 200 };
+    assert!(!live.matches(FileOwner { record: 22, source: 100 }));
+    assert!(live.matches(FileOwner { record: 11, source: 200 }), "a copied record");
+    // Registration checks the record alone. A missing source is never evidence of a match.
+    let registration = FileOwner { record: 22, source: 0 };
+    assert!(registration.matches(live) && live.matches(registration));
+    assert!(!registration.matches(FileOwner { record: 11, source: 0 }));
+}
+
 #[test]
 fn memory_goes_to_who_gives_it_back() {
     let _card_test = crate::d3d::tests::one_at_a_time();
@@ -95,6 +116,129 @@ fn only_geometry_can_be_an_instance() {
 }
 
 #[test]
+fn preparing_a_build_does_not_publish_it() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let address = r.take_stretch(4096).unwrap();
+    let top = Built { flags: FAST_TRACE, sum: 1, small: false, top: true };
+    assert!(r.piece(address, 4096));
+    let target = r.at_for(address, None).unwrap();
+    let pending = r.prepare(address, &target, true, 256).unwrap();
+    assert_eq!(r.shown(address), r.nothing, "before the recorder drains its batch");
+    assert!(r.piece(address, 4096));
+    assert!(!r.recording().current(address, &pending));
+    assert_eq!(r.at(address), Some((4096, None)));
+
+    let at = || r.at_for(address, None).unwrap();
+    let before = r.generation();
+    r.built(address, &at(), top, 256).unwrap();
+    assert_ne!(before, r.generation());
+    assert_eq!(r.shown(address), address);
+    let before = r.generation();
+    let pending = r.prepare(address, &at(), false, 256).unwrap();
+    assert_ne!(before, r.generation());
+    assert_eq!(r.shown(address), r.nothing, "the address no longer names a top level");
+    assert!(r.recording().current(address, &pending));
+}
+
+#[test]
+fn a_pending_update_cannot_follow_a_rebuild_or_compaction() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    let at = |addr| r.at_for(addr, None).unwrap();
+    let initial = Built { flags: ALLOW_UPDATE | ALLOW_COMPACTION, sum: 1, small: false, top: false };
+    r.built(a, &at(a), initial, 256).unwrap();
+    let update = r.prepare(a, &at(a), false, 256).unwrap();
+    r.built(a, &at(a), Built { flags: ALLOW_COMPACTION, ..initial }, 256).unwrap();
+    assert!(!r.recording().current(a, &update));
+    assert!(r.prepare(a, &update, false, 256).is_none());
+
+    let pending = r.prepare(a, &at(a), false, 256).unwrap();
+    assert_eq!(r.compact(a, &at(a), b, &at(b), &mut None, || {}), Compaction::Copied);
+    assert_eq!(at(b).beside, pending.beside);
+    assert!(!r.recording().current(a, &pending));
+}
+
+#[test]
+fn compaction_rejects_either_replaced_allocation_before_recording() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let from = r.take_stretch(8192).unwrap();
+    let to = from + 4096;
+    let built = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
+    let at = |a| r.at_for(a, None).unwrap();
+    for replaced in [from, to] {
+        for a in [from, to] {
+            assert!(r.piece(a, 4096));
+            r.built(a, &at(a), built, 256).unwrap();
+        }
+        let (src, dst) = r.endpoints(from, to).unwrap();
+        assert!(!r.piece(replaced + ALIGN, ALIGN), "a shifted start cannot alias a live endpoint");
+        assert!(!r.piece(from, 4096 + ALIGN), "a replacement cannot grow across its neighbour");
+        assert!(r.piece(replaced, 4096));
+        r.built(replaced, &at(replaced), built, 512).unwrap();
+        let before = [from, to].map(|a| at(a).beside);
+        assert_eq!(r.compact(from, &src, to, &dst, &mut None, || panic!("recorded a stale copy")), Compaction::Changed);
+        assert_eq!([from, to].map(|a| at(a).beside), before);
+        assert_eq!(at(to).built, Some(built));
+    }
+    assert_eq!(r.counts.made_small.load(Relaxed), 0);
+}
+
+#[test]
+fn of_two_compactions_seen_at_once_only_the_first_is_recorded() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let from = r.take_stretch(3 * 4096).unwrap();
+    let to = [from + 4096, from + 2 * 4096];
+    let built = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
+    let at = |a| r.at_for(a, None).unwrap();
+    for a in [from, to[0], to[1]] {
+        assert!(r.piece(a, 4096));
+        r.built(a, &at(a), built, 256).unwrap();
+    }
+    let seen = to.map(|to| r.endpoints(from, to).unwrap());
+    let beside = at(from).beside;
+    assert_eq!(r.compact(from, &seen[0].0, to[0], &seen[0].1, &mut None, || {}), Compaction::Copied);
+    let before = at(to[1]);
+    assert_eq!(r.compact(from, &seen[1].0, to[1], &seen[1].1, &mut None, || panic!("recorded a stale copy")), Compaction::Changed);
+    assert_eq!((at(to[0]).beside, at(to[1])), (beside, before));
+}
+
+#[test]
+fn compaction_keeps_both_ranges_until_the_list_retires() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some((_gpu, r)) = rays() else { return };
+    let built = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
+    let at = |a| r.at_for(a, None).unwrap();
+    let mut list = None;
+    let mut copy = |from, to| {
+        r.built(from, &at(from), built, 256).unwrap();
+        assert_eq!(r.compact(from, &at(from), to, &at(to), &mut list, || {}), Compaction::Copied);
+    };
+
+    let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
+    copy(a, b);
+    let c = r.take_stretch(12288).unwrap();
+    let d = c + 4096;
+    assert!(r.piece(c, 4096) && r.piece(d, 4096));
+    copy(c, d);
+    let other = r.take(4096).unwrap();
+    assert!(r.given_back(a, "") && r.given_back(b, "") && r.given_back(other, ""));
+    assert!(!r.given_back(c, "") && !r.given_back(d, ""));
+    // Even if stalled lists stop holding back the frame counter, the field and the engine must wait.
+    (0..=super::super::field::FRAMES).for_each(|_| r.frame());
+    assert_eq!(r.take(4096), Some(other), "unrelated memory still retires");
+    assert!(!r.piece(c + ALIGN, ALIGN) && !r.piece(d, 4096));
+    assert!(r.piece(d + 4096, 4096), "an adjacent range is free");
+    drop(list);
+    assert!(r.piece(c, 4096) && r.piece(d, 4096));
+    r.frame();
+    assert_eq!([r.take(4096).unwrap(), r.take(4096).unwrap()], [a, b]);
+}
+
+#[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some((_gpu, r)) = rays() else { return };
@@ -112,7 +256,8 @@ fn what_is_kept_beside_a_structure_follows_it() {
     assert_eq!(built(a, is, 4900), first, "the same place as long as it serves");
     let more = built(a, is, 6000);
     assert_ne!(more, first);
-    r.made_small(a, b);
+    let compact = |from, to| r.compact(from, &r.at_for(from, None).unwrap(), to, &r.at_for(to, None).unwrap(), &mut None, || {});
+    assert_eq!(compact(a, b), Compaction::Copied);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
     assert_eq!((built(b, is, 0), place(b)), (NOWHERE, UNKEPT));
@@ -121,9 +266,10 @@ fn what_is_kept_beside_a_structure_follows_it() {
     let table = built(b, Built { top: true, ..is }, 4096);
     assert_eq!(r.shown(b), b);
     assert_ne!(table, NOWHERE);
-    assert_eq!((place(b), r.beside(b)), (NOWHERE, Some(table.into())));
-    r.made_small(b, a);
-    assert_eq!((place(a), r.beside(a)), (NOWHERE, Some(table.into())));
+    assert_eq!((place(b), r.bound(b)), (NOWHERE, Some((true, Some(table.into())))));
+    assert_eq!(compact(b, a), Compaction::Copied);
+    assert_eq!((place(a), r.bound(a)), (NOWHERE, Some((true, Some(table.into())))));
+    assert_eq!(r.bound(b), Some((true, None)));
     assert_eq!((built(a, is, 0), place(a)), (NOWHERE, UNKEPT));
     assert_eq!(r.shown(a), r.nothing, "the address now names geometry again");
     r.given_back(a, "");
