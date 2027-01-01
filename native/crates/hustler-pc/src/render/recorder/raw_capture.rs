@@ -444,6 +444,7 @@ impl<'a> Capture<'a> {
         {
             return Err("A reflection output aliases an input.");
         }
+        let first = self.rec.ring_slots(8).ok_or("No descriptors for reflection guides.")?;
         let list = self.rec.list();
         let count = if outputs[0].tex.id == outputs[1].tex.id { 1 } else { 2 };
         for input in reads.iter().chain(&outputs[..count]) {
@@ -451,7 +452,6 @@ impl<'a> Capture<'a> {
         }
         self.rec.tracker.memory();
         self.rec.tracker.emit(&list);
-        let first = self.rec.ring_slots(8);
         let result = passes.resolve(&self.rec.r.views, &list, first, size, &reads, &outputs, &source, &self.list);
         for input in reads.iter().chain(&outputs[..count]) {
             self.rec

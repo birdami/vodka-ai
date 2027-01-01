@@ -152,6 +152,7 @@ fn take_entry(entries: &mut &[(u8, u32)], entry: u32) -> bool {
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
+    pub(super) heap: Option<Arc<super::views::Visible>>,
     pub(super) assets: Option<Assets>,
     pub(super) scene: Option<Box<super::framegen::Inputs>>,
     pub(crate) list: ID3D12GraphicsCommandList7,
@@ -665,6 +666,14 @@ struct Cell {
 
 const EMPTY: Cell = Cell { record: 0, slot: NULL, short: 0, va: 0, known: true };
 
+/// A table upload depends on both the shader requirements and the file views that were current.
+struct UploadedWords {
+    key: WordsKey,
+    /// Numbered persistent entries and the slots they used. Draw-local views cannot change.
+    numbered: Vec<(u32, u32)>,
+    at: u64,
+}
+
 /// One of the engine's tables as it is bound now.
 #[derive(Default)]
 struct Table {
@@ -677,8 +686,7 @@ struct Table {
     cells: Vec<Cell>,
     /// A number no other content has (0: there is no table).
     stamp: u64,
-    /// The special entries, raw shift mode and location of each set of words.
-    words: Vec<(WordsKey, u64)>,
+    words: Vec<UploadedWords>,
 }
 
 impl Table {
@@ -934,8 +942,9 @@ pub(crate) struct Recorder {
     copies: CopiedRuns,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
     went: u64,
-    /// The frame in which the piece and the block of the ring were taken.
+    /// Engine frame for table contents, counted frame for descriptor retirement.
     frame: u64,
+    ring_frame: u64,
     /// Constants copied for this list, by the title's address and size: their places in the tables' buffer.
     beside: Map<(u64, u32), (u64, u64)>,
     /// Queries that have begun in this list.
@@ -1008,6 +1017,7 @@ impl Recorder {
             copies: CopiedRuns::default(),
             went: 0,
             frame: 0,
+            ring_frame: 0,
             beside: Map::default(),
             asking: Vec::new(),
             piece: (0, PIECE),
@@ -1109,19 +1119,30 @@ impl Recorder {
             r.why("no list of the engine's to run ours in front of");
             return false;
         }
-        match r.lists.open(self.compute_queue) {
-            Ok(mut open) => {
-                self.number = listing::number();
-                open.name = self.number;
-                // SAFETY: a fresh list of ours; heaps that live as long as we do.
-                unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
-                self.open = Some(open);
-            }
+        let mut open = match r.lists.open(self.compute_queue) {
+            Ok(open) => open,
             Err(why) => {
                 r.why(&why);
                 return false;
             }
-        }
+        };
+        // Register the list before taking its snapshot. Lists::still excludes
+        // new recordings while targets are moved or released.
+        let (ring_frame, heap) = match r.views.acquire() {
+            Ok(bound) => bound,
+            Err(why) => {
+                // SAFETY: this fresh list won't be submitted.
+                let _ = unsafe { open.list.Close() };
+                r.lists.waste(open);
+                r.why(&why);
+                return false;
+            }
+        };
+        self.number = listing::number();
+        open.name = self.number;
+        r.views.bind(&open.list, &heap);
+        open.heap = Some(heap);
+        self.open = Some(open);
         self.worked = false;
         self.calls = 0;
         for set in &mut self.sets {
@@ -1134,12 +1155,14 @@ impl Recorder {
         self.om_targets = None;
         self.runs.clear();
         self.beside.clear();
-        // What is left of a piece or a block goes with its frame: some frames on it is another recorder's. (Each of the engine's: a copy shows what a
-        // view was then.)
+        // Runs can change every engine frame. The ring only advances when older lists are through.
         let frame = r.ends.all();
-        if self.frame != frame {
-            (self.frame, self.piece.1, self.ring.1) = (frame, PIECE, BLOCK);
+        if self.frame != frame || self.ring_frame != ring_frame {
+            (self.frame, self.piece.1) = (frame, PIECE);
             self.copies.clear();
+        }
+        if self.ring_frame != ring_frame {
+            (self.ring_frame, self.ring.1) = (ring_frame, BLOCK);
         }
         if std::mem::replace(&mut self.went, r.views.went()) != self.went {
             self.copies.clear();
@@ -1147,6 +1170,10 @@ impl Recorder {
         self.tables.iter_mut().flatten().for_each(|t| t.dirty = true);
         self.tracker.enter();
         true
+    }
+
+    fn heap(&self) -> &super::views::Visible {
+        self.open.as_ref().and_then(|open| open.heap.as_deref()).expect("a list with its heaps bound")
     }
 
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
@@ -1266,16 +1293,15 @@ impl Recorder {
             output: &output.resource,
         };
         let record = |rec: &mut Self, list: &ID3D12GraphicsCommandList7| {
-            if let Some(inputs) = &sources {
-                let first = rec.ring_slots(super::rr::DESCRIPTORS);
+            if let Some(inputs) = &sources && let Some(first) = rec.ring_slots(super::rr::DESCRIPTORS) {
                 given.guides = r.rr.convert(r, list, first, inputs, &color).inspect_err(|why| r.why(why)).ok();
             }
             let converted = given.guides.as_ref().map(Arc::as_ptr);
             let raw_request = rr.filter(|_| crate::settings::raw_running());
             if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
-                let first = rec.ring_slots(super::rr::raw::DESCRIPTORS);
                 let ticket = rec.open.as_mut().unwrap().raw().ticket.clone();
                 given.guides = raw::passes().filter(|_| !rec.compute_queue).and_then(|passes| {
+                    let first = rec.ring_slots(super::rr::raw::DESCRIPTORS)?;
                     let context = super::rr::raw::Context { device: &r.device, views: &r.views, frame: raw::Frame::now(r.ends.all()) };
                     r.rr.raw.convert(passes, &context, list, first, request, &depth, [reactive.as_ref(), transparency.as_ref()], &guides, &ticket)
                         .inspect_err(|why| r.why(why)).ok()
@@ -2138,7 +2164,7 @@ impl Recorder {
             && !self.sets[n].system
         {
             self.sets[n].system = true;
-            let value = self.r.views.card(SYSTEM).ptr;
+            let value = self.heap().card(SYSTEM).ptr;
             self.set(n, param, Kind::Views, value);
         }
         for stage in &plan.stages {
@@ -2321,9 +2347,9 @@ impl Recorder {
     }
 
     /// The slot with the view of an entry, made now if it is a draw's own.
-    unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> u32 {
+    unsafe fn slot_of(&mut self, n: usize, i: usize, entry: u32) -> Option<u32> {
         if let Some(slot) = self.tables[n][i].ready_slot(entry, |place| self.r.views.of(place)) {
-            return slot;
+            return Some(slot);
         }
         let mut decoded = None;
         // SAFETY: the caller's.
@@ -2335,7 +2361,7 @@ impl Recorder {
     /// A ready entry may borrow a different slot by the time its word is
     /// written. Only a table assembled for this draw can reuse the lookup.
     #[inline]
-    unsafe fn slot_after_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> u32 {
+    unsafe fn slot_after_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> Option<u32> {
         // SAFETY: the caller just looked up this entry and its optional view.
         unsafe {
             if self.tables[n][i].run != NONE {
@@ -2347,11 +2373,11 @@ impl Recorder {
     }
 
     /// Use only the cell and optional view from this entry's current lookup.
-    unsafe fn slot_of_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> u32 {
+    unsafe fn slot_of_cell(&mut self, n: usize, i: usize, entry: u32, c: Cell, decoded: Option<DrawBuffer>) -> Option<u32> {
         if c.slot != NONE {
-            return c.slot;
+            return Some(c.slot);
         }
-        let slot = self.ring_slots(1);
+        let slot = self.ring_slots(1)?;
         // SAFETY: the engine's record of this draw.
         unsafe {
             if !decoded.is_some_and(|buffer| self.r.views.draw_buffer(slot, buffer)) {
@@ -2372,23 +2398,23 @@ impl Recorder {
                 cell.va = self.r.views.va(slot);
             }
         }
-        slot
+        Some(slot)
     }
 
     /// The card's address of an entry's bytes (0: it has none).
     #[inline]
-    unsafe fn bytes_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
+    unsafe fn bytes_of(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
         if let Some(slot) = self.tables[n][i].ready_slot(entry, |place| self.r.views.of(place)) {
-            return if slot == NULL { 0 } else { self.r.views.va(slot) };
+            return Some(if slot == NULL { 0 } else { self.r.views.va(slot) });
         }
         // SAFETY: the caller's.
         unsafe {
             let c = self.cell(n, i, entry);
             if c.va == 0 && c.slot == NONE {
-                let slot = self.slot_of(n, i, entry);
-                return self.r.views.va(slot);
+                let slot = self.slot_of(n, i, entry)?;
+                return Some(self.r.views.va(slot));
             }
-            c.va
+            Some(c.va)
         }
     }
 
@@ -2433,14 +2459,21 @@ impl Recorder {
     }
 
     /// `count` slots of the ring in a row.
-    fn ring_slots(&mut self, count: u32) -> u32 {
-        debug_assert!(count <= BLOCK);
+    fn ring_slots(&mut self, count: u32) -> Option<u32> {
+        if count > BLOCK {
+            return why(&self.r, "a descriptor run exceeds one block");
+        }
         if self.ring.1 + count > BLOCK {
-            self.ring = (self.r.views.blocks.take(), 0);
+            self.ring = (self.r.views.block(self.ring_frame)?, 0);
         }
         let slot = Views::ring_slot(self.ring.0, self.ring.1);
         self.ring.1 += count;
-        slot
+        Some(slot)
+    }
+
+    /// A later publication may need a ring slot in this list's heap.
+    fn recorded_slot(&mut self, slot: u32) -> Option<u32> {
+        self.shared().views.file_slot(slot, self.ring_frame, || self.ring_slots(1))
     }
 
     /// Room in the tables' buffer: its place there and where to write.
@@ -2475,25 +2508,39 @@ impl Recorder {
         if run != NONE && numbers.last().is_some_and(|&(_, e)| e >= TITLE - run) {
             return why(r, "a ready table entry exceeds the view heap");
         }
+        let key = WordsKey::new(packed, numbers, halves);
+        let table = &self.tables[n][i];
+        let cached = table.words.iter().rposition(|w| w.key == key);
+        let source = |e: u32| if run == NONE { table.cells[e as usize].slot } else { r.views.of(run + e) };
+        // Wait once, before reading the binding we will use. A ready entry can
+        // change lenders during the wait. A new draw table waits as it is built.
+        let wait_on_build = n == 1 && run == NONE && cached.is_none();
         if n == 1 {
-            for &(_, e) in numbers {
-                // SAFETY: the caller's.
-                let slot = unsafe { self.slot_of(n, i, e) };
-                self.bring(slot);
+            if run != NONE {
+                for &(_, e) in numbers {
+                    self.bring(source(e));
+                }
+            } else if let Some(index) = cached {
+                for &(e, _) in &table.words[index].numbered {
+                    self.bring(source(e));
+                }
             }
         }
-        let special = if run != NONE {
-            !halves.is_empty() || numbers.iter().any(|&(_, e)| run + e < TITLE && r.views.is_short(r.views.of(run + e)))
-        } else {
-            !halves.is_empty() || !numbers.is_empty()
-        };
-        if run != NONE && !special {
+        let current = |slot| r.views.current_file_slot(slot, self.ring_frame);
+        if let Some(index) = cached
+            && table.words[index].numbered.iter().all(|&(e, saved)| current(source(e)) == Some(saved))
+        {
+            return Some(table.words[index].at);
+        }
+        if run != NONE && halves.is_empty() && numbers.iter().all(|&(_, e)| {
+            let slot = source(e);
+            !r.views.is_short(slot) && current(slot) == Some(slot)
+        }) {
             return Some(Views::table(run, packed));
         }
-        let key = WordsKey::new(packed, numbers, halves);
-        if let Some(&(_, at)) = self.tables[n][i].words.iter().find(|w| w.0 == key) {
-            return Some(at);
-        }
+        // The old upload stays in the list. Reuse only its CPU bookkeeping.
+        let mut numbered = cached.map(|index| self.tables[n][i].words.swap_remove(index).numbered).unwrap_or_default();
+        numbered.clear();
         // SAFETY: the caller's.
         unsafe {
             let table = &self.tables[n][i];
@@ -2502,17 +2549,16 @@ impl Recorder {
             let Some(count) = upload_count(declared, table.cells.len(), last) else {
                 return why(r, "a table of views exceeds one upload piece");
             };
-            self.tally.ready_copied += u64::from(run != NONE);
             // Resolve entries before reserving the table. A lookup can itself upload constants.
             let mut short = [0; UNSAID as usize];
             let mut long = if count > UNSAID { std::mem::take(&mut self.word_scratch) } else { Vec::new() };
             let words = table_words(count, &mut short, &mut long);
-            if !special {
+            if numbers.is_empty() && halves.is_empty() {
                 for (entry, to) in words.iter_mut().enumerate() {
                     let e = entry as u32;
                     let mut decoded = None;
                     let c = self.cell_for_slot(n, i, e, |v| decoded = Some(v));
-                    *to = if c.short != 0 { c.short } else { r.views.word(self.slot_after_cell(n, i, e, c, decoded), packed) };
+                    *to = if c.short != 0 { c.short } else { r.views.word(self.slot_after_cell(n, i, e, c, decoded)?, packed) };
                 }
             } else {
                 let (mut numbers, mut halves) = (numbers, halves);
@@ -2522,37 +2568,46 @@ impl Recorder {
                     let c = self.cell_for_slot(n, i, e, |v| decoded = Some(v));
                     let half = take_entry(&mut halves, e);
                     let number = take_entry(&mut numbers, e);
-                    *to = if half {
-                        let twin = self.ring_slots(1);
+                    if number && c.slot < TITLE {
+                        if wait_on_build {
+                            self.bring(c.slot);
+                        }
+                        let copy = self.recorded_slot(c.slot)?;
+                        numbered.push((e, copy));
+                        if copy != c.slot || (!half && c.va.is_multiple_of(256)) {
+                            *to = r.views.slot_word(copy, packed);
+                            continue;
+                        }
+                    }
+                    if half {
+                        let twin = self.ring_slots(1)?;
                         if c.record != 0 && r.views.twin(twin, c.record) {
-                            r.views.slot_word(twin, packed)
-                        } else {
-                            r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded), packed)
+                            *to = r.views.slot_word(twin, packed);
+                            continue;
                         }
-                    } else if number {
-                        let copy = if c.va % 256 != 0 { self.beside(n, i, e) } else { None };
-                        if let Some((va, size)) = copy {
-                            let slot = self.ring_slots(1);
-                            r.views.copied(slot, va, size);
-                            slot
-                        } else {
-                            r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded), packed)
-                        }
+                    } else if number && !c.va.is_multiple_of(256) && let Some((va, size)) = self.beside(n, i, e) {
+                        let slot = self.ring_slots(1)?;
+                        r.views.copied(slot, va, size);
+                        *to = slot;
+                        continue;
+                    }
+                    *to = if number || half {
+                        r.views.slot_word(self.slot_after_cell(n, i, e, c, decoded)?, packed)
                     } else if c.short != 0 {
                         c.short
                     } else {
-                        let slot = self.slot_after_cell(n, i, e, c, decoded);
-                        r.views.word(slot, packed)
+                        r.views.word(self.slot_after_cell(n, i, e, c, decoded)?, packed)
                     };
                 }
             }
             let (at, to) = self.room(u64::from(count.max(1)) * 4, 16);
             std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len());
+            self.tally.ready_copied += u64::from(run != NONE);
             self.tally.table_words += u64::from(count);
             if count > UNSAID && long.capacity() <= TABLE_LIMIT as usize {
                 self.word_scratch = long;
             }
-            self.tables[n][i].words.push((key, at));
+            self.tables[n][i].words.push(UploadedWords { key, numbered, at });
             Some(at)
         }
     }
@@ -2567,7 +2622,7 @@ impl Recorder {
             let mut shifts = 0u32;
             for v in &stage.raw_srvs {
                 let va = match roots.table_at(v.slot) {
-                    Some(i) => self.bytes_of(n, i, v.entry),
+                    Some(i) => self.bytes_of(n, i, v.entry)?,
                     None => 0,
                 };
                 shifts |= ((va % 16 / 4) as u32) << (2 * v.shift_index);
@@ -2589,7 +2644,7 @@ impl Recorder {
             }
             for v in &stage.cbvs {
                 let va = match roots.table_at(v.slot) {
-                    Some(i) => match self.bytes_of(n, i, v.entry) {
+                    Some(i) => match self.bytes_of(n, i, v.entry)? {
                         va if va % 256 == 0 => va,
                         _ => self.beside(n, i, v.entry).map_or(0, |(va, _)| va),
                     },
@@ -2624,9 +2679,9 @@ impl Recorder {
                 stage.root_cbvs.iter().for_each(|v| self.set(n, v.param, Kind::Constants, nothing));
             }
             for run in stage.srvs.iter().chain(&stage.uavs) {
-                let (slot, of_run) = self.run(n, roots, run, &stage.halves);
+                let (slot, of_run) = self.run(n, roots, run, &stage.halves)?;
                 shifts |= of_run;
-                self.set(n, run.param, Kind::Views, r.views.card(slot).ptr);
+                self.set(n, run.param, Kind::Views, self.heap().card(slot).ptr);
             }
             for s in &stage.samplers {
                 // (All of them name the engine's sampler heap itself, by number.)
@@ -2689,9 +2744,9 @@ impl Recorder {
         Some(())
     }
 
-    /// The first of the slots with a run of views: the view's own where it is one, else copies in the ring. And the bits of
+    /// The first of the slots with a run of views: a stable slot where there is one, else copies in the ring. And the bits of
     /// [`Source::RawShifts`] that belong to the raw views among them: their descriptors begin on 16 bytes, the program adds the rest.
-    unsafe fn run(&mut self, n: usize, roots: &Roots, run: &Run, halves: &[(u8, u32)]) -> (u32, u32) {
+    unsafe fn run(&mut self, n: usize, roots: &Roots, run: &Run, halves: &[(u8, u32)]) -> Option<(u32, u32)> {
         let r = self.shared();
         let shift = |v: &super::plan::TableView, slot: u32| if v.shift_index < 16 { r.views.shift(slot) << (2 * v.shift_index) } else { 0 };
         // SAFETY: the caller's.
@@ -2699,20 +2754,20 @@ impl Recorder {
             if let (1, [(0, v)]) = (run.count, &run.views[..])
                 && run.half_mask == 0
             {
-                return match roots.table_at(v.slot) {
+                return Some(match roots.table_at(v.slot) {
                     Some(i) => {
-                        let slot = self.slot_of(n, i, v.entry);
+                        let slot = self.slot_of(n, i, v.entry)?;
                         self.bring(slot);
-                        (slot, shift(v, slot))
+                        (self.recorded_slot(slot)?, shift(v, slot))
                     }
                     None => (NULL, 0),
-                };
+                });
             }
             const SHORT: usize = 64;
             let key = RunKey::new(run, &self.tables[n], roots);
             if let Some(&known) = self.runs.get(run.param, &key) {
                 self.tally.runs_kept += 1;
-                return known;
+                return Some(known);
             }
             let (mut few, mut many);
             let from: &mut [u32] = if run.count as usize <= SHORT {
@@ -2723,17 +2778,21 @@ impl Recorder {
                 &mut many
             };
             let mut shifts = 0;
+            let mut may_stream = false;
             for (idx, (place, v)) in run.views.iter().enumerate() {
                 let Some(i) = roots.table_at(v.slot) else { continue };
-                let mut slot = self.slot_of(n, i, v.entry);
-                self.bring(slot);
+                let source = self.slot_of(n, i, v.entry)?;
+                self.bring(source);
+                let mut slot = self.recorded_slot(source)?;
+                // Only textures can change on the file worker. Keep caching typed and raw buffer runs.
+                may_stream |= source < TITLE && !matches!(v.shape & 0x7f, 10 | 11);
                 let is_half = if idx < 64 {
                     (run.half_mask >> idx) & 1 != 0
                 } else {
                     run.any_half_high && halves.binary_search(&(v.slot, v.entry)).is_ok()
                 };
                 if is_half {
-                    let (twin, record) = (self.ring_slots(1), self.cell(n, i, v.entry).record);
+                    let (twin, record) = (self.ring_slots(1)?, self.cell(n, i, v.entry).record);
                     if record != 0 && r.views.twin(twin, record) {
                         slot = twin;
                     }
@@ -2750,14 +2809,17 @@ impl Recorder {
                 self.tally.runs_again += 1;
                 first
             } else {
-                let first = self.ring_slots(run.count);
+                let first = self.ring_slots(run.count)?;
                 r.views.copy_run(first, from);
                 self.tally.runs += 1;
                 self.copies.insert(from, first);
                 first
             };
-            self.runs.remember(run.param, key, (first, shifts));
-            (first, shifts)
+            // A texture can arrive without changing the table stamp. CopiedRuns still matches by resolved slots.
+            if !may_stream {
+                self.runs.remember(run.param, key, (first, shifts));
+            }
+            Some((first, shifts))
         }
     }
 }

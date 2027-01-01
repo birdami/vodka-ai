@@ -85,6 +85,19 @@ impl Shape {
     pub(crate) fn slices(&self) -> u32 {
         if self.volume() { 1 } else { self.depth.max(1) }
     }
+    /// The view dimension when the title asks for the whole texture.
+    pub(crate) fn view_dimension(&self) -> u32 {
+        let array = self.slices() > 1;
+        match (self.dimension, array, self.samples > 1) {
+            (2, false, _) => 2,
+            (2, true, _) => 3,
+            (4, _, _) => 8,
+            (_, false, false) => 4,
+            (_, true, false) => 5,
+            (_, false, true) => 6,
+            (_, true, true) => 7,
+        }
+    }
     /// The game draws or computes into it.
     pub(crate) fn drawn(&self) -> bool {
         self.flags & (TARGET | DEPTH | UNORDERED) != 0
@@ -255,16 +268,7 @@ impl Tex {
 
     /// The whole texture as a shader view's words, for a view with none of its own.
     fn whole(&self, unordered: bool) -> [u32; 10] {
-        let array = self.title.slices() > 1;
-        let kind = match (self.title.dimension, array, self.title.samples > 1) {
-            (2, false, _) => 2,
-            (2, true, _) => 3,
-            (4, _, _) => 8,
-            (_, false, false) => 4,
-            (_, true, false) => 5,
-            (_, false, true) => 6,
-            (_, true, true) => 7,
-        };
+        let kind = self.title.view_dimension();
         let mut w = [0u32; 10];
         w[1] = kind;
         if unordered {

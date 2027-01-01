@@ -201,7 +201,8 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
     let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("tables"));
     let files = Files::new(device).expect("files");
     let views = Views::new(device, space, textures.clone(), tables, files).expect("views");
-    let first = Views::ring_slot(views.blocks.take(), 0);
+    let (number, heap) = views.acquire().unwrap();
+    let first = Views::ring_slot(views.block(number).unwrap(), 0);
     let size = [643, 361];
     let base = raw::empty_guides(device, size);
     let passes = Passes::new(device).expect("raw PSOs");
@@ -230,8 +231,7 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
         let mut converted = None;
         let flight = dlss::raw::Flight::default();
         gpu.run(|list| {
-            // SAFETY: the heaps and all reserved descriptors live through this fence.
-            unsafe { list.SetDescriptorHeaps(&views.heaps()) };
+            views.bind(list, &heap);
             let ticket = flight.ticket.clone();
             let frame = Frame::now(2);
             let context = raw::Context { device, views: &views, frame };
