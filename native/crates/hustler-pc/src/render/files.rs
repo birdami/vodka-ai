@@ -99,10 +99,6 @@ pub(crate) struct FileTexture {
 }
 
 impl FileTexture {
-    pub(super) fn into_place(self) -> Arc<Made> {
-        self.there
-    }
-
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.there.resource
     }
