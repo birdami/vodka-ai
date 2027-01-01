@@ -17,6 +17,7 @@ type Key = SmallVec<[u64; 10]>;
 const CAPACITY: usize = 4096;
 const MAX_TRIANGLES: usize = 32;
 
+#[derive(Clone, Copy)]
 pub(super) enum Site {
     Title,
     Job,
@@ -273,26 +274,155 @@ impl Stats {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct SizedPrebuild {
+    pub(super) info: Info,
+    pub(super) nvapi_ex: bool,
+}
+
+impl Memo {
+    fn query_fallible(
+        &self,
+        inputs: &Inputs,
+        geometries: &[Geometry],
+        site: Site,
+        healthy: impl Fn() -> bool,
+        driver: impl FnOnce() -> Option<Info>,
+    ) -> Option<Info> {
+        let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+        let stats = &self.stats[site as usize * 2 + usize::from(top)];
+        let direct = || stats.driver_ns.time(driver);
+        let lock = || {
+            stats
+                .lock_ns
+                .time(|| self.cache.lock().unwrap_or_else(|e| e.into_inner()))
+        };
+        let Some(key) = stats
+            .key_ns
+            .time(|| shape(inputs, geometries))
+            .filter(|_| healthy())
+        else {
+            stats.bypasses.add(1);
+            return direct();
+        };
+        stats
+            .key_bytes
+            .add(std::mem::size_of_val(key.as_slice()) as u64);
+        let hit = {
+            let mut guard = lock();
+            let Some(clock) = guard.as_mut() else {
+                drop(guard);
+                stats.bypasses.add(1);
+                return direct();
+            };
+            clock.get(&key)
+        };
+        if let Some(info) = hit {
+            if !stats.validate_hit() {
+                return Some(info);
+            }
+        } else {
+            stats.misses.add(1);
+        }
+
+        let maybe_info = direct();
+        let ok = healthy();
+        let mut guard = lock();
+        let Some(clock) = guard.as_mut() else {
+            return maybe_info;
+        };
+        let Some(info) = maybe_info else {
+            if let Some(previous) = hit.or_else(|| clock.get(&key)) {
+                let stale = guard.take();
+                drop(guard);
+                drop(stale);
+                tracing::error!(
+                    ?previous,
+                    ?key,
+                    "RT extended prebuild failed on previously cached shape, disabling memo on this device"
+                );
+            } else {
+                stats.bypasses.add(1);
+            }
+            return None;
+        };
+        let current = clock.get(&key);
+        if let Some(previous) = hit.into_iter().chain(current).find(|&old| old != info) {
+            let stale = guard.take();
+            drop(guard);
+            drop(stale);
+            tracing::error!(
+                ?previous,
+                ?info,
+                ?key,
+                "RT prebuild sizes disagree, disabling memo on this device"
+            );
+        } else if !ok || info.ResultDataMaxSizeInBytes == 0 {
+            stats.bypasses.add(1);
+        } else if current.is_none() {
+            clock.insert(&key, info);
+        }
+        Some(info)
+    }
+}
+
+fn query_prebuild_with(
+    memo: Option<&Memo>,
+    eligible_nvapi_ex: bool,
+    inputs: &Inputs,
+    geometries: &[Geometry],
+    site: Site,
+    healthy: impl Fn() -> bool,
+    try_nvapi_ex: impl FnOnce() -> Option<Info>,
+    plain_dxr: impl FnOnce() -> Info,
+) -> SizedPrebuild {
+    if eligible_nvapi_ex {
+        let mut ex_inputs = *inputs;
+        ex_inputs.Flags.0 |= super::nvapi::NVAPI_BUILD_FLAG_ALLOW_DATA_ACCESS_EX as i32;
+        let ex_result = match memo {
+            Some(m) => m.query_fallible(&ex_inputs, geometries, site, &healthy, try_nvapi_ex),
+            None => try_nvapi_ex(),
+        };
+        if let Some(info) = ex_result {
+            return SizedPrebuild {
+                info,
+                nvapi_ex: true,
+            };
+        }
+    }
+    let info = match memo {
+        Some(m) => m.query(inputs, geometries, site, healthy, plain_dxr),
+        None => plain_dxr(),
+    };
+    SizedPrebuild {
+        info,
+        nvapi_ex: false,
+    }
+}
+
 pub(super) fn query_prebuild(
     ready: &super::Ready,
     inputs: &Inputs,
     geometries: &[Geometry],
     site: Site,
-) -> Info {
-    let nvapi_ex = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+) -> SizedPrebuild {
+    let eligible_nvapi_ex = inputs.Type
+        == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         && ready.nvapi_triangles(geometries);
-    let direct = || {
+    // SAFETY: the interface belongs to this live Ready.
+    let healthy = || unsafe { ready.device.GetDeviceRemovedReason() }.is_ok();
+    let try_nvapi_ex = || {
         let mut info = Info::default();
-        if nvapi_ex
-            && super::nvapi::prebuild_blas_ex(
-                &ready.device,
-                inputs.Flags.0 as u32,
-                geometries,
-                &mut info,
-            )
-        {
-            return info;
-        }
+        super::nvapi::prebuild_blas_ex(
+            &ready.device,
+            inputs.Flags.0 as u32,
+            geometries,
+            &mut info,
+        )
+        .then_some(info)
+    };
+    let plain_dxr = || {
+        let mut info = Info::default();
         // SAFETY: both callers keep the host_inputs array alive through
         // this synchronous query. The driver reads no GPU addresses.
         unsafe {
@@ -302,16 +432,16 @@ pub(super) fn query_prebuild(
         };
         info
     };
-    let Some(memo) = &ready.prebuild else {
-        return direct();
-    };
-    let mut keyed = *inputs;
-    if nvapi_ex {
-        keyed.Flags.0 |= super::nvapi::NVAPI_BUILD_FLAG_ALLOW_DATA_ACCESS_EX as i32;
-    }
-    // SAFETY: the interface belongs to this live Ready.
-    let healthy = || unsafe { ready.device.GetDeviceRemovedReason() }.is_ok();
-    memo.query(&keyed, geometries, site, healthy, direct)
+    query_prebuild_with(
+        ready.prebuild.as_deref(),
+        eligible_nvapi_ex,
+        inputs,
+        geometries,
+        site,
+        healthy,
+        try_nvapi_ex,
+        plain_dxr,
+    )
 }
 
 #[cfg(test)]
@@ -617,5 +747,84 @@ mod tests {
         }
         assert_eq!(query(2), info(2));
         assert!(memo.cache.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_extended_prebuild_does_not_poison_memo_and_retry_caches_extended_sizes() {
+        for use_memo in [false, true] {
+            let memo = use_memo.then(Memo::new);
+            let gs = [triangle()];
+            let inputs = blas(&gs);
+            let ex_calls = Cell::new(0usize);
+            let dxr_calls = Cell::new(0usize);
+
+            // Title site: extended query fails, plain DXR returns 1024 and nvapi_ex=false.
+            let title = query_prebuild_with(
+                memo.as_ref(),
+                true,
+                &inputs,
+                &gs,
+                Site::Title,
+                || true,
+                || {
+                    ex_calls.set(ex_calls.get() + 1);
+                    None
+                },
+                || {
+                    dxr_calls.set(dxr_calls.get() + 1);
+                    info(1024)
+                },
+            );
+            assert_eq!(title, SizedPrebuild { info: info(1024), nvapi_ex: false });
+
+            // Job site: extended query now succeeds with 2048 and nvapi_ex=true (never poisoned by 1024).
+            let job = query_prebuild_with(
+                memo.as_ref(),
+                true,
+                &inputs,
+                &gs,
+                Site::Job,
+                || true,
+                || {
+                    ex_calls.set(ex_calls.get() + 1);
+                    Some(info(2048))
+                },
+                || {
+                    dxr_calls.set(dxr_calls.get() + 1);
+                    info(1024)
+                },
+            );
+            assert_eq!(job, SizedPrebuild { info: info(2048), nvapi_ex: true });
+            assert_eq!((ex_calls.get(), dxr_calls.get()), (2, 1));
+
+            // Subsequent query hits extended cache (2048) when memo is enabled.
+            let third = query_prebuild_with(
+                memo.as_ref(),
+                true,
+                &inputs,
+                &gs,
+                Site::Title,
+                || true,
+                || {
+                    ex_calls.set(ex_calls.get() + 1);
+                    Some(info(2048))
+                },
+                || {
+                    dxr_calls.set(dxr_calls.get() + 1);
+                    info(1024)
+                },
+            );
+            assert_eq!(third, SizedPrebuild { info: info(2048), nvapi_ex: true });
+            assert_eq!(ex_calls.get(), if use_memo { 2 } else { 3 });
+        }
+    }
+
+    #[test]
+    fn blas_backend_gate_rejects_plain_dxr_when_position_copies_elided() {
+        assert!(super::super::allow_blas_backend(true, false, true, false));
+        assert!(super::super::allow_blas_backend(false, false, true, false));
+        assert!(super::super::allow_blas_backend(false, true, false, false));
+        assert!(super::super::allow_blas_backend(false, true, true, true));
+        assert!(!super::super::allow_blas_backend(false, true, true, false));
     }
 }
