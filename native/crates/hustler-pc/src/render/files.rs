@@ -99,12 +99,13 @@ pub(crate) struct FileTexture {
 }
 
 impl FileTexture {
-    pub(super) fn into_place(self) -> Arc<Made> {
-        self.there
-    }
-
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.there.resource
+    }
+
+    /// Each placement owns one resource. Moving a texture replaces the placement.
+    pub(super) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.there, &other.there) && self.words == other.words
     }
 }
 

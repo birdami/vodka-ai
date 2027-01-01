@@ -379,6 +379,8 @@ impl State {
                 let kind = if half == 2 { SECOND } else { raw_kind };
                 first_half |= half == 1;
                 let (takes, ready) = self.kinds.get(kind).map_or((0, true), |k| (k.takes.load(Relaxed), k.ready.load(Relaxed) <= now));
+                // The first half stands for both: the second cannot be taken before it, so it goes as early as the second would.
+                let takes = if half == 1 { takes.max(self.kinds[SECOND].takes.load(Relaxed)) } else { takes };
                 waits[n] = Waits {
                     takes,
                     ready: ready && !(half == 2 && first_half),
@@ -911,6 +913,16 @@ mod tests {
         // SAFETY: a job of ours.
         assert_eq!(unsafe { ring.state.kind(job.as_ptr() as usize) }, (0, 12));
         assert_eq!(ring.state.name(SECOND), "lighting, second half");
+    }
+
+    #[test]
+    fn the_first_half_of_the_lighting_goes_as_early_as_the_second_would() {
+        let mut ring = Ring::new(0, true);
+        // The first is too short to go ahead of its turn by itself.
+        ring.takes(&[(LIGHTING as usize, 1_000), (SECOND, 9_000), (3, 500)]);
+        ring.queue(&[Some(3), Some(3), Some(LIGHTING), Some(LIGHTING + 1), Some(3)]);
+        let kinds: Vec<_> = (0..5).map(|_| ring.take().0.unwrap()).collect();
+        assert_eq!(kinds, [LIGHTING, LIGHTING + 1, 3, 3, 3]);
     }
 
     #[test]
