@@ -1934,3 +1934,17 @@ mod structures;
 
 #[path = "dlss_tests.rs"]
 mod dlss_tests;
+
+/// The water's split record is kept by a list before the raw reflections note something on the same one.
+#[test]
+fn raw_reflections_join_a_list_that_keeps_something_already() {
+    let held = Arc::new(7);
+    let mut assets = Some(Assets::Shared(Arc::new(held.clone())));
+    raw_of(&mut assets).keep.push(Box::new(held.clone()));
+    assert!(matches!(&assets, Some(Assets::Raw(work, None)) if work.keep.len() == 2));
+    assert_eq!(Arc::strong_count(&held), 3);
+    drop(assets);
+    assert_eq!(Arc::strong_count(&held), 1);
+    let mut fresh = None;
+    assert!(raw_of(&mut fresh).keep.is_empty());
+}

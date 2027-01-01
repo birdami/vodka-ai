@@ -217,21 +217,40 @@ fn programs(job: &Job, keep: Keep) -> Result<BTreeMap<u64, Vec<u8>>> {
     Ok(all)
 }
 
+/// The list of what the game has drawn with, if there is one.
+fn drawn(job: &Job) -> Result<Vec<u8>> {
+    let Some(root) = &job.cache else { return Ok(Vec::new()) };
+    let path = root.join("pipelines/pc").join(required::FILE);
+    match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read.map_err(at(&path)),
+    }
+}
+
 /// Speculative pipeline creation is useful for discovery only. A failed join
 /// is fatal for a known pair or an actual draw with that pixel variant.
 fn requirements(job: &Job) -> Result<candidates::Required> {
-    let history = match &job.cache {
-        None => Vec::new(),
-        Some(root) => {
-            let path = root.join("pipelines/pc").join(required::FILE);
-            match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(at(&path)(e)),
-            }
-        }
-    };
-    candidates::required(PAIRS, &history)
+    candidates::required(PAIRS, &drawn(job)?)
+}
+
+/// Lines for the log about programs that were drawn with and are not in `all`: from another version of the game, or a mod that is gone. The check
+/// of the finished pack wants every other one in it.
+fn not_found(drawn: &[u8], all: &BTreeMap<u64, Vec<u8>>) -> Result<String> {
+    let missing = required::missing(drawn, |hash, _| all.contains_key(&hash))?;
+    Ok(missing.iter().map(|(_, hash)| format!("{hash:016x}: its code is not in the game's files\n")).collect())
+}
+
+#[test]
+fn a_drawn_program_without_code_is_explained_in_the_log() {
+    let mut words = vec![2, 7];
+    words.extend(33u64.to_le_bytes());
+    words.push(1);
+    words.extend(42u64.to_le_bytes());
+    words.push(0);
+    let drawn = [&required::TAG[..], &required::record(&words, 1)].concat();
+    let log = not_found(&drawn, &BTreeMap::from([(33, Vec::new())])).unwrap();
+    assert!(required::explained(&log, desc::Stage::Quad, 42) && !required::explained(&log, desc::Stage::Mesh, 33));
+    assert_eq!(not_found(&[], &BTreeMap::new()).unwrap(), "");
 }
 
 fn pairs(job: &Job, all: &BTreeMap<u64, Vec<u8>>, required: &candidates::Required) -> Pairs {
@@ -272,6 +291,7 @@ fn make(job: &Job) -> Result<()> {
     let all = programs(job, Keep::Hashes)?;
     let required = requirements(job)?;
     let pairs = pairs(job, &all, &required);
+    let not_found = not_found(&drawn(job)?, &all)?;
     println!("  {} programs found.", all.len());
     // The same programs, made in the same way by the same translator, give the same pack.
     let settings = asked_settings(job)?;
@@ -328,7 +348,7 @@ fn make(job: &Job) -> Result<()> {
     put(&job.pack, |new| packmake::join(new, &files).map(|n| count = n))?;
     std::fs::write(job.note(), note).map_err(at(&job.note()))?;
     let log = job.pack.with_extension("pack.log");
-    let _ = append(&log, &text_of(&work.join("log.txt")));
+    let _ = append(&log, &(text_of(&work.join("log.txt")) + &not_found));
     let _ = std::fs::remove_dir_all(&work);
     // (Only if nothing else is in it.)
     let _ = std::fs::remove_dir(&job.work);

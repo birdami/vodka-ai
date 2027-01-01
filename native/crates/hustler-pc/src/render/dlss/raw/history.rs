@@ -218,6 +218,9 @@ impl Flight {
     }
 
     pub fn submitted(&self, queue: usize) {
+        if !self.after.iter().all(|producer| producer.precedes(&self.ticket, queue != 0)) {
+            crate::settings::stand_down_raw("The ray producer has not reached the resolve queue.");
+        }
         self.ticket.submitted(queue);
         if self.opaque.is_empty() && self.picture.is_none() {
             return;

@@ -221,6 +221,14 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        // Punctuation keys from the bindings file's named keys and raw virtual keys, as the player's keyboard prints them ([`use_printed_signs`]).
+        0xBA..=0xC0 | 0xDB..=0xDF | 0xE2 => {
+            let printed = PRINTED_SIGNS.get().and_then(|signs| {
+                let index = SIGN_KEYS.iter().position(|&key| key == virtual_key)?;
+                signs[index].as_deref()
+            });
+            return printed.or_else(|| us_sign(virtual_key));
+        }
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -233,6 +241,56 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+/// The keys that have another sign from keyboard to keyboard, and letters on some: 0xBA is the semicolon on a US one and Ü on a German one.
+const SIGN_KEYS: [u8; 13] = [0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE, 0xDF, 0xE2];
+
+/// What a US keyboard prints on one of them.
+fn us_sign(virtual_key: u8) -> Option<&'static str> {
+    Some(match virtual_key {
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC | 0xE2 => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        _ => return None,
+    })
+}
+
+/// What the player's keyboard prints on each of [`SIGN_KEYS`]. Unset: the US signs.
+static PRINTED_SIGNS: OnceLock<[Option<String>; SIGN_KEYS.len()]> = OnceLock::new();
+
+/// Has the prompts name punctuation keys as the player's keyboard prints them. `character` is what Windows says of a virtual key
+/// (`MapVirtualKeyW` to a character). Called before the hook is placed; `false` when given already.
+pub fn use_printed_signs(character: impl Fn(u8) -> u32) -> bool {
+    PRINTED_SIGNS
+        .set(SIGN_KEYS.map(|key| printed_sign(character(key)).map(String::from)))
+        .is_ok()
+}
+
+/// The sign in Windows' answer: 0 is none, and the highest bit says that the key waits for the next one (´ and ^ on many keyboards).
+fn printed_sign(answer: u32) -> Option<char> {
+    let sign = char::from_u32(answer & 0xFFFF).filter(|c| !c.is_control() && !c.is_whitespace())?;
+    let mut large = sign.to_uppercase();
+    Some(large.next().filter(|_| large.next().is_none()).unwrap_or(sign))
+}
+
+/// How high a capital letter stands, in ems. A sign keeps its size and its place beside one: a full stop drawn as large as its key allows is a block,
+/// and a comma in the middle of its key an apostrophe.
+const CAPITAL_EMS: f64 = 0.7;
+
+fn is_sign(keys: &[&str]) -> bool {
+    let [key] = keys else { return false };
+    let mut all = key.chars();
+    let sign = |c: char| !c.is_alphanumeric() && (c.is_ascii() || matches!(c, '\u{A1}'..='\u{BF}' | '\u{2C6}'..='\u{2DD}'));
+    all.next().is_some_and(sign) && all.next().is_none()
 }
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
@@ -498,7 +556,10 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
             })
     };
     let widths: Vec<(f64, f64)> = placed.iter().map(|row| extent(row, 0)).collect();
-    let heights: Vec<(f64, f64)> = placed.iter().map(|row| extent(row, 1)).collect();
+    let mut heights: Vec<(f64, f64)> = placed.iter().map(|row| extent(row, 1)).collect();
+    if is_sign(keys) {
+        heights.iter_mut().for_each(|(high, low)| (*high, *low) = (high.min(-CAPITAL_EMS), low.max(0.0)));
+    }
     let widest = widths
         .iter()
         .map(|(low, high)| high - low)
@@ -1639,6 +1700,52 @@ mod tests {
         assert_eq!(key_label(b'Q'), Some("Q"));
         assert_eq!(key_label(0x70), Some("F1"));
         assert_eq!(key_label(0xFF), None);
+    }
+
+    #[test]
+    fn punctuation_keys_show_their_own_labels_not_the_pad_buttons() {
+        use super::labels_for;
+
+        let bound = vec![
+            (PadControl::Y, vec![0xBE]),
+            (PadControl::B, vec![0xBF]),
+        ];
+        assert_eq!(key_label(0xBE), Some("."));
+        assert_eq!(key_label(0xBF), Some("/"));
+        assert_eq!(
+            labels_for(Some(&bound), &[PadControl::Y, PadControl::B]),
+            Some(vec![".", "/"])
+        );
+        for (virtual_key, label) in [
+            (0xBA, ";"),
+            (0xBB, "="),
+            (0xBC, ","),
+            (0xBD, "-"),
+            (0xC0, "`"),
+            (0xDB, "["),
+            (0xDC, "\\"),
+            (0xDD, "]"),
+            (0xDE, "'"),
+        ] {
+            assert_eq!(key_label(virtual_key), Some(label));
+        }
+    }
+
+    #[test]
+    fn a_sign_is_named_as_the_players_keyboard_prints_it() {
+        use super::{SIGN_KEYS, is_sign, printed_sign, us_sign};
+
+        // German: a letter of its own, a sign that waits for the next key, and one that stays.
+        assert_eq!(printed_sign(0xFC), Some('\u{DC}'));
+        assert_eq!(printed_sign(0x8000_005E), Some('^'));
+        assert_eq!(printed_sign(u32::from(b'-')), Some('-'));
+        // (Two letters when it is large: it stays small.)
+        assert_eq!(printed_sign(0xDF), Some('\u{DF}'));
+        assert_eq!((printed_sign(0), printed_sign(0x20), printed_sign(0x1B)), (None, None, None));
+        // Every key of the list has a name on a US keyboard, but the one that has none there.
+        assert!(SIGN_KEYS.iter().all(|&key| us_sign(key).is_some() == (key != 0xDF) && key_label(key) == us_sign(key)));
+        assert!(is_sign(&["."]) && is_sign(&["\u{B4}"]));
+        assert!(!is_sign(&["Q"]) && !is_sign(&["\u{DC}"]) && !is_sign(&["\u{2190}"]) && !is_sign(&["Num2"]) && !is_sign(&[".", "/"]));
     }
 
     #[test]

@@ -288,6 +288,16 @@ fn named(at: u64, w: &Words) -> Name {
     Name { object: at as usize, turn: (w[3] >> 16) as u16 }
 }
 
+/// The description and address of a placed shader view of a texture in memory the title placed itself.
+pub(crate) fn placed_texture(shapes: &Shapes, w: &Words) -> Option<([u32; 14], u64)> {
+    if w[0] != TAG || w[1] & 7 != PLACED_SHADER || w[1] & DESCRIBED == 0 || w[1] >> 4 & 15 == BUFFER {
+        return None;
+    }
+    let resource = *shapes.at((w[3] >> 16) as usize)?;
+    let at = unfold(u64::from(w[2]) | u64::from(w[3] & 0xffff) << 32);
+    Some((resource, at))
+}
+
 /// What one of our records says.
 pub(crate) fn read(shapes: &Shapes, w: &Words) -> Option<Says> {
     if w[0] != TAG {

@@ -351,7 +351,11 @@ pub(super) fn looks() -> bool {
 /// AMD numbers cache files by concurrent process. Let the compiler open
 /// the primary cache before the game creates its own D3D12 device.
 pub(crate) fn before_the_card(places: &Places) {
-    if !looks() || folder(places).is_none() {
+    if !looks() {
+        return;
+    }
+    let Some(dir) = folder(places) else { return };
+    if super::start::reset_cache_once(&dir).is_err() {
         return;
     }
     let Some((head, card, rx_9000)) = card::amd_before_device() else { return };
@@ -360,6 +364,11 @@ pub(crate) fn before_the_card(places: &Places) {
 }
 
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
+    if let Some(dir) = folder(places)
+        && super::start::reset_cache_once(&dir).is_err()
+    {
+        return;
+    }
     // SAFETY: querying the live device. A changed adapter must get its own preparation.
     if PREPARED.get() == Some(&unsafe { device.GetAdapterLuid() }) {
         return;
@@ -437,6 +446,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
     };
     let mut other = Command::new(&program);
     other.env(COMPILES, "1");
+    other.env_remove("LARP_PC_RENDER_RESET_CACHE");
     other.env("LARP_SHADOW_SMOOTHING", if shadows { "on" } else { "off" });
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);

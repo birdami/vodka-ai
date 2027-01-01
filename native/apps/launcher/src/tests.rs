@@ -1798,6 +1798,7 @@ fn the_launcher_keeps_the_players_settings_and_no_switch_of_a_renderer() {
         "LARP_MODS_DIR_ONLY",
         "LARP_PC_JOB_HALVES",
         "larp_pc_job_look",
+        "LARP_PC_RENDER_RESET_CACHE",
     ] {
         assert!(is_launchers(kept.as_ref()), "{kept}");
     }

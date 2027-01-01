@@ -254,6 +254,7 @@ pub(super) struct Advisor {
     live: Option<Reading>,
     features: Features,
     dismissed: Option<Limit>,
+    cache_dismissed: bool,
     hidden: bool,
 }
 
@@ -342,6 +343,40 @@ impl Advisor {
             Mode::Auto if view.warning.is_some() => self.dismissed = view.warning,
             _ => {}
         }
+    }
+
+    pub(super) fn press_alert(&mut self, view: View, has_cache_warning: bool) -> bool {
+        if has_cache_warning && !self.cache_dismissed {
+            self.cache_dismissed = true;
+            return true;
+        }
+        self.press(view);
+        false
+    }
+
+    pub(super) fn cache_dismissed(&self) -> bool {
+        self.cache_dismissed
+    }
+
+    pub(super) fn cache_takes_key(&self, has_cache_warning: bool, overridden: bool) -> bool {
+        !overridden && has_cache_warning && !self.cache_dismissed
+    }
+
+    pub(super) fn cache_notice(&self, suspects: Option<&[String]>, overridden: bool) -> Option<Notice> {
+        let suspects = suspects.filter(|_| !self.cache_dismissed)?;
+        let detail = if suspects.is_empty() {
+            "Sampler mismatch disabled disk shader caching. Disable overlays or launch once with LARP_PC_RENDER_RESET_CACHE=1.".into()
+        } else {
+            format!(
+                "Sampler mismatch disabled disk shader caching. Suspected overlays: {}. Disable them or launch once with LARP_PC_RENDER_RESET_CACHE=1.",
+                suspects.join(", ")
+            )
+        };
+        let mut keys = Vec::new();
+        if !overridden {
+            keys.push(KeyHint { keys: vec!["F11".into()], action: "Dismiss".into() });
+        }
+        Some(Notice::Warning { headline: "Shader cache disabled".into(), detail, keys })
     }
 
     pub(super) fn view(&self, mode: Mode, menu_key: u8, overridden: bool) -> View {
@@ -715,6 +750,43 @@ mod tests {
         assert!(matches!(v.notice(false), Some(Notice::Warning { headline, .. }) if headline.ends_with("1.4 GB left")));
         assert_eq!(v.menu_limiter().unwrap().figure.as_deref(), Some("GPU 55% busy"));
         assert!(v.limiter(false).is_none());
+    }
+
+    #[test]
+    fn cache_warning_is_one_shot_f11_dismissible_and_names_suspects() {
+        let mut a = Advisor::default();
+        let suspects = vec!["RTSSHooks64.dll".to_owned(), "DiscordHook64.dll".to_owned()];
+        assert!(a.cache_notice(None, false).is_none());
+        assert!(!a.cache_takes_key(false, false));
+
+        assert!(a.cache_takes_key(true, false));
+        let shown = a.cache_notice(Some(&suspects), false).unwrap();
+        assert!(matches!(&shown, Notice::Warning { headline, detail, keys }
+            if headline == "Shader cache disabled"
+                && detail.contains("RTSSHooks64.dll, DiscordHook64.dll")
+                && detail.contains("LARP_PC_RENDER_RESET_CACHE=1")
+                && keys.len() == 1
+                && keys[0].keys == ["F11"]
+                && keys[0].action == "Dismiss"));
+
+        let no_key = a.cache_notice(Some(&[]), true).unwrap();
+        assert!(!a.cache_takes_key(true, true));
+        assert!(matches!(&no_key, Notice::Warning { detail, keys, .. }
+            if !detail.contains("Suspected overlays:") && keys.is_empty()));
+
+        // First F11 dismisses only the cache warning, not an underlying advisor warning.
+        a.limit = Some(Limit::Video);
+        a.tracks[0].active = true;
+        let view = a.view(Mode::Auto, 0x79, false);
+        assert!(a.press_alert(view, true));
+        assert!(a.cache_dismissed());
+        assert!(!a.cache_takes_key(true, false));
+        assert!(a.cache_notice(Some(&suspects), false).is_none());
+        assert!(a.view(Mode::Auto, 0x79, false).notice(false).is_some());
+
+        // Subsequent F11 goes to the normal advisor warning.
+        assert!(!a.press_alert(view, true));
+        assert!(a.view(Mode::Auto, 0x79, false).notice(false).is_none());
     }
 
     #[test]

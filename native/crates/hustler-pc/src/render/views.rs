@@ -87,15 +87,46 @@ pub(crate) const WORDS: u64 = (2 * 4 * TITLE as u64).next_multiple_of(65536);
 /// What the shift list says of a slot that shows a structure for rays (the translator's `SHIFT_STRUCTURE`). The programs that pick one by the
 /// number of its slot trace no rays through any other: to a card another view is an address of a structure like any, and it may never come back.
 const TRACED: u32 = 0x80;
-/// Shadow flags for each visible heap (one byte per slot) so unchanged
-/// `shifts`/`strides` entries skip write-combined PCIe BAR writes.
-const SHIFT_BITS: u8 = 0x0f;
-const TRACED_BIT: u8 = 0x10;
-const SHIFT_OTHER: u8 = 0x20;
-const SHIFT_STATE: u8 = SHIFT_BITS | TRACED_BIT | SHIFT_OTHER;
-const STRIDE_BIT: u8 = 0x80;
+// VODKA Continued, 2026-12-31. Keep the short address or the mapped view state in one word.
+/// Shadow flags for slots without a short address. A short address always has zero shift and stride.
+// Put the dword shift in bits 28 and 29, where packed tables need it.
+const SHIFT_BITS: u32 = 0x0f << 26;
+const TRACED_BIT: u32 = 1 << 30;
+const SHIFT_OTHER: u32 = 1 << 25;
+const SHIFT_STATE: u32 = SHIFT_BITS | TRACED_BIT | SHIFT_OTHER;
+// The upper byte is also the per-heap shadow. The low bits keep the exact byte
+// shift for the next heap, including unaligned views and TRACED.
+const SHADOW_AT: u32 = 24;
+const STRIDE_BIT: u32 = 1 << SHADOW_AT;
 /// A word with this bit names bytes: the rest is a short address divided by 16.
 pub(crate) const BYTES: u32 = 1 << 31;
+
+#[inline]
+fn mapped_state(details: u32) -> u32 {
+    if details & BYTES == 0 { details } else { 0 }
+}
+
+#[inline]
+fn shift_state(shift: u32) -> u32 {
+    if shift == TRACED {
+        TRACED_BIT
+    } else if shift < 16 {
+        shift << 26
+    } else {
+        SHIFT_OTHER
+    }
+}
+
+#[inline]
+fn table_word(slot: u32, details: u32, packed: bool) -> u32 {
+    if details & BYTES != 0 {
+        details
+    } else if packed {
+        slot | (details & (3 << 28))
+    } else {
+        slot
+    }
+}
 
 /// The word that names constants or raw bytes at a short address.
 #[inline]
@@ -361,6 +392,12 @@ enum Keep {
     Pending(u32),
 }
 
+/// Retired views only keep the resource alive. Their words and plane are no longer read.
+enum Retired {
+    Ours(Arc<Tex>),
+    File { _place: Arc<super::files_card::Made> },
+}
+
 /// How a slot shows a texture of ours: the view's words as the card takes them, and which plane they are of.
 #[derive(Clone, Copy)]
 struct How {
@@ -526,10 +563,8 @@ pub(crate) struct Views {
     texels: [u128; 2],
     /// The draws' tables (t252), the persistent records' words first.
     pub(crate) tables: Arc<Mapped>,
-    /// Exact byte shifts for the recorder and for the next visible heap.
-    shift_of: Box<[AtomicU32]>,
-    /// The word that stands for the slot's constants by a short address (0: there is none).
-    short_of: Box<[AtomicU32]>,
+    /// Either a full short word with BYTES set or the mapped view state.
+    details: Box<[AtomicU32]>,
     /// The card's address of the first byte of a slot's buffer view or constants (0: it shows none).
     va_of: Box<[AtomicU64]>,
     /// The last packed table word. It uniquely determines the plain word.
@@ -554,7 +589,7 @@ pub(crate) struct Views {
     kept: Box<[AtomicU64]>,
     keeps: Box<[Shard<Map<u32, Keep>>]>,
     /// What was written over, until no list reads it.
-    old: Mutex<VecDeque<(u64, Keep)>>,
+    old: Mutex<VecDeque<(u64, Retired)>>,
     frame: AtomicU64,
     /// [`Views::let_go_of`].
     went: AtomicU64,
@@ -597,8 +632,7 @@ impl Views {
             samplers: Heap::new(device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLER_SLOTS, true)?,
             texels: texels(device),
             tables,
-            shift_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
-            short_of: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
+            details: (0..SLOTS).map(|_| AtomicU32::new(0)).collect(),
             va_of: (0..SLOTS).map(|_| AtomicU64::new(0)).collect(),
             told: (0..TITLE).map(|_| AtomicU32::new(0)).collect(),
             places: Places::new(TITLE),
@@ -670,15 +704,20 @@ impl Views {
 
     /// Keeps something until no list reads it.
     fn past(&self, k: Keep) {
-        if matches!(k, Keep::Pending(_)) {
-            return;
-        }
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), k));
+        let owner = match k {
+            Keep::Ours(t, _) => Retired::Ours(t),
+            Keep::File(t) => Retired::File { _place: t.into_place() },
+            Keep::Pending(_) => return,
+        };
+        self.old.lock().unwrap_or_else(|e| e.into_inner()).push_back((self.frame.load(Relaxed), owner));
     }
 
     /// RR binds only draw-local views.
     pub(crate) fn card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         self.ring(slot).card(slot)
+    }
+    pub(super) unsafe fn clear(&self, list: &ID3D12GraphicsCommandList7, slot: u32, resource: &ID3D12Resource) {
+        unsafe { list.ClearUnorderedAccessViewFloat(self.card(slot), self.plain.at(slot), resource, &[0.0; 4], &[]) };
     }
     #[inline]
     pub(crate) fn sampler_card(&self, slot: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -768,14 +807,14 @@ impl Views {
     /// The address and shift the recorder uses for this slot, alongside the descriptor written by `write`.
     fn says(&self, slot: u32, va: u64, short: u32, shift: u32) {
         let at = slot as usize;
+        debug_assert!(short == 0 || (short & BYTES != 0 && short & (3 << 28) == 0 && shift == 0));
         if self.va_of[at].load(Relaxed) != va {
             self.va_of[at].store(va, Relaxed);
         }
-        if self.short_of[at].load(Relaxed) != short {
-            self.short_of[at].store(short, Relaxed);
-        }
-        if self.shift_of[at].load(Relaxed) != shift {
-            self.shift_of[at].store(shift, Release);
+        debug_assert!(shift < STRIDE_BIT);
+        let next = short | shift_state(shift) | shift;
+        if self.details[at].load(Relaxed) != next {
+            self.details[at].store(next, Release);
         }
         if slot < TITLE {
             self.tell(slot);
@@ -809,14 +848,14 @@ impl Views {
     /// How many dwords behind a multiple of 16 bytes the bytes of a slot's raw view begin.
     #[inline]
     pub(crate) fn shift(&self, slot: u32) -> u32 {
-        // (What is said of a structure is no shift.)
-        let state = self.shift_of[slot as usize].load(Acquire);
-        if state < 16 { state / 4 } else { 0 }
+        // A short address is below space::SHORT and stored in 16-byte units. Its shift bits are always zero.
+        const { assert!(super::space::SHORT <= 1 << 32) };
+        (self.details[slot as usize].load(Acquire) >> 28) & 3
     }
 
     /// The slot shows a structure for rays.
     fn traced(&self, slot: u32) -> bool {
-        self.shift_of[slot as usize].load(Acquire) == TRACED
+        mapped_state(self.details[slot as usize].load(Acquire)) & TRACED_BIT != 0
     }
 
     /// The word that names the slot itself; `packed`: the program takes a raw view's shift from it.
@@ -827,15 +866,12 @@ impl Views {
     /// The word a table has for the slot: a short address where its constants have one.
     #[inline]
     pub(crate) fn word(&self, slot: u32, packed: bool) -> u32 {
-        match self.short_of[slot as usize].load(Relaxed) {
-            0 => self.slot_word(slot, packed),
-            short => short,
-        }
+        table_word(slot, self.details[slot as usize].load(Acquire), packed)
     }
     /// Whether the slot's constants are named by a short address in tables.
     #[inline]
     pub(crate) fn is_short(&self, slot: u32) -> bool {
-        self.short_of[slot as usize].load(Relaxed) != 0
+        self.details[slot as usize].load(Acquire) & BYTES != 0
     }
     /// The card's address of the first byte the title's view shows (0: it is no view of bytes).
     #[inline]
@@ -1134,6 +1170,27 @@ impl Views {
         unsafe { self.record(place, record) };
     }
 
+    /// The engine wrote its persistent record `place`, at `record`, through its view function. A placed texture view has no resource
+    /// object, so no `made` or `written` tells the books that the memory it covers may have been written again. A newly published view over
+    /// a handle that was read before has the memory read again once.
+    ///
+    /// # Safety
+    /// As [`Self::read`].
+    pub(crate) unsafe fn published(&self, place: u32, record: u64) {
+        // SAFETY: the caller's.
+        let words = unsafe { get::<Words>(record as usize) };
+        if place < TITLE
+            && let Some((resource, address)) = records::placed_texture(&self.shapes, &words)
+        {
+            let address = self.space.title_address(address);
+            if address != 0 && !files::is_handle(address) {
+                self.files.refresh_plain(address, &resource);
+            }
+        }
+        // SAFETY: the caller's.
+        unsafe { self.record(place, record) };
+    }
+
     /// The engine wrote its persistent record `place`, at `record`.
     ///
     /// # Safety
@@ -1209,7 +1266,7 @@ impl Views {
         }
         let gone: VecDeque<_> = {
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
-            let (gone, others) = old.drain(..).partition(|(_, k)| is(k));
+            let (gone, others) = old.drain(..).partition(|(_, k)| matches!(k, Retired::Ours(t) if these.contains(&t.id)));
             *old = others;
             gone
         };
@@ -1945,7 +2002,7 @@ impl Views {
         {
             let mut old = self.old.lock().unwrap_or_else(|e| e.into_inner());
             while old.front().is_some_and(|(since, _)| since + FRAMES <= now) {
-                done.extend(old.pop_front());
+                done.extend(old.pop_front().map(|(_, owner)| owner));
             }
         }
         // (Released outside the lock: the last holder of a texture frees it.)
@@ -2190,6 +2247,32 @@ fn whole_buffer(bytes: u64, unordered: bool) -> [u32; 10] {
 mod tests {
     use super::*;
     use crate::render::testgpu::Gpu;
+
+    #[test]
+    fn retired_views_keep_only_the_owner_and_age() {
+        assert!(size_of::<(u64, Retired)>() < size_of::<(u64, Keep)>());
+    }
+
+    #[test]
+    fn short_words_and_view_flags_share_one_slot() {
+        let slot = SLOTS - 1;
+        for short in [short_word(0), short_word(48), short_word(super::super::space::SHORT - 16), BYTES | STRIDE_BIT | SHIFT_OTHER] {
+            assert_eq!((short >> 28) & 3, 0);
+            assert_eq!(mapped_state(short), 0);
+            assert_eq!(table_word(slot, short, true), short);
+            assert_eq!(table_word(slot, short, false), short);
+        }
+        for shift in 0..16 {
+            let details = shift_state(shift) | STRIDE_BIT;
+            assert_eq!(mapped_state(details) & SHIFT_STATE, shift << 26);
+            assert_eq!(table_word(slot, details, true), slot | ((shift / 4) << 28));
+            assert_eq!(table_word(slot, details, false), slot);
+        }
+        assert_eq!(shift_state(TRACED), TRACED_BIT);
+        assert_eq!(shift_state(16), SHIFT_OTHER);
+        assert_eq!(table_word(slot, TRACED_BIT | STRIDE_BIT, true), slot);
+        assert_eq!(table_word(slot, SHIFT_OTHER, true), slot);
+    }
 
     #[test]
     fn persistent_table_updates_keep_the_two_words_together() {
@@ -3042,6 +3125,127 @@ mod tests {
         assert!(v.is_kept(slot) && v.shown(slot).is_some());
         v.turn(slot, None);
         assert!(!v.is_kept(slot) && v.shown(slot).is_none());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A newly published persistent placed texture view over memory that already has a handle shows the memory's new picture once it is
+    /// read, without waiting for `look_over` to notice the write. Repeating an unchanged view keeps the texture that is already there.
+    #[test]
+    fn a_new_placed_view_over_rewritten_memory_reads_it_again() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        use crate::render::files_tiles::{self as tiles, tests as painted};
+        const READS: &str = "Texture2D<float4> of : register(t0); RWByteAddressBuffer o : register(u0);
+            [RootSignature(\"DescriptorTable(SRV(t0)), UAV(u0)\")] [numthreads(4, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+                uint4 c = uint4(of.Load(int3(i, 3, 0)) * 255.0 + 0.5); o.Store(4 * i, c.x | c.y << 8 | c.z << 16 | c.w << 24); }";
+        let Some(gpu) = Gpu::get() else { return };
+        // Compile beside the process: `pipelines::tests::compiled` sets its manifest dir, which is a path of another system under cross-builds.
+        let dir = std::env::temp_dir().join(format!("hustler_placed_view_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp folder");
+        let hlsl = dir.join("read.hlsl");
+        let dxil = dir.join("read.dxil");
+        std::fs::write(&hlsl, READS).expect("write shader source");
+        let dxc = std::env::var_os("DXC").or_else(|| option_env!("DXC").map(Into::into)).unwrap_or_else(|| "dxc".into());
+        let run = std::process::Command::new(&dxc)
+            .current_dir(&dir)
+            .args(["-T", "cs_6_6", "-E", "main", "-Fo"])
+            .arg(&dxil)
+            .arg(&hlsl)
+            .output()
+            .expect("start dxc");
+        assert!(run.status.success(), "dxc failed: {}", String::from_utf8_lossy(&run.stderr));
+        let code = std::fs::read(&dxil).expect("read shader binary");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let files = Files::new(&gpu.device).expect("the books");
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, files.clone()).expect("views");
+        let shape = painted::described(3, 256, 256, 1, 9, 28);
+        let layout = tiles::layout(&shape).expect("a layout");
+        let (a, rows_a) = painted::painted(&layout, 3);
+        let (b, rows_b) = painted::painted(&layout, 4);
+        let row = |rows: &std::collections::BTreeMap<(u32, u32), Vec<u8>>| rows[&(0, 0)][3 * 4 * 256..][..16].to_vec();
+        let mut memory = a.clone();
+        let at = memory.as_ptr() as u64;
+        let records = vec![0u64; 4 * 128];
+        let heap = records.as_ptr() as u64;
+        let device = Writer::new(v.clone(), (&raw const heap) as usize);
+        let record = |slot: u32| heap + 32 * u64::from(slot);
+        let publish = |slot: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[5]) = (28, 4, 0x1688, 0, u32::MAX);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            device.placed(record(slot), false, &shape, &desc);
+            // SAFETY: a record in memory of this test's.
+            unsafe { v.published(slot, record(slot)) };
+        };
+        let out = 20u64 << 30;
+        space.hold(out, 4096).expect("held");
+        let signature: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &code) }.expect("a signature");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // SAFETY: a program of ours with its own signature.
+        let state: ID3D12PipelineState = unsafe { gpu.device.CreateComputePipelineState(&desc) }.expect("a pipeline");
+        let reads = |slot: u32| -> Vec<u8> {
+            // What arrived shows from the next frame's heap on.
+            v.frame();
+            let (_, heap) = v.acquire().expect("the frame's heap");
+            // SAFETY: heaps, views and memory that live until the list has run.
+            gpu.run(|l| unsafe {
+                v.bind(l, &heap);
+                l.SetComputeRootSignature(&signature);
+                l.SetPipelineState(&state);
+                l.SetComputeRootDescriptorTable(0, heap.card(slot));
+                l.SetComputeRootUnorderedAccessView(1, space.va(out));
+                l.Dispatch(1, 1, 1);
+            });
+            let (buffer, at) = space.place(out).expect("memory");
+            gpu.read_buffer(buffer, at, 16)
+        };
+        let shown_tex = |slot: u32| {
+            v.keeps[slot as usize % SHARDS].0.lock().unwrap().get(&slot).and_then(|k| match k {
+                Keep::File(t) => Some(t.resource() as *const ID3D12Resource as usize),
+                _ => None,
+            })
+        };
+
+        publish(100);
+        assert!(v.is_coming(100));
+        files.settle();
+        assert!(!v.is_coming(100));
+        assert_eq!(reads(100), row(&rows_a), "the first view shows picture A");
+
+        // The memory is written again and a new persistent view over it has the same description: it shows B, and the first slot follows.
+        files.frame();
+        memory.copy_from_slice(&b);
+        publish(101);
+        assert!(v.is_coming(101), "the new view must wait for the memory to be read again");
+        files.settle();
+        assert!(!v.is_coming(101) && !v.is_coming(100));
+        assert_eq!(reads(101), row(&rows_b), "the new view shows picture B, not A");
+        assert_eq!(reads(100), row(&rows_b), "the older slot showing the handle shows B too");
+
+        // In a later frame, the same place written anew with the same view after a write does the same.
+        files.frame();
+        memory.copy_from_slice(&a);
+        publish(100);
+        assert!(v.is_coming(100), "a rewritten persistent view must wait for the memory to be read again");
+        files.settle();
+        assert!(!v.is_coming(100) && !v.is_coming(101));
+        assert_eq!(reads(100), row(&rows_a), "rewritten slot shows picture A");
+        assert_eq!(reads(101), row(&rows_a), "slot 101 shows picture A too");
+
+        // The same words with unchanged memory again in that frame do not make another texture.
+        let before = shown_tex(101);
+        publish(101);
+        files.settle();
+        assert!(!v.is_coming(101));
+        assert_eq!(reads(101), row(&rows_a));
+        assert_eq!(shown_tex(101), before, "unchanged memory keeps its texture");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

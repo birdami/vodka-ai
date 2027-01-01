@@ -25,14 +25,8 @@ impl Visible {
     }
 
     fn metadata(&self, slot: u32, shift: u32, stride: u32) {
-        let prev = self.shadow[slot as usize].load(Relaxed);
-        let new_shift = if shift == TRACED {
-            TRACED_BIT
-        } else if shift < 16 {
-            shift as u8
-        } else {
-            SHIFT_OTHER
-        };
+        let prev = u32::from(self.shadow[slot as usize].load(Relaxed)) << SHADOW_AT;
+        let new_shift = shift_state(shift);
         let new_state = new_shift | if stride != 0 { STRIDE_BIT } else { 0 };
         if new_shift == SHIFT_OTHER || prev & SHIFT_STATE != new_shift {
             self.shifts.put(slot, shift);
@@ -41,7 +35,7 @@ impl Visible {
             self.strides.put(slot, stride);
         }
         if prev != new_state {
-            self.shadow[slot as usize].store(new_state, Relaxed);
+            self.shadow[slot as usize].store((new_state >> SHADOW_AT) as u8, Relaxed);
         }
     }
 }
@@ -104,7 +98,7 @@ impl Views {
                         self.copy_to(&visible.heap, start, start, count);
                     }
                     for slot in start..start + count {
-                        let shift = self.shift_of[slot as usize].load(Relaxed);
+                        let shift = mapped_state(self.details[slot as usize].load(Relaxed)) & (STRIDE_BIT - 1);
                         visible.metadata(slot, shift, strides[slot as usize]);
                         changed &= changed - 1;
                     }

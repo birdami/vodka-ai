@@ -87,7 +87,10 @@ impl Evidence {
             || (text.starts_with("thread '") && (text.contains("overflowed its stack") || text.contains("panicked at ")));
         let crash = unhandled || text.starts_with("larp: first-chance exception ");
         let stacks = text.starts_with("larp: stacks of ");
-        let wait = text.contains(" larp_gpu::stall: stall: ") || text.contains(": pipelines: no progress for ");
+        let wait = text.contains(" larp_gpu::stall: stall: ")
+            || text.contains(": pipelines: no progress for ")
+            || text.contains("PC renderer: pipelines are not kept")
+            || text.contains("cached sampler probe:");
         if (crash || stacks || wait) && attempt != self.attempt {
             *self = Self { attempt, ..Self::default() };
         }
@@ -179,6 +182,16 @@ mod tests {
         let waits = report.strip_prefix("\nFailure details (attempt #1)\n").unwrap();
         assert!(waits.len() <= 3072);
         assert_eq!(waits, expected);
+    }
+
+    #[test]
+    fn sampler_probe_mismatch_is_captured_in_failure_details() {
+        let mut kept = Evidence::default();
+        let line = r#"2026-12-30T14:00:00Z  WARN hustler_pc::render::start: PC renderer: pipelines are not kept why="cached sampler probe: 14 of 27 reads differ, first at s0 (expected 0.5, got 0.75)""#;
+        kept.record(1, line);
+        let text = shown(&kept);
+        assert!(text.contains("PC renderer: pipelines are not kept"), "{text}");
+        assert!(text.contains(r#"why="cached sampler probe: 14 of 27 reads differ"#), "{text}");
     }
 
     #[test]

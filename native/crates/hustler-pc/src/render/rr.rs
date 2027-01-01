@@ -243,14 +243,37 @@ impl State {
         sources: &Sources,
         color: &Tex,
     ) -> Result<Arc<Guides>, String> {
-        let pipeline = self.pipeline.get_or_init(|| Pipeline::new(&r.device)).as_ref().map_err(Clone::clone)?;
         let [w, h, ..] = sources.constants;
+        let guides = self.reserve(r, [w, h])?;
+        self.fill(r, list, first, sources, color, &guides)?;
+        Ok(guides)
+    }
+
+    pub fn reserve(&self, r: &Renderer, size: [u32; 2]) -> Result<Arc<Guides>, String> {
+        let [w, h] = size;
         let guides = {
             let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
             let guides = outputs.get(&r.device, [w, h])?;
             outputs.conversions = outputs.conversions.saturating_add(1);
             guides
         };
+        Ok(guides)
+    }
+
+    pub fn fill(
+        &self,
+        r: &Renderer,
+        list: &ID3D12GraphicsCommandList7,
+        first: u32,
+        sources: &Sources,
+        color: &Tex,
+        guides: &Guides,
+    ) -> Result<(), String> {
+        let pipeline = self.pipeline.get_or_init(|| Pipeline::new(&r.device)).as_ref().map_err(Clone::clone)?;
+        let [w, h, ..] = sources.constants;
+        if [w, h] != guides.size {
+            return Err("The denoiser sources do not match the reserved guides.".into());
+        }
         let inputs = sources.textures.iter().map(Arc::as_ref).chain([color]);
         for (i, (tex, view)) in inputs.zip(&sources.views).enumerate() {
             r.views.texture(first + i as u32, &tex.resource, Some(view), false);
@@ -270,7 +293,7 @@ impl State {
             list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
         }
         layouts::writable(list, &resources, false);
-        Ok(guides)
+        Ok(())
     }
 
     pub fn guides_retained(&self) {

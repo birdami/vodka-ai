@@ -1582,7 +1582,16 @@ extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u32 {
             let picture = Picture {
                 render, output, reset, jitter, motion_scale, milliseconds, before_exposure,
                 matrices: given.guides.as_ref().and_then(|guides| {
-                    guides.raw.as_ref().map(|g| g.matrices).or_else(|| super::framegen::rr_matrices(&said))
+                    match guides.raw.as_ref() {
+                        Some(g) => g.matrices.or_else(|| {
+                            super::framegen::rr_matrices(&said).map(|[mut view, mut clip]| {
+                                view.iter_mut().for_each(|row| row[2] = -row[2]);
+                                clip[2] = clip[2].map(|v| -v);
+                                [view, clip]
+                            })
+                        }),
+                        None => super::framegen::rr_matrices(&said),
+                    }
                 }),
             };
             attempted_rr = given.guides.is_some();

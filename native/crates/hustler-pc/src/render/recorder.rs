@@ -177,12 +177,22 @@ pub(super) enum Assets {
     Raw(Box<raw::Flight>, Option<ID3D12Resource>),
 }
 
+/// The raw reflections' part of what a list keeps alive. The dedicated upscale list attaches its ordinary references last. What another part of this
+/// list keeps (the water's split record, for one) goes along until the same fence.
+fn raw_of(assets: &mut Option<Assets>) -> &mut raw::Flight {
+    if let Some(Assets::Shared(held)) = assets {
+        let mut work = Box::<raw::Flight>::default();
+        work.keep.push(Box::new(held.clone()));
+        *assets = Some(Assets::Raw(work, None));
+    }
+    let assets = assets.get_or_insert_with(|| Assets::Raw(Box::default(), None));
+    let Assets::Raw(work, _) = assets else { unreachable!("list already sealed") };
+    work
+}
+
 impl Open {
     fn raw(&mut self) -> &mut raw::Flight {
-        // The dedicated upscale list attaches its ordinary references last.
-        let assets = self.assets.get_or_insert_with(|| Assets::Raw(Box::default(), None));
-        let Assets::Raw(work, _) = assets else { unreachable!("list already sealed") };
-        work
+        raw_of(&mut self.assets)
     }
 
     fn retain(&mut self, held: impl Send + Sync + 'static) {
@@ -1273,7 +1283,8 @@ impl Recorder {
         }
         self.tracker.wrote(&output);
         let mut all: Vec<_> = [&color, &depth, &motion, &output].into_iter().chain(&exposure).chain(&reactive).chain(&transparency).cloned().collect();
-        let sources = rr.and_then(|request| r.rr.sources(&r.textures, request, r.ends.all(), &color, &output));
+        let raw_request = rr.filter(|_| crate::settings::raw_running());
+        let sources = rr.filter(|_| raw_request.is_none()).and_then(|request| r.rr.sources(&r.textures, request, r.ends.all(), &color, &output));
         if let Some(inputs) = &sources {
             for tex in &inputs.textures {
                 if !all.iter().any(|t| t.id == tex.id) { all.push(tex.clone()); }
@@ -1292,21 +1303,53 @@ impl Recorder {
             exposure: exposure.as_ref().map(|t| &t.resource),
             output: &output.resource,
         };
+        let mut late = None;
+        if raw_request.is_some() && !self.compute_queue {
+            self.end();
+            if !unsafe { self.begin() } {
+                return Err("there is no list for it".into());
+            }
+            late = self.late_raw();
+        }
         let record = |rec: &mut Self, list: &ID3D12GraphicsCommandList7| {
             if let Some(inputs) = &sources && let Some(first) = rec.ring_slots(super::rr::DESCRIPTORS) {
                 given.guides = r.rr.convert(r, list, first, inputs, &color).inspect_err(|why| r.why(why)).ok();
             }
             let converted = given.guides.as_ref().map(Arc::as_ptr);
-            let raw_request = rr.filter(|_| crate::settings::raw_running());
-            if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
-                let ticket = rec.open.as_mut().unwrap().raw().ticket.clone();
-                given.guides = raw::passes().filter(|_| !rec.compute_queue).and_then(|passes| {
+            if let Some(request) = raw_request && let Some(guides) = r.rr.reserve(r, request.size).inspect_err(|why| r.why(why)).ok() {
+                given.guides = late.take().and_then(|slot| {
+                    let passes = raw::passes()?;
+                    let base_first = rec.ring_slots(super::rr::DESCRIPTORS)?;
                     let first = rec.ring_slots(super::rr::raw::DESCRIPTORS)?;
-                    let context = super::rr::raw::Context { device: &r.device, views: &r.views, frame: raw::Frame::now(r.ends.all()) };
-                    r.rr.raw.convert(passes, &context, list, first, request, &depth, [reactive.as_ref(), transparency.as_ref()], &guides, &ticket)
-                        .inspect_err(|why| r.why(why)).ok()
+                    let ticket = rec.open.as_mut().unwrap().raw().ticket.clone();
+                    let present = r.ends.all();
+                    let frame = raw::Frame::now(present);
+                    let reserved = r.rr.raw.reserve(passes, frame, request.size, &guides, &ticket).inspect_err(|why| r.why(why)).ok()?;
+                    let (r, depth, base, filled) = (rec.r.clone(), depth.clone(), guides.clone(), reserved.clone());
+                    let (color, output) = (color.clone(), output.clone());
+                    let masks = [reactive.clone(), transparency.clone()];
+                    *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move |list: &ID3D12GraphicsCommandList7| {
+                        let context = super::rr::raw::Context { device: &r.device, views: &r.views, frame };
+                        let made = r
+                            .rr
+                            .sources(&r.textures, request, present, &color, &output)
+                            .ok_or_else(|| "The surface capture of this frame is missing.".to_owned())
+                            .and_then(|sources| r.rr.fill(&r, list, base_first, &sources, &color, &base))
+                            .and_then(|()| {
+                                r.rr.raw
+                                    .record(passes, &context, list, first, request, &depth, [masks[0].as_ref(), masks[1].as_ref()], &ticket, &filled)
+                                    .map(drop)
+                                    .map_err(str::to_owned)
+                            });
+                        if let Err(why) = made {
+                            r.why(&why);
+                            super::rr::raw::State::refuse(&r.views, list, first, &filled);
+                        }
+                    }) as super::submit::Record);
+                    Some(reserved)
                 });
                 rec.open.as_mut().unwrap().raw().keep.push(Box::new(guides));
+                r.rr.guides_retained();
             }
             super::layouts::to_write(list, &output, true);
             f(list, &mut given);
@@ -1321,8 +1364,7 @@ impl Recorder {
             if let Some(flight) = &open.sharpen {
                 flight.record(list);
             }
-            // Raw already kept the base before replacing it with derived guides.
-            let retained = converted.is_some() && (raw_request.is_some() || given.guides.as_ref().map(Arc::as_ptr) == converted);
+            let retained = converted.is_some() && given.guides.as_ref().map(Arc::as_ptr) == converted;
             open.retain((given.keep, given.copies, given.guides));
             if retained {
                 r.rr.guides_retained();
@@ -1601,15 +1643,36 @@ impl Recorder {
                 return;
             }
             // (The water's reflections at full size have a record of their own.)
-            let indirect = record.map(|record| self.water_record(pipe, made, record).unwrap_or(record.address));
-            let list = commands(&self.open);
-            self.tracker.emit(list);
+            let water = record.and_then(|record| self.water_record(pipe, made, record));
+            let indirect = match water {
+                Some(water::Call::Record(at)) => Some(at),
+                _ => record.map(|record| record.address),
+            };
+            self.tracker.emit(commands(&self.open));
             let began = slow::begins();
-            match indirect {
-                None => list.Dispatch(groups[0], groups[1], groups[2]),
-                Some(address) => {
-                    if !self.indirect(2, address) {
-                        return;
+            let mut split = false;
+            let mut run_original = true;
+            if let Some(water::Call::Parts(at, parts)) = water {
+                match self.water_parts(pipe, made, pipe_state, at, parts) {
+                    water::Split::Skipped => {}
+                    water::Split::Ran => {
+                        split = true;
+                        run_original = false;
+                    }
+                    water::Split::Failed => {
+                        split = true;
+                        run_original = false;
+                    }
+                }
+            }
+            if run_original {
+                let list = commands(&self.open);
+                match indirect {
+                    None => list.Dispatch(groups[0], groups[1], groups[2]),
+                    Some(address) => {
+                        if !self.indirect(2, address) {
+                            return;
+                        }
                     }
                 }
             }
@@ -1641,8 +1704,12 @@ impl Recorder {
                 }
             }
             if listing::on() {
-                let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
-                self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
+                let what = if split {
+                    "water resolve in parts".to_string()
+                } else {
+                    indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"))
+                };
+                self.write_down(pipe, &what, if split { None } else { indirect.map(|a| (2, a)) }, Some((made, 0)), None);
             }
             if listing::watches() {
                 self.tell_of_writes(pipe, made, &format!("{groups:?} {indirect:x?}"));
@@ -2456,6 +2523,28 @@ impl Recorder {
         let found = (t.va + at, t.short + at);
         self.beside.insert((address, size), found);
         Some(found)
+    }
+
+    /// A list that goes to the card in front of this recorder's own. What it does is recorded when it is sent, with slots of this recorder's ring:
+    /// so it holds the same heap of views.
+    fn late_raw(&mut self) -> Option<Arc<Mutex<Option<super::submit::Record>>>> {
+        let engine = unsafe { super::objects::List::at(self.token) }?;
+        let heap = self.open.as_ref()?.heap.clone()?;
+        let mut open = self.r.lists.open(false).inspect_err(|why| self.r.why(why)).ok()?;
+        self.r.views.bind(&open.list, &heap);
+        open.heap = Some(heap);
+        let slot: Arc<Mutex<Option<super::submit::Record>>> = Default::default();
+        let filled = slot.clone();
+        engine.put(super::submit::Order::Late(
+            open,
+            Box::new(move |list| {
+                let work = filled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                if let Some(work) = work {
+                    work(list);
+                }
+            }),
+        ));
+        Some(slot)
     }
 
     /// `count` slots of the ring in a row.
