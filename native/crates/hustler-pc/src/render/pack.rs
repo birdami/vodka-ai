@@ -121,7 +121,7 @@ pub struct Pack {
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
     /// See [`Self::with_by_hand`].
-    by_hand: [u32; 2],
+    by_hand: by_hand::Selected,
 }
 
 impl Pack {
@@ -142,7 +142,7 @@ impl Pack {
     pub fn open(path: &Path) -> Result<Self, String> {
         let map = Map::of(path)?;
         let programs = index(map.bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { map: Arc::new(map), programs, others: None, by_hand: [0, 0] })
+        Ok(Self { map: Arc::new(map), programs, others: None, by_hand: by_hand::Selected::default() })
     }
 
     /// Programs of a folder run in the place of the pack's, for tests: the code of `<hash>.<stage>.dxil`, with the bindings of the one it
@@ -152,8 +152,8 @@ impl Pack {
     }
 
     /// The programs of [`by_hand`] run in the place of the pack's, where the pack binds what they were written for.
-    pub(super) fn with_by_hand(self, waves: [u32; 2]) -> Self {
-        Self { by_hand: waves, ..self }
+    pub(super) fn with_by_hand(self, by_hand: by_hand::Selected) -> Self {
+        Self { by_hand, ..self }
     }
 
     /// The compiler process and the renderer must choose the same code and cache keys.
@@ -218,10 +218,13 @@ impl Pack {
     }
 
     fn by_hand(&self, hash: u64, stage: Stage, entry: &Entry) -> Option<Code> {
-        if self.by_hand == [0, 0] {
+        let Some(card) = self.by_hand.card else {
+            return None;
+        };
+        if self.by_hand.waves == [0, 0] {
             return None;
         }
-        match by_hand::instead(hash, stage, &self.map.bytes()[entry.at..entry.at + entry.bindings], self.by_hand) {
+        match by_hand::instead(card, hash, stage, &self.map.bytes()[entry.at..entry.at + entry.bindings], self.by_hand.waves) {
             Instead::Nothing => None,
             Instead::This(code) => Some(Code(Held::Own(code))),
             Instead::OtherBindings => {
