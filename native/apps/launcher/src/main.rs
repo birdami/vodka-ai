@@ -546,6 +546,10 @@ fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
 /// What the player chose in VODKA's launcher. (Not what steers a renderer: those are other switches here.)
 fn is_launchers(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
+    // The way back from two defaults of the engine's jobs (docs/PC_SYSTEM.md).
+    if ["LARP_PC_JOB_HALVES", "LARP_PC_JOB_LOOK"].contains(&key.as_str()) {
+        return true;
+    }
     key.starts_with("LARP_")
         && ![
             "LARP_PC_",
