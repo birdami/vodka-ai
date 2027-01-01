@@ -278,7 +278,7 @@ fn probe_gpu_upload_local(device: &ID3D12Device) -> ProbeOutcome {
         }
     };
     let system_budget = before_local.Budget;
-    let effective_budget = card::local_budget(system_budget);
+    let effective_budget = card::pretended(system_budget);
     let Some(probe_bytes) = gpu_upload_probe_admitted(system_budget, effective_budget, before_local.CurrentUsage) else {
         tracing::info!(
             system_budget_mb = system_budget >> 20,
