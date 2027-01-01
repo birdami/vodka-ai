@@ -1340,6 +1340,10 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            // What is left of the program once those stores are gone is cleaned up like any other.
+            if passes & super::bitcode::opt::DEAD != 0 && self.m.drop_unread_group_memory() {
+                self.m.optimise(passes);
+            }
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
                 && self.geometry.is_none()
@@ -1912,7 +1916,8 @@ impl Shader {
             inputs: &self.inputs,
             outputs: &self.outputs,
             prims: &self.prims,
-            mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
+            // (The clean-up leaves out group memory that nothing reads.)
+            mesh: self.mesh.map(|m| (m, if self.m.has_group_memory() { self.lds_dwords * 4 } else { 0 })),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
