@@ -1095,7 +1095,7 @@ impl Card {
         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         // SAFETY: a plain query into our own structure.
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
-        let budget = super::card::local_budget(super::card::pretended(info.Budget));
+        let budget = super::card::pretended(info.Budget);
         self.short.store(super::card::low_memory(info.CurrentUsage, budget), Relaxed);
         Some((budget, info.CurrentUsage))
     }

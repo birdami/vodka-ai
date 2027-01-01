@@ -16,14 +16,14 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::Hasher;
 use std::ops::Not;
 use std::sync::atomic::{
     AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -295,7 +295,7 @@ impl Built {
 }
 
 /// A file entry carries its record between tables. The unpack call can also identify a copy by its packed source.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct FileOwner {
     pub record: usize,
     pub source: u64,
@@ -303,12 +303,13 @@ pub(super) struct FileOwner {
 
 impl FileOwner {
     fn matches(self, other: Self) -> bool {
-        self.record == other.record || (self.source != 0 && self.source == other.source)
+        // A record can be reused or copied. When both packed sources are known they identify the unpack.
+        if self.source != 0 && other.source != 0 { self.source == other.source } else { self.record == other.record }
     }
 }
 
 /// Memory of one structure.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Taken {
     /// The same address can be dealt out again while another context prepares its build.
     generation: u64,
@@ -320,6 +321,40 @@ pub(super) struct Taken {
     pub(super) built: Option<Built>,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Compaction {
+    Copied,
+    Changed,
+    NotAllowed,
+}
+
+impl Taken {
+    pub(super) fn place(&self) -> u32 {
+        self.beside.map_or(NOWHERE, |(place, _)| place as u32)
+    }
+}
+
+/// Keep the batch's destinations stable from its first table write through its last build.
+pub(super) struct Recording<'a> {
+    rays: &'a Rays,
+    taken: RwLockWriteGuard<'a, Map<u64, Taken>>,
+}
+
+impl Recording<'_> {
+    pub(super) fn current(&self, address: u64, target: &Taken) -> bool {
+        self.taken.get(&address.wrapping_sub(self.rays.structures.va)) == Some(target)
+    }
+
+    pub(super) fn publish(&mut self, address: u64, built: Built) {
+        let at = address - self.rays.structures.va;
+        let t = self.taken.get_mut(&at).expect("validated under the same lock");
+        t.built = Some(built);
+        self.rays.place_table().put((at / ALIGN) as u32, built.instance_place(t.beside.map(|(place, _)| place as u32)));
+        self.rays.generation.fetch_add(1, Release);
+        self.rays.notes("built", at, built.flags.into());
+    }
 }
 
 /// Recent file registrations and releases, including the addresses before the entry was rewritten.
@@ -378,6 +413,39 @@ pub(crate) struct Counts {
     allowed: AtomicU64,
 }
 
+/// Owned by the open list, then by the submitted batch until its fence passes.
+#[derive(Default)]
+pub(super) struct Compactions {
+    /// An empty fallback also uses the recorder's scratch buffer, which can grow before the list runs.
+    scratch: Mutex<Vec<ID3D12Resource>>,
+}
+
+impl Compactions {
+    pub(super) fn keep(&self, buffer: &ID3D12Resource) {
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if scratch.last() != Some(buffer) {
+            scratch.push(buffer.clone());
+        }
+    }
+}
+
+struct PendingCopy {
+    list: Weak<Compactions>,
+    frame: u64,
+    endpoints: [u64; 2],
+    beside: Option<u64>,
+}
+
+#[derive(Default)]
+struct Reservations {
+    stretches: Vec<(u64, u64)>,
+    /// Disjoint arena pieces by start, with their exclusive ends. A shifted reuse must not leave an old start live.
+    live: BTreeMap<u64, u64>,
+    copies: Vec<PendingCopy>,
+    /// The engine can deal out overlapping pieces immediately, even before the first list is submitted.
+    pieces: Vec<(std::ops::Range<u64>, Weak<Compactions>)>,
+}
+
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
@@ -391,8 +459,7 @@ pub(crate) struct Rays {
     taken: RwLock<Map<u64, Taken>>,
     /// Bumped on every mutation to `taken` so per-recorder inline caches can validate lock-free.
     generation: AtomicU64,
-    /// The stretch the engine deals out by itself.
-    dealt: Mutex<Vec<(u64, u64)>>,
+    reservations: Mutex<Reservations>,
     pub(super) signature: ID3D12RootSignature,
     programs: [ID3D12PipelineState; 4],
     /// A structure with no instances, for programs whose own is not there.
@@ -577,7 +644,7 @@ impl Rays {
             places,
             taken: RwLock::default(),
             generation: AtomicU64::new(1),
-            dealt: Mutex::default(),
+            reservations: Mutex::default(),
             signature,
             programs,
             frame: AtomicU64::new(0),
@@ -620,6 +687,10 @@ impl Rays {
             return None;
         }
         self.taken_read().get(&(address - self.structures.va)).map(|t| (matches!(t.built, Some(Built { top: true, .. })), t.beside.map(|(place, _)| place)))
+    }
+
+    fn reservations(&self) -> MutexGuard<'_, Reservations> {
+        self.reservations.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -694,7 +765,7 @@ impl Rays {
     /// A stretch the engine deals out by itself: memory comes behind the pieces.
     pub(crate) fn take_stretch(&self, bytes: u64) -> Option<u64> {
         let at = self.structures.take_bare(bytes)?;
-        self.dealt.lock().unwrap_or_else(|e| e.into_inner()).push((at, bytes));
+        self.reservations().stretches.push((at, bytes));
         Some(self.structures.va + at)
     }
 
@@ -704,16 +775,22 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
-        let stretches = self.dealt.lock().unwrap_or_else(|e| e.into_inner());
-        if !at.is_multiple_of(ALIGN) || !stretches.iter().any(|&(base, len)| bytes <= len && at.wrapping_sub(base) <= len - bytes) {
+        let mut held = self.reservations();
+        if !at.is_multiple_of(ALIGN) || !held.stretches.iter().any(|&(base, len)| bytes <= len && at.wrapping_sub(base) <= len - bytes) {
             return false;
         }
-        if self.structures.back(at, bytes).is_err() {
+        // Only the last piece beginning before the new end can overlap. The engine may replace a piece at its own start.
+        let end = at + bytes;
+        if held.live.range(..end).next_back().is_some_and(|(&start, &until)| start != at && at < until)
+            || held.pieces.iter().any(|(range, list)| at < range.end && range.start < end && list.strong_count() != 0)
+            || self.structures.back(at, bytes).is_err()
+        {
             self.counts.refused.fetch_add(1, Relaxed);
             return false;
         }
         let generation = self.counts.taken.fetch_add(1, Relaxed);
         self.notes("dealt out", at, bytes);
+        held.live.insert(at, end);
         let mut taken = self.taken_write();
         let before = taken.insert(at, Taken { generation, len: bytes, dealt: true, ..Default::default() });
         self.generation.fetch_add(1, Release);
@@ -740,17 +817,20 @@ impl Rays {
             return false;
         }
         let at = address - self.structures.va;
-        let now = self.frame.load(Relaxed);
         // The first piece and its stretch have the same address. Serialize the decision with piece(), in the same lock order.
-        let stretches = (!file).then(|| self.dealt.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut held = (!file).then(|| self.reservations());
         // A stale callback must neither retire a different kind of allocation nor pass a GPU address to the engine.
         let mut taken = self.taken_write();
+        let now = self.frame.load(Relaxed);
         if let std::collections::hash_map::Entry::Occupied(entry) = taken.entry(at) {
             if entry.get().file.is_some() != file {
                 return true;
             }
             let t = entry.remove();
             self.generation.fetch_add(1, Release);
+            if t.dealt {
+                held.as_mut().expect("arena release").live.remove(&at);
+            }
             self.notes(why, at, 0);
             if let Some(owner) = t.file {
                 self.file_event(why, owner, 0, address);
@@ -758,12 +838,14 @@ impl Rays {
             self.leaves(at, &t, now);
             return !t.dealt;
         }
-        let Some(mut stretches) = stretches else { return true };
+        let Some(mut held) = held else { return true };
+        let stretches = &mut held.stretches;
         if let Some(i) = stretches.iter().position(|s| s.0 == at) {
             self.notes(why, at, 0);
             let (at, bytes) = stretches.swap_remove(i);
             for (place, t) in taken.extract_if(|a, _| (at..at + bytes).contains(a)) {
                 self.generation.fetch_add(1, Release);
+                held.live.remove(&place);
                 self.leaves(place, &t, now);
             }
             self.structures.leave_bare(at, bytes, now);
@@ -794,7 +876,7 @@ impl Rays {
             return;
         }
         let start = self.structures.va;
-        let live = self.taken_write().get(&to.wrapping_sub(start)).map(|t| t.file);
+        let live = self.at_for(to, None).map(|t| t.file);
         let reason = match to {
             0 => "null",
             _ if !self.holds(to) => "outside",
@@ -861,6 +943,13 @@ impl Rays {
             .copied()
     }
 
+    /// Observe both ends of a compaction together so neither can change between the two lookups.
+    pub(super) fn endpoints(&self, from: u64, to: u64) -> Option<(Taken, Taken)> {
+        let taken = self.taken_read();
+        let at = |address: u64| taken.get(&address.wrapping_sub(self.structures.va)).copied();
+        Some((at(from)?, at(to)?))
+    }
+
     /// A trace target must be a built top level. A reused address may now hold geometry.
     pub(super) fn traceable(&self, address: u64) -> bool {
         matches!(self.at(address), Some((_, Some(Built { top: true, .. }))))
@@ -871,51 +960,85 @@ impl Rays {
         if self.traceable(address) { address } else { self.nothing }
     }
 
-    /// A structure is built at an address from here on. Keep room for more instances on the next top-level build.
-    /// Where they go (the same place as before if it serves), or [`NOWHERE`].
-    /// `None` if the allocation changed during preparation. Never publish the old build into its replacement.
-    pub(super) fn built(&self, address: u64, target: &Taken, built: Built, beside: u64) -> Option<u32> {
+    /// Reserve the triangle or instance table without advertising a build that is still in the recorder's batch.
+    pub(super) fn prepare(&self, address: u64, target: &Taken, top: bool, beside: u64) -> Option<Taken> {
         let at = address.wrapping_sub(self.structures.va);
-        let now = self.frame.load(Relaxed);
         let mut taken = self.taken_write();
-        let t = taken.get_mut(&at).filter(|t| t.generation == target.generation)?;
-        self.notes("built", at, built.flags.into());
+        let now = self.frame.load(Relaxed);
+        let t = taken.get_mut(&at).filter(|t| *t == target)?;
         let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
         if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
             self.pool.leave(place, bytes, now);
             t.beside = None;
         }
         if t.beside.is_none() && beside != 0 {
-            let bytes = if built.top { beside + beside / 4 } else { beside };
+            let bytes = if top { beside + beside / 4 } else { beside };
             t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
         }
-        t.built = Some(built);
-        let place = t.beside.map(|(place, _)| place as u32);
-        self.place_table().put((at / ALIGN) as u32, built.instance_place(place));
-        self.generation.fetch_add(1, Release);
-        Some(place.unwrap_or(NOWHERE))
+        // A compatible rebuild can keep using the previous structure until the new command is recorded.
+        if t.built.is_some_and(|old| old.top != top || target.beside != t.beside) {
+            t.built = None;
+            self.place_table().put((at / ALIGN) as u32, NOWHERE);
+        }
+        if t.built != target.built || t.beside != target.beside {
+            self.generation.fetch_add(1, Release);
+        }
+        Some(*t)
     }
 
-    /// A structure was made smaller: what is kept beside it goes along. (The first one's lists still find it where it was.)
-    pub(super) fn made_small(&self, from: u64, to: u64) {
+    pub(super) fn recording(&self) -> Recording<'_> {
+        Recording { rays: self, taken: self.taken_write() }
+    }
+
+    /// Record the copy and transfer its triangle data under one lock. Once recorded, a stale copy cannot be cancelled.
+    pub(super) fn compact(&self, from: u64, source: &Taken, to: u64, target: &Taken, list: &mut Option<Arc<Compactions>>, record: impl FnOnce()) -> Compaction {
         let [from, to] = [from, to].map(|a| a.wrapping_sub(self.structures.va));
-        self.notes("made smaller at", from, self.structures.va + to);
+        if from == to {
+            return Compaction::Changed;
+        }
+        // Same lock order as piece() and release().
+        let mut held = self.reservations();
         let mut taken = self.taken_write();
-        if !taken.contains_key(&to) {
-            return;
+        let [Some(src), Some(dst)] = taken.get_disjoint_mut([&from, &to]) else { return Compaction::Changed };
+        // All of both: a copy recorded since has taken the triangle data along, and the generation and the build say nothing of that.
+        if *src != *source || *dst != *target {
+            return Compaction::Changed;
         }
-        let Some(source) = taken.get_mut(&from) else { return };
-        let compact = source.built.map(|b| Built { small: true, ..b });
-        let beside = source.beside.take();
-        if let Some(t) = taken.get_mut(&to) {
-            if let Some((place, bytes)) = t.beside.take() {
-                self.pool.leave(place, bytes, self.frame.load(Relaxed));
+        let Some(built) = src.built else { return Compaction::Changed };
+        let allowed = built.flags & ALLOW_COMPACTION != 0 && !built.small;
+        if !allowed && built.top {
+            return Compaction::NotAllowed;
+        }
+        let pin = list.get_or_insert_with(Arc::default);
+        held.copies.push(PendingCopy {
+            list: Arc::downgrade(pin),
+            frame: self.frame.load(Relaxed),
+            endpoints: [from, to],
+            beside: src.beside.map(|(place, _)| place),
+        });
+        for (at, piece) in [(from, &*src), (to, &*dst)] {
+            if piece.dealt {
+                held.pieces.push((at..at + piece.len, Arc::downgrade(pin)));
             }
-            (t.built, t.beside) = (compact, beside);
         }
-        let place = beside.map(|(place, _)| place as u32);
-        self.place_table().put((to / ALIGN) as u32, compact.map_or(NOWHERE, |b| b.instance_place(place)));
+        drop(held);
+        if !allowed {
+            // The caller records an empty geometry instead. Its destination must stay reserved as well.
+            return Compaction::NotAllowed;
+        }
+        record();
+        self.notes("made smaller at", from, self.structures.va + to);
+        if let Some((place, bytes)) = dst.beside {
+            self.pool.leave(place, bytes, self.frame.load(Relaxed));
+        }
+        // The first structure's lists still find the triangles where they were.
+        dst.beside = src.beside.take();
+        dst.built = Some(Built { small: true, ..built });
+        let place = dst.beside.map(|(place, _)| place as u32);
+        self.place_table().put((to / ALIGN) as u32, built.instance_place(place));
         self.generation.fetch_add(1, Release);
+        self.counts.made_small.fetch_add(1, Relaxed);
+        Compaction::Copied
     }
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
@@ -940,9 +1063,25 @@ impl Rays {
     }
 
     pub(super) fn frame(&self) {
+        let mut held = self.reservations();
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        self.structures.frame(now);
-        self.pool.frame(now);
+        held.pieces.retain(|(_, list)| list.strong_count() != 0);
+        // Only lists that outlive Ends' timeout can still be in flight when their field allocations are due.
+        // Keep those ranges alone so an abandoned list cannot starve the rest of the renderer.
+        let (mut structures, mut pool) = (Vec::new(), Vec::new());
+        held.copies.retain(|copy| {
+            if copy.list.strong_count() == 0 {
+                return false;
+            }
+            if copy.frame + super::field::FRAMES <= now {
+                structures.extend(copy.endpoints);
+                pool.extend(copy.beside);
+            }
+            true
+        });
+        drop(held);
+        self.structures.frame_keeping(now, &structures);
+        self.pool.frame_keeping(now, &pool);
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
@@ -979,7 +1118,7 @@ impl Rays {
             pieces += if t.dealt { t.len } else { 0 };
             built += u64::from(t.built.is_some());
         }
-        let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
+        let stretch: u64 = self.reservations().stretches.iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
