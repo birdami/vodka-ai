@@ -170,6 +170,7 @@ struct Pair {
 
 /// Kept from recording through the fence of the batch that actually ran it.
 struct Ran {
+    _heap: Option<Arc<super::views::Visible>>,
     pair: usize,
     raw: Option<Box<super::dlss::raw::Flight>>,
     marks: Vec<u64>,
@@ -371,7 +372,7 @@ impl Submission {
                         super::listing::ran(open.name, which);
                         labels::went("run", which, open.name, 0);
                         g.group.push(Some(cmd_list));
-                        g.ran.push(Ran { pair: open.number, raw, marks: open.marks, _sharpen: open.sharpen });
+                        g.ran.push(Ran { _heap: open.heap, pair: open.number, raw, marks: open.marks, _sharpen: open.sharpen });
                         self.counts.ran[which].fetch_add(1, Relaxed);
                     } else {
                         self.lost(open, &self.counts.wrong);
@@ -730,7 +731,7 @@ impl Lists for Submission {
         if let Some(number) = number {
             let p = &mut lock(&self.pairs)[number];
             (p.begun, p.since) = (true, Instant::now());
-            return Ok(Open { list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None });
+            return Ok(Open { heap: None, list: p.list.clone(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None });
         }
         let kind_of = self.command_types[kind];
         // SAFETY: plain creations.
@@ -743,7 +744,7 @@ impl Lists for Submission {
         };
         let mut pairs = lock(&self.pairs);
         pairs.push(Pair { scene: None, assets: None, allocator, list: list.clone(), cmd_list, kind, begun: true, sent: false, since: Instant::now() });
-        Ok(Open { list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None })
+        Ok(Open { heap: None, list, number: pairs.len() - 1, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, assets: None, sharpen: None })
     }
 
     fn send(&self, open: Open, token: usize) {
