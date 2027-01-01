@@ -17,8 +17,8 @@ Nearly all of the work written by hand is that of **recompdev/Tequila** (`shader
 
 ## How they are built
 
-`crates/hustler-pc/build.rs` compiles all 20 from the sources in this folder (plus 2 `-D LARP_USER_ZERO=1` mesh variants); `render/by_hand.rs` keeps separate Radeon (20) and NVIDIA (18) lists so changes to one card do not affect warm-up or play on the other. No finished
-program of theirs is kept in the repository, and none is made from the pack. `191ecaed66eea3b1`, `2dc364df5d3278b8`, `b8f3f7979d6bbc50`, and `eae3498e6553afa8` are ports of `shaders/replace/<hash>.compute.hlsl` of this repository with the
+`crates/hustler-pc/build.rs` compiles all 21 from the sources in this folder (plus 2 `-D LARP_USER_ZERO=1` mesh variants); `render/by_hand.rs` keeps separate Radeon (20) and NVIDIA (19) lists so changes to one card do not affect warm-up or play on the other. No finished
+program of theirs is kept in the repository, and none is made from the pack. `191ecaed66eea3b1`, `2561af9577c47289`, `2dc364df5d3278b8`, `b8f3f7979d6bbc50`, and `eae3498e6553afa8` are ports of `shaders/replace/<hash>.compute.hlsl` of this repository with the
 registers of the pack (`191ecaed66eea3b1` and `b8f3f7979d6bbc50` keep the console's 8-bit tile packing used by the pack).
 
 `LARP_PC_RENDER_SWAP=<folder>` tries a changed one without a build. When the translator binds a program otherwise, its registers have to be compared again and its
@@ -77,3 +77,5 @@ On an NVIDIA RTX 5070 (Windows 11, 1.1.6-beta.1 pack, 2560x1440 internal render 
 | `eae3498e6553afa8` | counts 16x16 raster tile classification bins | 0.133 -> 0.002 ms (-98.6 %) | 0.133 -> 0.002 ms (-98.5 %) | none (bit-identical) |
 
 On the same RTX 5070 setup, all 13 original compute programs are faster than the pack (total 2.923 -> 2.163 ms, -26.0%, zero D3D12 debug complaints; `2da4beb386509b77`, `2f03a2df10503cef`, `84cab312955c0693`, `8f9eb68d0c6dd5cf`, `93cbd0fbe56c13e3` bit-identical, `bad01f53f53248e5` zero texture diffs, `71883e40620a567a` -63.8% with 288/3,686,400 words differing). Both enabled `.z` mesh variants (`792314eae4f7da77` -1.8%, `ea2eadde55090b27` -5.3%) produce bit-identical `SV_Position` and coverage at 2560x1440 (0 differing pixels); `4ee6e34d8e008c63` (+4.0%) and `b7a81f5b96f4ca93` (+8.0%) are kept on the pack version on NVIDIA.
+
+On an NVIDIA RTX 5070 (Windows 11, 1.1.6-beta.1 pack, 2560x1440 internal render resolution via 3840x2160), `2561af9577c47289` (`ptfx_CS_lightAtlas_Sprite`) reduces isolated night-fog GPU time from `1.442 ms` to `0.025 ms` (-98.3%) with bit-identical output (`0` differing words, zero D3D12 debug complaints).

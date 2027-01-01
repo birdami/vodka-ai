@@ -110,6 +110,7 @@ const SHADERS: &[(&str, &str, &str)] = &[
 /// The programs of `render/by_hand.rs`: the name, its folder in `native/shaders/by_hand`, and what it needs besides [`BY_HAND`].
 const PROGRAMS: &[(&str, &str, &str)] = &[
     ("191ecaed66eea3b1.compute", "compute", ""),
+    ("2561af9577c47289.compute", "compute", ""),
     ("2da4beb386509b77.compute", "compute", ""),
     ("2dc364df5d3278b8.compute", "compute", ""),
     ("2f03a2df10503cef.compute", "compute", ""),
