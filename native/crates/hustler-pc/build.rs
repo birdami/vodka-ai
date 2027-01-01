@@ -108,6 +108,7 @@ const SHADERS: &[(&str, &str, &str)] = &[
 
 /// The programs of `render/by_hand.rs`: the name, its folder in `native/shaders/by_hand`, and what it needs besides [`BY_HAND`].
 const PROGRAMS: &[(&str, &str, &str)] = &[
+    ("191ecaed66eea3b1.compute", "compute", ""),
     ("2da4beb386509b77.compute", "compute", ""),
     ("2dc364df5d3278b8.compute", "compute", ""),
     ("2f03a2df10503cef.compute", "compute", ""),
@@ -123,8 +124,10 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
     ("93cbd0fbe56c13e3.compute", "compute", ""),
     ("940c2635dc1312f4.compute", "compute", "-enable-16bit-types"),
     ("b7a81f5b96f4ca93.mesh", "mesh", ""),
+    ("b8f3f7979d6bbc50.compute", "compute", ""),
     ("bad01f53f53248e5.compute", "compute", ""),
     ("ea2eadde55090b27.mesh", "mesh", ""),
+    ("eae3498e6553afa8.compute", "compute", ""),
     ("f0c91b4d2578f5bf.compute", "compute", "-enable-16bit-types"),
 ];
 const BY_HAND: &str = "-E main -HV 2021 -O3 -Qstrip_reflect";
