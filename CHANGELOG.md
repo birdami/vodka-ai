@@ -5,6 +5,7 @@
 - **Native, lighting:** two threads record the light of a frame at the same time, and both start early. The short first half used to wait at the back and held up the long second one. `LARP_PC_JOB_HALVES=0` records it in one piece as before.
 - **Native, less waiting:** workers without a job sleep at once instead of checking for 30 microseconds, now on every processor. `LARP_PC_JOB_LOOK=30` brings the checks back.
 - **Native, a crash after changing ray-traced lamp shadows** in F10 (`+0x4eab97e`, `+0x4eab9b4`): the game sets them up once at the start, so a change now waits for the next start, as in Legacy.
+- **Native, a crash seconds after the start** (`+0x31f50`): the game could ask for memory before it had set it up. Native now waits for it, as Legacy has since 1.1.3. Ported from **Darner** by **Sanjxz** for Legacy.
 - **Startup with little RAM:** a request to free memory is kept until a check has answered it.
 - **Launcher, Benchmark:** VIrage is now an optional download instead of downloading automatically on the first benchmark run. Install it, check for updates, update to the latest stable GitHub release (verified against its `SHA256SUMS`), or remove it without deleting saved runs. A failed update keeps the installed version. This replaces the pin to one version, which Sinkleberg proposed to raise to 1.1.2 in #1151.
 - **README:** removed the CodeFloe link and added the Radicle web link.

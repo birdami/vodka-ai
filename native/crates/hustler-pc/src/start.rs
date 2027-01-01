@@ -311,6 +311,9 @@ fn crashes(at: &Folders, base: usize) {
     if !larp_loader::step_over_stall_break(title::BUILD, base) {
         tracing::warn!("the title's stop for streaming that is stuck is not where it was: it would end the game");
     }
+    if !larp_loader::wait_for_frame_pools(title::BUILD, base) {
+        tracing::warn!("the title's stop for a frame pool asked too early is not where it was: it would end the game");
+    }
     if variable("LARP_PARACHUTE_GUARD").is_some_and(|on| on.trim() == "1") {
         // (A mission in which the engine reads past the end of what a parachute has.)
         let on = larp_loader::enable_parachute_guard(title::BUILD, base);
