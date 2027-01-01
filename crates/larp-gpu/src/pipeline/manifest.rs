@@ -309,6 +309,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_POSITION",
     "LARP_MENU_SCALE",
     "LARP_OVERLAY_OPACITY",
+    "LARP_OVERLAY_HUD_SAFE_TOP",
     "LARP_PANEL_KEY",
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
@@ -1473,6 +1474,21 @@ mod tests {
             let mut changed = base.clone();
             changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             assert_eq!(base.identity(), changed.identity(), "{key}={value}");
+            assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
+    fn hud_clearance_preserves_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["0", "1"] {
+            let vars = [(OsString::from("LARP_OVERLAY_HUD_SAFE_TOP"), OsString::from(value))];
+            let env = blob_env(vars.into_iter());
+            assert!(env.is_empty());
+            let mut changed = base.clone();
+            changed.env.extend(env);
+            assert_eq!(changed.identity(), base.identity());
             assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
         }
     }
