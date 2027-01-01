@@ -376,6 +376,13 @@ fn fsr_framegen_gpu_readback() {
     }
     let retired = Arc::downgrade(state.fsr.context.as_ref().unwrap());
     state.air.settle(&gpu.queue).unwrap();
+    // The copies fit, but the camera does not match. No FSR work uses the context on this list.
+    let input = scene.next(&gpu, 1);
+    let skipped = framegen::Inputs::synthetic(input.copies, framegen::Said { fov: 0.0, ..input.said });
+    assert!(skipped.fits() && skipped.view().is_none());
+    state.show_with(&planes, Some(Generator::Fsr), Some(skipped), Owner::Plain).unwrap();
+    assert_eq!(retired.strong_count(), 1);
+    state.air.settle(&gpu.queue).unwrap();
     // Give a newer completed list a reference that reusing the oldest slot cannot release.
     let older = state.air.all.remove(0);
     state.air.all.clear();
@@ -587,7 +594,7 @@ fn fsr_swap_chain_gpu() {
 /// A pause the runtime refuses is asked for again, and nothing its presents may still read goes before it says that they are over.
 #[test]
 fn fsr_swap_chain_keeps_what_it_could_not_wait_for_gpu() {
-    use fsrfg::swap::faults::{PAUSE, WAIT};
+    use fsrfg::swap::faults::{PAUSE, WAIT, WAITS};
     if !fsrfg::there() {
         println!("FSR FG skipped, runtime absent");
         return;
@@ -644,7 +651,9 @@ fn fsr_swap_chain_keeps_what_it_could_not_wait_for_gpu() {
     assert_eq!(amd(&mut state).holds(), (false, 0));
     show(&mut state, true, Owner::Amd).unwrap();
     let window = state.chain.as_ref().unwrap().window;
+    WAITS.store(0, Relaxed);
     show(&mut state, false, Owner::Plain).unwrap();
+    assert_eq!(WAITS.load(Relaxed), 1);
     assert!(!fsrfg::swap::presents());
     drop(state);
     drop(screen);

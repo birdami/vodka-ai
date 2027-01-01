@@ -289,8 +289,10 @@ impl State {
             if let Some(x) = self.chain.as_mut().and_then(|c| c.intel.as_mut()) {
                 x.disable()?;
             }
-            if let Some(amd) = self.chain.as_mut().and_then(|c| c.amd.as_mut()) {
+            if let Some(chain) = self.chain.as_mut() && let Some(amd) = &mut chain.amd {
                 amd.quiet()?;
+                // Drop follows immediately. A second wait could fail and strand the drained proxy.
+                chain.retiring = true;
             }
             self.chain = None;
             self.fsr.reset();
@@ -368,7 +370,7 @@ impl State {
                 let warp = framewarp::wants_inputs();
                 // Keep sources alive until this list's fence passes, even without a UI plane.
                 if warp || dlss != 0 || bare.is_some() {
-                    flight.copies = inputs.as_ref().map(|i| i.copies.clone());
+                    flight.copies = inputs.as_ref().and_then(|i| copies_for_present(&i.copies, dlss, i.view().is_some()));
                 }
                 if warp {
                     warped = flight.warp.get_or_insert_with(Default::default).record(
@@ -395,9 +397,7 @@ impl State {
                     framegen::Bare::ends(&list, target);
                 }
                 if by_hand {
-                    generated = self.fsr.record(&self.device, &list, &chain.swap, input, target, size, format, chain.white > 0.0);
-                    // A failed dispatch can already have recorded work.
-                    flight.fsr = self.fsr.context.clone();
+                    generated = self.fsr.record(&self.device, &list, &chain.swap, input, target, size, format, chain.white > 0.0, &mut flight.fsr);
                 }
             }
             let scene_shot = generated.is_none() && self.shots.wants(frame);
@@ -851,6 +851,15 @@ impl Sheet {
 // The lists
 // ---------------------------------------------------------------------------
 
+// Warp, FSR and XeSS skip these inputs without a camera. DLSS-G may still use
+// both textures. Keep the usual reuse order for every pair still in the pool.
+fn copies_for_present<T>(copies: &Arc<T>, dlss: u32, camera: bool) -> Option<Arc<T>> {
+    if dlss == 0 && !camera && Arc::strong_count(copies) == 1 && Arc::weak_count(copies) == 0 {
+        return None;
+    }
+    Some(copies.clone())
+}
+
 /// One list, and what it needs until it has run.
 struct Flight {
     allocator: ID3D12CommandAllocator,
@@ -1018,13 +1027,14 @@ struct Chain {
     // Drop order: back buffers, proxy, then what made it (AMD; XeFG, XeLL).
     swap: IDXGISwapChain3,
     amd: Option<fsrfg::swap::Running>,
+    retiring: bool,
     intel: Option<xefg::Running>,
     colour: hdr::Colour,
 }
 
 impl Drop for Chain {
     fn drop(&mut self) {
-        if let Some(mut amd) = self.amd.take() {
+        if !self.retiring && let Some(mut amd) = self.amd.take() {
             match amd.quiet() {
                 Ok(()) => self.amd = Some(amd),
                 // Its threads may still use all of it, and nobody is left to ask again: it stays for the rest of the run.
@@ -1100,7 +1110,7 @@ impl Chain {
             }
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            Chain { swap, amd, intel, asked: owner, window, size, format, tears, views, targets: Vec::new(), white: 0.0, colour: hdr::Colour::default() }
+            Chain { swap, amd, retiring: false, intel, asked: owner, window, size, format, tears, views, targets: Vec::new(), white: 0.0, colour: hdr::Colour::default() }
         };
         chain.take(device)?;
         window::shows(window, size);

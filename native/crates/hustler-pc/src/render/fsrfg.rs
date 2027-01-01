@@ -405,6 +405,7 @@ impl Generator {
         size: [u32; 2],
         format: DXGI_FORMAT,
         pq: bool,
+        flight: &mut Option<Held>,
     ) -> Option<ID3D12Resource> {
         let primed = std::mem::take(&mut self.primed);
         let view = input.view()?;
@@ -416,7 +417,10 @@ impl Generator {
             if new {
                 self.context = Some(Arc::new(Mutex::new(Context::new(device, key)?)));
             }
-            let mut context = super::submit::lock(self.context.as_ref().unwrap());
+            // A failed dispatch can already have recorded work. A missing view or failed creation used no context.
+            let held = self.context.as_ref().unwrap();
+            *flight = Some(held.clone());
+            let mut context = super::submit::lock(held);
             // SAFETY: owned HUD-less target. Restore its state even if an SDK call fails.
             unsafe { framegen::turn(list, picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) };
             let result = context.generate(device, list, swap, input, picture, view, reset);

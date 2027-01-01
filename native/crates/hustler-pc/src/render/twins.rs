@@ -7,6 +7,7 @@
 //!
 //! The twin is not a ring: a second write to the same bytes may overtake the copy of the first. That is right for the reason writing in place is: the
 //! engine never writes what a list in flight still reads.
+// VODKA Continued, 2026-12-31. Detach an idle mirror only after its copies and pending writes have cleared.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Mutex, MutexGuard};
@@ -49,6 +50,10 @@ fn completed(value: u64) -> Result<u64, String> {
 }
 
 impl<C, R> Batches<C, R> {
+    fn idle(&self) -> bool {
+        self.unsignaled.is_none() && self.ready == self.sent.len()
+    }
+
     fn check_signal(&self) -> Result<(), String> {
         if self.unsignaled.is_some() {
             return Err("a previous mirrored upload could not signal its fence".into());
@@ -251,6 +256,25 @@ impl Twins {
         let Some(old) = old else { return };
         // Address reuse must not transfer the old heap's unsent writes to the new one.
         discard(&mut lock(&self.fresh).ranges, cpu, cpu + old.len);
+    }
+
+    /// Only detach a whole idle twin. Never wait behind a copy or take its pending writes.
+    pub(super) fn take_idle(&self, cpu: usize, len: usize, card: &ID3D12Resource) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        let batches = self.batches.try_lock().ok()?;
+        if !batches.idle() {
+            return None;
+        }
+        let mut all = self.all.try_lock().ok()?;
+        let old = all.get(&cpu)?;
+        if old.skip != 0 || old.len != len || old.card.as_raw() != card.as_raw() {
+            return None;
+        }
+        let fresh = self.fresh.try_lock().ok()?;
+        if fresh.stopped || !fresh.ranges.is_empty() {
+            return None;
+        }
+        let twin = all.remove(&cpu)?;
+        Some((twin.card, twin.own))
     }
 
     /// The processor wrote some bytes of a twin, all in one.
@@ -577,6 +601,22 @@ mod tests {
             drop(batches);
             assert_eq!(dropped.get(), removed);
         }
+    }
+
+    #[test]
+    fn idle_copies_require_a_completed_prefix_and_no_failed_signal() {
+        let mut batches = Batches { sent: VecDeque::new(), ready: 0, unsignaled: None };
+        assert!(batches.idle());
+        for value in [1, 2] {
+            batches.submit(Sent { value, commands: (), of: vec![value] }, || {}, || Ok(()), || false).unwrap();
+        }
+        for done in [0, 1, 2] {
+            batches.visit(done, false, false).unwrap();
+            assert_eq!(batches.idle(), done == 2);
+        }
+        let failed = Sent { value: 3, commands: (), of: vec![3] };
+        assert!(batches.submit(failed, || {}, || Err("signal".into()), || false).is_err());
+        assert!(!batches.idle());
     }
 
     #[test]

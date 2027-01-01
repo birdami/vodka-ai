@@ -35,6 +35,7 @@ struct Chunks {
 
 pub(crate) struct Uploads {
     device: ID3D12Device,
+    unrestricted_pitch: bool,
     chunks: Mutex<Chunks>,
     frame: AtomicU64,
     // VODKA Continued, 2026-12-28. Count the payload copied out of the
@@ -48,9 +49,51 @@ impl Renderer {
     }
 }
 
+// VODKA Continued, 2026-12-31. Use less padding on dedicated color uploads when the device allows it.
+// VODKA Continued, 2026-12-31. Check the padded upload size at the pool boundary.
+/// Keep 64-byte row alignment for CPU writes. Both layouts must use a dedicated buffer at offset zero.
+fn upload_pitch(unrestricted: bool, format: u32, width: u32, row: u64, rows: u32, layers: u32) -> u64 {
+    if unrestricted
+        && layers == 1
+        && matches!(
+            DXGI_FORMAT(format as i32),
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        )
+        && row == u64::from(width) * 4
+        && row.next_multiple_of(64) * u64::from(rows) > CHUNK
+    {
+        row.next_multiple_of(64)
+    } else {
+        row.next_multiple_of(256)
+    }
+}
+
+#[test]
+fn only_supported_dedicated_color_uploads_use_less_padding() {
+    for format in [28, 29, 87, 91] {
+        assert_eq!(upload_pitch(true, format, 1025, 4100, 1024, 1), 4160);
+        assert_eq!(upload_pitch(false, format, 1025, 4100, 1024, 1), 4352);
+    }
+    // The payload fits in a chunk, but even the shorter padded rows still need a dedicated upload.
+    assert_eq!(upload_pitch(true, 28, 1025, 4100, 1023, 1), 4160);
+    assert_eq!(upload_pitch(true, 28, 1365, 5460, 768, 1), 5504);
+    assert_eq!(upload_pitch(false, 28, 1365, 5460, 768, 1), 5632);
+    // Keep the original pitch if shorter rows would move a dedicated upload into the pool.
+    assert_eq!(upload_pitch(true, 28, 976, 3904, 1040, 1), 4096);
+    assert_eq!(upload_pitch(true, 28, 1025, 4100, 256, 1), 4352);
+    assert_eq!(upload_pitch(true, 28, 1025, 4100, 1024, 2), 4352);
+    assert_eq!(upload_pitch(true, 28, 1025, 4112, 1024, 1), 4352);
+    assert_eq!(upload_pitch(true, 71, 1025, 4100, 1024, 1), 4352);
+    assert_eq!(upload_pitch(true, 28, 1920, 7680, 1080, 1), 7680);
+}
+
 impl Uploads {
     pub(super) fn new(device: &ID3D12Device) -> Uploads {
-        Uploads { device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0), copied: AtomicU64::new(0) }
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS13::default();
+        // SAFETY: query this device into the matching feature structure.
+        let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13, (&raw mut options).cast(), size_of_val(&options) as u32) };
+        let unrestricted_pitch = asked.is_ok() && options.UnrestrictedBufferTextureCopyPitchSupported.as_bool();
+        Uploads { device: device.clone(), unrestricted_pitch, chunks: Mutex::default(), frame: AtomicU64::new(0), copied: AtomicU64::new(0) }
     }
 
     /// Room for bytes of one list: the buffer and the place in it.
@@ -590,8 +633,8 @@ impl Recorder {
             if row == 0 || width == 0 || rows == 0 || layers == 0 {
                 return Ok(());
             }
-            let pitch = row.next_multiple_of(256);
             let r = self.shared();
+            let pitch = upload_pitch(r.uploads.unrestricted_pitch, format, width, row, rows, layers);
             let (m, at) = r.uploads.take(pitch * u64::from(rows) * u64::from(layers), 512)?;
             let source = get::<usize>(from + end::OBJECT);
             for i in 0..u64::from(rows) * u64::from(layers) {

@@ -370,6 +370,12 @@ impl Mapper {
         unsafe { self.fence.GetCompletedValue() }
     }
 
+    /// A removed device or an interrupted batch cannot certify a background release.
+    pub(super) fn completed_unmaps(&self) -> Option<u64> {
+        let done = self.done();
+        (done != u64::MAX && !self.telling.is_poisoned() && !self.pending.is_poisoned()).then_some(done)
+    }
+
     /// Waits until everything asked for so far is done: before a buffer or a heap of it goes.
     pub(super) fn settle(&self) {
         let _ = self.tell();
