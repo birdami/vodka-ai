@@ -89,6 +89,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     }
     // SAFETY: just mapped, and no title code has run.
     unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
+    // SAFETY: as above.
+    unsafe { crate::console_insn::patch_inserts(loaded.base(), &loaded.info) }?;
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -111,6 +113,8 @@ pub fn own_program(info: ImageInfo, path: PathBuf) -> Result<LoadedImage> {
     let own = LoadedImage { module, path, info };
     // SAFETY: mapped, and none of its code has run.
     unsafe { crate::console_insn::patch_clzero_loops(own.base(), &own.info) }?;
+    // SAFETY: as above.
+    unsafe { crate::console_insn::patch_inserts(own.base(), &own.info) }?;
     Ok(own)
 }
 
