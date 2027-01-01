@@ -794,6 +794,39 @@ fn a_texture_in_the_titles_memory_follows_what_the_title_writes() {
     assert!(b.gpu.complaints().is_empty());
 }
 
+/// Refreshing a handle from a newly published view re-reads it at most once a frame and never when nobody asked for the address yet.
+#[test]
+fn a_view_publication_refreshes_a_known_plain_texture_at_most_once_a_frame() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let files: Vec<File> = (0..2).map(|n| File::new(described(3, 64, 64, 1, 1, 28), 71 + n)).collect();
+    let mut memory = files[0].tiled.clone();
+    let at = memory.as_ptr() as u64;
+    let key = files[0].key;
+    f.refresh_plain(at, &key);
+    f.settle();
+    assert_eq!(f.known(at, &key), None, "a refresh does not start a handle nobody asked for");
+    let handle = f.plain(at, &key).expect("a handle");
+    f.settle();
+    b.holds(handle, &files[0], 0);
+    memory.copy_from_slice(&files[1].tiled);
+    let before = f.counts.plain.load(Relaxed);
+    f.refresh_plain(at, &key);
+    f.refresh_plain(at, &key);
+    f.settle();
+    assert_eq!(f.counts.plain.load(Relaxed), before + 1, "one read for two publications in the frame");
+    b.holds(handle, &files[1], 0);
+    f.refresh_plain(at, &key);
+    f.settle();
+    assert_eq!(f.counts.plain.load(Relaxed), before + 1, "still the same frame");
+    f.frame.fetch_add(1, Relaxed);
+    f.refresh_plain(at, &key);
+    f.settle();
+    assert_eq!(f.counts.plain.load(Relaxed), before + 2, "the next frame may read again");
+    b.quiet();
+}
+
 /// What each slot heard last: the texture it shows, and whether it waits for another.
 #[derive(Default)]
 struct Last(Mutex<[(Option<ID3D12Resource>, bool); 6]>, AtomicU64);

@@ -1147,6 +1147,27 @@ impl Views {
         unsafe { self.record(place, record) };
     }
 
+    /// The engine wrote its persistent record `place`, at `record`, through its view function. A placed texture view has no resource
+    /// object, so no `made` or `written` tells the books that the memory it covers may have been written again. A newly published view over
+    /// a handle that was read before has the memory read again once.
+    ///
+    /// # Safety
+    /// As [`Self::read`].
+    pub(crate) unsafe fn published(&self, place: u32, record: u64) {
+        // SAFETY: the caller's.
+        let words = unsafe { get::<Words>(record as usize) };
+        if place < TITLE
+            && let Some((resource, address)) = records::placed_texture(&self.shapes, &words)
+        {
+            let address = self.space.title_address(address);
+            if address != 0 && !files::is_handle(address) {
+                self.files.refresh_plain(address, &resource);
+            }
+        }
+        // SAFETY: the caller's.
+        unsafe { self.record(place, record) };
+    }
+
     /// The engine wrote its persistent record `place`, at `record`.
     ///
     /// # Safety
@@ -2948,6 +2969,124 @@ mod tests {
         assert!(v.is_kept(slot) && v.shown(slot).is_some());
         v.turn(slot, None);
         assert!(!v.is_kept(slot) && v.shown(slot).is_none());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    /// A newly published persistent placed texture view over memory that already has a handle shows the memory's new picture once it is
+    /// read, without waiting for `look_over` to notice the write. Repeating an unchanged view keeps the texture that is already there.
+    #[test]
+    fn a_new_placed_view_over_rewritten_memory_reads_it_again() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        use crate::render::files_tiles::{self as tiles, tests as painted};
+        const READS: &str = "Texture2D<float4> of : register(t0); RWByteAddressBuffer o : register(u0);
+            [RootSignature(\"DescriptorTable(SRV(t0)), UAV(u0)\")] [numthreads(4, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+                uint4 c = uint4(of.Load(int3(i, 3, 0)) * 255.0 + 0.5); o.Store(4 * i, c.x | c.y << 8 | c.z << 16 | c.w << 24); }";
+        let Some(gpu) = Gpu::get() else { return };
+        // Compile beside the process: `pipelines::tests::compiled` sets its manifest dir, which is a path of another system under cross-builds.
+        let dir = std::env::temp_dir().join(format!("hustler_placed_view_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp folder");
+        let hlsl = dir.join("read.hlsl");
+        let dxil = dir.join("read.dxil");
+        std::fs::write(&hlsl, READS).expect("write shader source");
+        let dxc = std::env::var_os("DXC").or_else(|| option_env!("DXC").map(Into::into)).unwrap_or_else(|| "dxc".into());
+        let run = std::process::Command::new(&dxc)
+            .current_dir(&dir)
+            .args(["-T", "cs_6_6", "-E", "main", "-Fo"])
+            .arg(&dxil)
+            .arg(&hlsl)
+            .output()
+            .expect("start dxc");
+        assert!(run.status.success(), "dxc failed: {}", String::from_utf8_lossy(&run.stderr));
+        let code = std::fs::read(&dxil).expect("read shader binary");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let space = Arc::new(Space::new(&gpu.device).expect("space"));
+        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let tables = Arc::new(Mapped::new(&gpu.device, WORDS + 65536).expect("tables"));
+        let files = Files::new(&gpu.device).expect("the books");
+        let v = Views::new(&gpu.device, space.clone(), textures, tables, files.clone()).expect("views");
+        let shape = painted::described(3, 256, 256, 1, 9, 28);
+        let layout = tiles::layout(&shape).expect("a layout");
+        let (a, rows_a) = painted::painted(&layout, 3);
+        let (b, rows_b) = painted::painted(&layout, 4);
+        let row = |rows: &std::collections::BTreeMap<(u32, u32), Vec<u8>>| rows[&(0, 0)][3 * 4 * 256..][..16].to_vec();
+        let mut memory = a.clone();
+        let at = memory.as_ptr() as u64;
+        let records = vec![0u64; 4 * 128];
+        let heap = records.as_ptr() as u64;
+        let device = Writer::new(v.clone(), (&raw const heap) as usize);
+        let record = |slot: u32| heap + 32 * u64::from(slot);
+        let publish = |slot: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[2], desc[4], desc[5]) = (28, 4, 0x1688, 0, u32::MAX);
+            (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+            device.placed(record(slot), false, &shape, &desc);
+            // SAFETY: a record in memory of this test's.
+            unsafe { v.published(slot, record(slot)) };
+        };
+        let out = 20u64 << 30;
+        space.hold(out, 4096).expect("held");
+        let signature: ID3D12RootSignature = unsafe { gpu.device.CreateRootSignature(0, &code) }.expect("a signature");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // SAFETY: a program of ours with its own signature.
+        let state: ID3D12PipelineState = unsafe { gpu.device.CreateComputePipelineState(&desc) }.expect("a pipeline");
+        let reads = |slot: u32| -> Vec<u8> {
+            // SAFETY: heaps, views and memory that live until the list has run.
+            gpu.run(|l| unsafe {
+                l.SetDescriptorHeaps(&v.heaps());
+                l.SetComputeRootSignature(&signature);
+                l.SetPipelineState(&state);
+                l.SetComputeRootDescriptorTable(0, v.card(slot));
+                l.SetComputeRootUnorderedAccessView(1, space.va(out));
+                l.Dispatch(1, 1, 1);
+            });
+            let (buffer, at) = space.place(out).expect("memory");
+            gpu.read_buffer(buffer, at, 16)
+        };
+        let shown_tex = |slot: u32| {
+            v.keeps[slot as usize % SHARDS].0.lock().unwrap().get(&slot).and_then(|k| match k {
+                Keep::File(t) => Some(t.resource() as *const ID3D12Resource as usize),
+                _ => None,
+            })
+        };
+
+        publish(100);
+        assert!(v.is_coming(100));
+        files.settle();
+        assert!(!v.is_coming(100));
+        assert_eq!(reads(100), row(&rows_a), "the first view shows picture A");
+
+        // The memory is written again and a new persistent view over it has the same description: it shows B, and the first slot follows.
+        files.frame();
+        memory.copy_from_slice(&b);
+        publish(101);
+        assert!(v.is_coming(101), "the new view must wait for the memory to be read again");
+        files.settle();
+        assert!(!v.is_coming(101) && !v.is_coming(100));
+        assert_eq!(reads(101), row(&rows_b), "the new view shows picture B, not A");
+        assert_eq!(reads(100), row(&rows_b), "the older slot showing the handle shows B too");
+
+        // In a later frame, the same place written anew with the same view after a write does the same.
+        files.frame();
+        memory.copy_from_slice(&a);
+        publish(100);
+        assert!(v.is_coming(100), "a rewritten persistent view must wait for the memory to be read again");
+        files.settle();
+        assert!(!v.is_coming(100) && !v.is_coming(101));
+        assert_eq!(reads(100), row(&rows_a), "rewritten slot shows picture A");
+        assert_eq!(reads(101), row(&rows_a), "slot 101 shows picture A too");
+
+        // The same words with unchanged memory again in that frame do not make another texture.
+        let before = shown_tex(101);
+        publish(101);
+        files.settle();
+        assert!(!v.is_coming(101));
+        assert_eq!(reads(101), row(&rows_a));
+        assert_eq!(shown_tex(101), before, "unchanged memory keeps its texture");
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

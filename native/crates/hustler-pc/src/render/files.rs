@@ -484,6 +484,8 @@ struct Plain {
     left: bool,
     /// No slot has shown it since this frame.
     alone: Option<u64>,
+    /// The frame in which a view publication last started a read of it (`u64::MAX`: none).
+    refreshed: u64,
 }
 
 /// A slot, its turn, and the words of its view (`None`: all of the texture).
@@ -1164,7 +1166,7 @@ impl Files {
             Some(&handle) => handle,
             None => {
                 let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None });
+                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None, refreshed: u64::MAX });
                 let handle = books.insert(r)?;
                 books.plain.insert((address, key), handle);
                 handle
@@ -1177,6 +1179,27 @@ impl Files {
             self.read_again(handle, r);
         }
         Some(handle)
+    }
+
+    /// A persistent view of memory was published anew over an address that already has a handle: read what lies there again once in
+    /// the frame, so a slot written with this view shows it rather than what was there before. Slots that show the handle already are
+    /// not made to wait (`WORTH` is not set on them), and reads are at most one a frame and never two on top of each other.
+    pub(crate) fn refresh_plain(&self, address: u64, desc: &[u32; 14]) {
+        let key = tiles::key(desc);
+        let frame = self.frame.load(Relaxed);
+        let mut books = self.books();
+        let Some(&handle) = books.plain.get(&(address, key)) else { return };
+        let Some(r) = books.get(handle) else { return };
+        if r.flying != 0 {
+            return;
+        }
+        let Some(p) = r.own.as_mut() else { return };
+        p.left = false;
+        if p.refreshed == frame {
+            return;
+        }
+        p.refreshed = frame;
+        self.read_again(handle, r);
     }
 
     /// The same if somebody asked for it before.
