@@ -301,6 +301,9 @@ fn set_up() -> Result<Option<usize>, String> {
 fn crashes(at: &Folders, base: usize) {
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(at.data.join("crashes.log"));
+    if !larp_loader::step_over_stall_break(title::BUILD, base) {
+        tracing::warn!("the title's stop for streaming that is stuck is not where it was: it would end the game");
+    }
     if variable("LARP_PARACHUTE_GUARD").is_some_and(|on| on.trim() == "1") {
         // (A mission in which the engine reads past the end of what a parachute has.)
         let on = larp_loader::enable_parachute_guard(title::BUILD, base);
