@@ -446,10 +446,9 @@ impl<'a> Capture<'a> {
                 self.surface((1, 96), false, size, &[26, 28, 29, 87, 10, 2])
                     .ok_or("Missing reflection material.")?,
             );
-            reads.push(
-                self.surface((0, 688), false, [1, 1], &[2, 10, 16, 26, 34, 41, 54])
-                    .ok_or("Missing reflection exposure.")?,
-            );
+            if let Some(exposure) = self.surface((0, 688), false, [1, 1], &[2, 10, 16, 26, 34, 41, 54]) {
+                reads.push(exposure);
+            }
             let scales = self.structured(SCALES, 8).ok_or("Missing energy scales.")?;
             let frame = self
                 .buffer(FRAME, 0x194)

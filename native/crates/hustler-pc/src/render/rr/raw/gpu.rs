@@ -47,13 +47,18 @@ impl Passes {
                 scales,
                 frame,
             } => {
-                let [samples, material, exposure] = reads else {
-                    return Err("Missing raw energy inputs.");
+                let (samples, material, exposure) = match reads {
+                    [samples, material] => (samples, material, None),
+                    [samples, material, exposure] => (samples, material, Some(exposure)),
+                    _ => return Err("Missing raw energy inputs."),
                 };
                 texture(0, samples);
                 rays.bind(views, first + 1, consumer);
                 texture(2, material);
-                texture(3, exposure);
+                match exposure {
+                    Some(exposure) => texture(3, exposure),
+                    None => views.null(first + 3, 4),
+                }
                 let raw = |address, count| BufferView {
                     unordered: false,
                     form: Form::Raw,
