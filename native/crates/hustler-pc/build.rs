@@ -124,6 +124,7 @@ const PROGRAMS: &[(&str, &str, &str)] = &[
     ("8f9eb68d0c6dd5cf.compute", "compute", ""),
     ("93cbd0fbe56c13e3.compute", "compute", ""),
     ("940c2635dc1312f4.compute", "compute", "-enable-16bit-types"),
+    ("ab5455fc6abb804f.compute", "compute", ""),
     ("b7a81f5b96f4ca93.mesh", "mesh", ""),
     ("b8f3f7979d6bbc50.compute", "compute", ""),
     ("bad01f53f53248e5.compute", "compute", ""),
