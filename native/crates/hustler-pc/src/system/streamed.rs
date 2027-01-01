@@ -726,10 +726,11 @@ impl<'a> TextureShrink<'a> {
         samples.last = Some(now);
 
         let active = self.flag.load(Relaxed) != 0;
-        let reading = memory();
+        let reading = memory().filter(|&[_, budget]| budget != 0);
         let next = match reading {
             Some(usage) => should_shrink_textures(active, usage),
-            // Keep an active step-down through one missed sample, but don't rely on stale pressure indefinitely.
+            // Keep an active step-down through one missed or zero-budget sample,
+            // but don't rely on stale pressure indefinitely.
             None => active && !samples.missed_last,
         };
         samples.missed_last = reading.is_none();
@@ -746,8 +747,9 @@ impl<'a> TextureShrink<'a> {
 
 fn should_shrink_textures(active: bool, [used, budget]: [u64; 2]) -> bool {
     const RECOVERY: u64 = 512 << 20;
+    // A zero budget is missing or invalid and must not trigger a false shrink.
     // Small card budgets need a reachable recovery margin too.
-    used > budget || (active && budget - used < RECOVERY.min(budget / 8))
+    budget > 0 && (used > budget || (active && budget - used < RECOVERY.min(budget / 8)))
 }
 
 /// Let the engine choose texture dimensions for subsequent lists. The pool allocates every

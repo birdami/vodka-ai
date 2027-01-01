@@ -438,6 +438,14 @@ fn texture_stepdown_requires_pressure_and_waits_for_headroom() {
 }
 
 #[test]
+fn texture_stepdown_ignores_zero_budget() {
+    assert!(!should_shrink_textures(false, [1, 0]));
+    assert!(!should_shrink_textures(true, [1, 0]));
+    assert!(!should_shrink_textures(false, [0, 0]));
+    assert!(!should_shrink_textures(true, [0, 0]));
+}
+
+#[test]
 fn texture_stepdown_scales_recovery_for_small_budgets() {
     for (cap, margin) in [(512_u64, 64_u64), (1024, 128), (1536, 192), (2048, 256)] {
         let budget = cap << 20;
@@ -540,4 +548,40 @@ fn texture_stepdown_preserves_full_chunk_sizes_and_pool_addresses() {
     }
     p.give_back(list.list());
     assert!(is_empty(&p) && WRONG.get() == 0);
+}
+
+#[test]
+fn zero_budget_poll_uses_missed_sample_grace_period() {
+    let flag = AtomicU8::new(0);
+    let shrink = TextureShrink::opt_in(Some("1"), || &flag).unwrap();
+    let mut now = Instant::now();
+    let budget = 7_168_u64 << 20;
+    let over = 7_200_u64 << 20;
+    let recovered = budget - (512_u64 << 20);
+    let mut tick = |sample: Option<[u64; 2]>| {
+        now += Duration::from_secs(1);
+        shrink.poll(now, || sample);
+        flag.load(Relaxed)
+    };
+
+    // Initially inactive stays off on zero budget.
+    assert_eq!(tick(Some([over, 0])), 0);
+
+    // Single zero budget between over-budget polls stays on (on -> on -> on).
+    assert_eq!(tick(Some([over, budget])), 1);
+    assert_eq!(tick(Some([over, 0])), 1);
+    assert_eq!(tick(Some([over, budget])), 1);
+
+    // Two consecutive zero-budget polls release after one grace poll (on -> on -> off).
+    assert_eq!(tick(Some([over, 0])), 1);
+    assert_eq!(tick(Some([over, 0])), 0);
+
+    // Mixed None then zero-budget poll releases after one grace poll (on -> on -> off).
+    assert_eq!(tick(Some([over, budget])), 1);
+    assert_eq!(tick(None), 1);
+    assert_eq!(tick(Some([over, 0])), 0);
+
+    // Valid recovery below margin disables immediately (on -> off).
+    assert_eq!(tick(Some([over, budget])), 1);
+    assert_eq!(tick(Some([recovered, budget])), 0);
 }
