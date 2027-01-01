@@ -5,6 +5,7 @@ import { compactGpuName, displayChoice, el, formatChoiceLabel, formatSliderReado
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderFitHint } from '../../vram-fit'
+import { newsTag } from '../../whats-new'
 import { settingCopy } from './copy'
 import { presetControls } from './presets'
 
@@ -25,8 +26,11 @@ function verdict(fit: ConfigFit, preset?: string): string {
 
 export function renderGraphicsTop(fit: ConfigFit): string {
   const { current, group, undo } = presetControls(false)
-  const label = fit.budget_gb ? `<div class="preset-label">${tx('Quality preset')}</div>` : ''
-  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${renderFitHint(fit)}${undo}</div>
+  const news = newsTag('preset')
+  const tag = news ? ` <small class="row-tag news" data-news="preset">${tx(news)}</small>` : ''
+  const label = fit.budget_gb ? `<div class="preset-label">${tx('Quality preset')}${tag}</div>` : ''
+  // Without a budget the headline is the presets' label.
+  return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}${label ? '' : tag}</h1>${renderFitHint(fit)}${undo}</div>
     ${label}${group}`
 }
 

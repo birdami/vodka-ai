@@ -33,7 +33,7 @@ function fixture(arch = 'ampere') {
     t, tx: t, listSeparator: () => ', ', esc: String, icons: {}, launchFields, consoleField: launchFields.find(f => f.key === 'console'),
     isLaunchModified: () => false, defaultUpscalerMode, outputSize, segmentedTitleControls,
     isNvidiaGpu: () => arch !== 'rdna3', isBusyProcess: () => false, getFieldDimState: () => ({ disabled: false }),
-    clearTrimUndo() {}, compactGpuName: String, renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
+    clearTrimUndo() {}, newsTag: () => undefined, compactGpuName: String, renderFitHint: () => '', renderResolutionSelectHtml: () => app.defaultResolutionLabel(),
     renderProfileSelect: () => '<select>',
     forkDefaultProfile() { app.config.activeProfile = 'Mine' },
     refreshSettingsViewPreservingFocus() {}, saveConfig: async () => {},
@@ -59,6 +59,16 @@ function assertCustom(html, active, enabled) {
   assert.equal(button.includes('disabled'), !enabled)
   assert.equal(button.includes('title="Restore custom settings"'), enabled)
 }
+
+test('the presets above the list show their tag once, with and without a VRAM budget', () => {
+  const app = fixture()
+  for (const fit of [{}, { budget_gb: 12, reasons: [] }]) {
+    app.newsTag = () => undefined
+    assert.doesNotMatch(app.renderGraphicsTop(fit), /data-news/)
+    app.newsTag = key => key === 'preset' ? 'Updated' : undefined
+    assert.equal(app.renderGraphicsTop(fit).match(/<small class="row-tag news" data-news="preset">Updated<\/small>/g)?.length, 1)
+  }
+})
 
 // Use the rendered action and profile to exercise the same dispatcher as a button click.
 async function clickPreset(app, id, html = app.renderGraphicsTop({})) {
