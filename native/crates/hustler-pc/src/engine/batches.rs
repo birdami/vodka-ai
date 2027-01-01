@@ -8,6 +8,11 @@
 //! says which, 4 without it; `0` or `1` leaves it as the engine has it. A note is 38.5 KB.
 //!
 //! (Found and first made in Lumice/warp-linux, by way of larp-zen3; in the earlier layer in `jobpool.rs`.)
+#[path = "vehfree.rs"]
+mod vehfree;
+#[path = "vehlock.rs"]
+mod vehlock;
+
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 
 /// The call that asks how large the pool is to be, and the engine's function it is to: that knows it for all of its pools.
@@ -60,6 +65,7 @@ extern "system" fn size(table: usize, buckets: u32, pool: u32, usual: u32) -> u3
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+    vehfree::install(base);
     match times(std::env::var("LARP_JOBPOOL_SCALE").ok().as_deref()) {
         Ok(1) => return Ok(()),
         Ok(_) => {}
