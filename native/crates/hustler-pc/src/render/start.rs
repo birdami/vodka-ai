@@ -12,7 +12,7 @@
 // VODKA Continued, 2026-12-31. Release startup history before processing learned pipeline batches.
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -45,6 +45,21 @@ use super::submit::Submission;
 use super::textures::Textures;
 use super::views::{Views, Writer};
 use crate::system::window;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CacheDisabled {
+    #[allow(dead_code)]
+    pub(crate) reason: String,
+    pub(crate) suspects: Vec<String>,
+    #[allow(dead_code)]
+    pub(crate) folder: PathBuf,
+}
+
+static CACHE_DISABLED: OnceLock<CacheDisabled> = OnceLock::new();
+
+pub(crate) fn cache_disabled() -> Option<&'static CacheDisabled> {
+    CACHE_DISABLED.get()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CacheProbe {
@@ -115,13 +130,84 @@ pub(super) fn known(places: &Places) -> Vec<PathBuf> {
     vec![places.programs.with_extension("pipelines"), prepare::own_list(places), places.pipelines.join("created-pipelines.bin")]
 }
 
+static RESET_ONCE: OnceLock<Result<bool, String>> = OnceLock::new();
+
+/// Runs `LARP_PC_RENDER_RESET_CACHE=1` at most once per process launch before any
+/// offline prepare or cache open. Returning `Err` tells `kept()` not to open stale blobs.
+pub(super) fn reset_cache_once(folder: &Path) -> Result<bool, String> {
+    RESET_ONCE
+        .get_or_init(|| {
+            if !std::env::var("LARP_PC_RENDER_RESET_CACHE").is_ok_and(|v| v.trim() == "1") {
+                return Ok(false);
+            }
+            match compiled::reset_cache(folder) {
+                Ok(removed) => {
+                    tracing::info!(
+                        removed,
+                        folder = %folder.display(),
+                        "PC renderer: reset compiled pipeline cache (LARP_PC_RENDER_RESET_CACHE=1)"
+                    );
+                    Ok(true)
+                }
+                Err(why) => {
+                    tracing::warn!(
+                        why,
+                        folder = %folder.display(),
+                        "PC renderer: failed to reset compiled pipeline cache; skipping disk cache for this launch"
+                    );
+                    Err(why)
+                }
+            }
+        })
+        .clone()
+}
+
 /// What the driver made of pipelines in earlier runs, and what those drew with. Without a folder, or if somebody else is at its files, the renderer
 /// does without: all is compiled at its first use.
 pub(super) fn kept(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: Option<&Path>, limit: usize) -> (Option<Compiled>, Option<Drawn>, Vec<Wanted>) {
     let Some(folder) = folder else { return (None, None, Vec::new()) };
     let say = |why: String| tracing::warn!(why, "PC renderer: pipelines are not kept");
-    let compiled = compiled::card(device).and_then(|head| Compiled::open(folder, head));
-    let compiled = compiled.and_then(|all| sampler_places::hold(device, queue, folder).map(|()| all)).map_err(say).ok();
+    if let Err(why) = reset_cache_once(folder) {
+        say(format!("cache reset failed, skipping disk cache: {why}"));
+        return (None, None, Vec::new());
+    }
+    let compiled = compiled::card(device)
+        .and_then(|head| Compiled::open(folder, head))
+        .map_err(say)
+        .ok()
+        .and_then(|all| {
+            let cache_empty = all.is_empty();
+            match sampler_places::hold(device, queue, folder, cache_empty) {
+                Ok(()) => Some(all),
+                Err(sampler_places::HoldError::Mismatch(why)) => {
+                    let suspects = sampler_places::detect_overlays();
+                    let _ = CACHE_DISABLED.set(CacheDisabled {
+                        reason: why.clone(),
+                        suspects: suspects.clone(),
+                        folder: folder.to_owned(),
+                    });
+                    say(why);
+                    if suspects.is_empty() {
+                        tracing::warn!(
+                            folder = %folder.display(),
+                            "PC renderer: sampler order mismatch disabled disk shader cache; disable overlays or launch once with LARP_PC_RENDER_RESET_CACHE=1"
+                        );
+                    } else {
+                        let list = suspects.join(", ");
+                        tracing::warn!(
+                            suspects = %list,
+                            folder = %folder.display(),
+                            "PC renderer: sampler order mismatch disabled disk shader cache; suspected overlays: {list}; disable overlays or launch once with LARP_PC_RENDER_RESET_CACHE=1"
+                        );
+                    }
+                    None
+                }
+                Err(sampler_places::HoldError::Other(why)) => {
+                    say(why);
+                    None
+                }
+            }
+        });
     if compiled.is_some() {
         let off = if card::is_amd() { "stays on for AMD" } else { driver::without_its_own(device) };
         tracing::info!(off, "PC renderer: compiled pipelines are kept in {}; the driver's own cache", folder.display());
