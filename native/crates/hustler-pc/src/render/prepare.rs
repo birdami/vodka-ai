@@ -398,7 +398,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
         ready = ready.with_learned(&own_list(places));
     }
     if let Some(place) = ready.is().filter(|p| amd == p.is_amd() && !(amd && collect::just_collected())) {
-        if !amd {
+        if windows_cache(&place) {
             reads_ahead(place);
         }
         return;
@@ -460,7 +460,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
             // (Compiling has written many times what Windows keeps in memory: what came first is on the drive alone by now.)
-            if let Some(place) = place.filter(|_| !amd) {
+            if let Some(place) = place.filter(windows_cache) {
                 reads_ahead(place);
             }
         }
@@ -482,6 +482,12 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
+}
+
+// A ready marker can cover our own blobs without identifying a Windows cache.
+// Joining an empty name would search the D3DSCache root instead.
+fn windows_cache(place: &Place) -> bool {
+    !place.name.is_empty() && !place.is_amd()
 }
 
 /// Has Windows keep the finished programs in memory if there is room, beside everything else: a draw that wants one waits for the drive otherwise.

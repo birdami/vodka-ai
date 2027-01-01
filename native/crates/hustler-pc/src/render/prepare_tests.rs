@@ -73,6 +73,20 @@ fn warmup_learned_rechecks_changed_lists_and_keeps_default_readiness() {
 /// The other process of [`another_process_compiles_what_is_missing`]: its folder.
 const OTHER: &str = "HUSTLER_TEST_COMPILES";
 
+#[test]
+fn a_ready_marker_without_a_driver_file_needs_no_prefetch() {
+    let folder = test_folder("ready-no-driver-file");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(compiled::LIST), [1; 64]).unwrap();
+    let ready = Ready::new(&folder, Path::new("larp.exe"), b"driver", &[]);
+    ready.say(None).unwrap();
+    let place = ready.is().expect("our own blobs are still ready");
+    assert!(!windows_cache(&place));
+    ready.say(Some(&Place { name: "a1".into(), ..Default::default() })).unwrap();
+    assert!(ready.is_where(|_| true).is_some_and(|p| windows_cache(&p)));
+    assert!(!windows_cache(&Place { name: "amd-12".into(), ..Default::default() }));
+}
+
 /// A PC on which the first version switched Windows' cache off has its word that nothing is missing, and Windows' file is there as it was: 4096 bytes.
 #[test]
 fn what_the_first_version_said_counts_only_if_windows_file_can_have_it() {
