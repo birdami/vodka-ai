@@ -4796,6 +4796,7 @@ fn create(
             tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
         }
         if policy.vendor == crate::vendor::Vendor::Nvidia {
+            nv_cache_notice(driver_source == "wine-skipped");
             let xess_fg = crate::xefg::on();
             let requested = crate::dlssfg::dlss_asked_at_start() || crate::streamline::preload_requested();
             if usage.needs_streamline(xess_fg, requested) {
@@ -22435,6 +22436,56 @@ unsafe extern "system" {
         size: usize,
         written: *mut usize,
     ) -> i32;
+}
+
+/// The minimum `__GL_SHADER_DISK_CACHE_SIZE` (bytes) that holds the title's
+/// NVIDIA driver shader cache under Wine/Proton with room to spare; NVIDIA's
+/// default (~1 GB) is too small and causes the driver to evict the cache and
+/// recompile pipelines on subsequent starts.
+const NV_CACHE_ENOUGH: u64 = 3_000_000_000;
+
+/// Whether NVIDIA's Linux driver shader cache limit is too small for the title:
+/// under Wine/Proton (`wine`, called only under the selected NVIDIA policy)
+/// when `__GL_SHADER_DISK_CACHE_SIZE` (`size`) is unset, unparseable, or below
+/// [`NV_CACHE_ENOUGH`].
+fn nv_cache_too_small(wine: bool, size: Option<&str>) -> bool {
+    wine && size.and_then(|s| s.trim().parse::<u64>().ok()).is_none_or(|b| b < NV_CACHE_ENOUGH)
+}
+
+/// Logs a warning when [`nv_cache_too_small`] is true (e.g. direct Steam/Proton
+/// launches that bypass `linux/run.sh`).
+fn nv_cache_notice(wine: bool) {
+    let size = std::env::var("__GL_SHADER_DISK_CACHE_SIZE").ok();
+    if !nv_cache_too_small(wine, size.as_deref()) {
+        return;
+    }
+    tracing::warn!(
+        size = size.as_deref().unwrap_or("unset"),
+        min_bytes = NV_CACHE_ENOUGH,
+        "NVIDIA driver shader cache limit is too low under Wine/Proton: the driver can drop the title's cache and \
+         recompile on every start. Set __GL_SHADER_DISK_CACHE_SIZE=4026531840 (3.75 GiB) in your launch options"
+    );
+}
+
+#[cfg(test)]
+mod nv_cache_tests {
+    use super::{NV_CACHE_ENOUGH, nv_cache_too_small};
+
+    #[test]
+    fn the_cache_notice_comes_under_wine_on_nvidia_when_the_limit_is_low() {
+        assert!(nv_cache_too_small(true, None));
+        assert!(nv_cache_too_small(true, Some("1073741824")));
+        assert!(nv_cache_too_small(true, Some("big")));
+        assert!(nv_cache_too_small(true, Some("1999999999")));
+        assert!(nv_cache_too_small(true, Some(&(NV_CACHE_ENOUGH - 1).to_string())));
+        assert!(!nv_cache_too_small(true, Some(&NV_CACHE_ENOUGH.to_string())));
+        assert!(!nv_cache_too_small(true, Some(" 3221225472 ")));
+        assert!(!nv_cache_too_small(true, Some("4026531840")));
+        assert!(!nv_cache_too_small(true, Some("4294967295")));
+        // Native Windows reads the driver's own setting.
+        assert!(!nv_cache_too_small(false, None));
+        assert!(!nv_cache_too_small(false, Some("1073741824")));
+    }
 }
 
 static WINE: OnceLock<bool> = OnceLock::new();
