@@ -13,7 +13,7 @@
 //! repeated a conditional buffer update (+0x15B5532) and separated the light count and bindings (+0x15B57E3) from the later dispatches
 //! (+0x15B64FF). Waiting for the count did not transfer the first thread's context.
 //!
-//! Off unless asked for. The previous split made shadows too dark. The new cut still needs a matched visual and timing check.
+//! On unless `LARP_PC_JOB_HALVES=0` keeps the job whole. The previous cut made shadows too dark.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 
@@ -62,8 +62,8 @@ enum Asked {
 impl Asked {
     fn of(value: Option<&str>) -> Asked {
         match value.map(str::trim) {
-            None | Some("" | "0") => Asked::Whole,
-            Some("1") => Asked::Halves,
+            Some("0") => Asked::Whole,
+            None | Some("" | "1") => Asked::Halves,
             Some("turns") => Asked::Turns,
             Some(other) => {
                 tracing::warn!("the engine: LARP_PC_JOB_HALVES={other} says nothing: 0, 1 or turns");
@@ -76,7 +76,7 @@ impl Asked {
 /// From the next frame on the job is recorded in halves, or whole. (In halves only if the job's calls are ours: the program was started so.)
 pub(crate) fn choose(on: bool) {
     if on && BASE.load(Acquire) == 0 {
-        tracing::warn!("the engine: the lighting stays whole: halves need a start with LARP_PC_JOB_HALVES=1");
+        tracing::warn!("the engine: the lighting stays whole: halves need a start without LARP_PC_JOB_HALVES=0");
     }
     ON.store(on && BASE.load(Acquire) != 0, Relaxed);
 }

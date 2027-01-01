@@ -2,6 +2,8 @@
 
 ## 1.1.6 Beta 2 - Optional VIrage install and updates
 
+- **Native, lighting:** two threads record the light of a frame at the same time, and both start early. The short first half used to wait at the back and held up the long second one. `LARP_PC_JOB_HALVES=0` records it in one piece as before.
+- **Native, less waiting:** workers without a job sleep at once instead of checking for 30 microseconds, now on every processor. `LARP_PC_JOB_LOOK=30` brings the checks back.
 - **Launcher, Benchmark:** VIrage is now an optional download instead of downloading automatically on the first benchmark run. Install it, check for updates, update to the latest stable GitHub release (verified against its `SHA256SUMS`), or remove it without deleting saved runs. A failed update keeps the installed version. This replaces the pin to one version, which Sinkleberg proposed to raise to 1.1.2 in #1151.
 - **README:** removed the CodeFloe link and added the Radicle web link.
 - **Path tracing and smooth lamp shadows are compiled from their source** during the build. The 74 finished files are gone from the repository; the program contains the same bytes as before. Legacy goes through its list of prepared shaders once after the update.
