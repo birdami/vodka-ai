@@ -58,6 +58,50 @@ pub const XUID: u64 = 0x0009_0000_0000_0001;
 pub const LOCAL_ID: u64 = 1;
 pub(crate) const GAMERTAG: &str = "Player";
 
+fn parse_xuid_env(raw: &str) -> Option<u64> {
+    let digits = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if digits.len() != 16 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok().filter(|&id| id != 0)
+}
+
+fn sanitize_gamertag_env(raw: &str) -> Option<String> {
+    let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let name = clean.trim();
+    // Allow a trailing NUL in a 16-byte classic gamertag buffer.
+    (1..=15).contains(&name.len()).then(|| name.to_owned())
+}
+
+fn identity(id: Option<&str>, name: Option<&str>) -> (u64, String) {
+    (
+        id.and_then(parse_xuid_env).unwrap_or(XUID),
+        name.and_then(sanitize_gamertag_env)
+            .unwrap_or_else(|| GAMERTAG.to_owned()),
+    )
+}
+
+fn active_identity() -> &'static (u64, String) {
+    static ACTIVE: std::sync::OnceLock<(u64, String)> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| {
+        identity(
+            std::env::var("LARP_USER_ID").ok().as_deref(),
+            std::env::var("LARP_GAMERTAG").ok().as_deref(),
+        )
+    })
+}
+
+pub fn active_xuid() -> u64 {
+    active_identity().0
+}
+
+pub fn active_gamertag() -> &'static str {
+    &active_identity().1
+}
+
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
 // Give the opaque handle a stable nonzero-sized address on both runtimes.
@@ -123,10 +167,10 @@ extern "system" fn find_by_local_id(_: This, id: u64, out: *mut Handle) -> HRESU
     found(id == LOCAL_ID, out)
 }
 extern "system" fn get_id(_: This, _: Handle, out: *mut u64) -> HRESULT {
-    put(out, XUID)
+    put(out, active_xuid())
 }
 extern "system" fn find_by_id(_: This, id: u64, out: *mut Handle) -> HRESULT {
-    found(id == XUID, out)
+    found(id == active_xuid(), out)
 }
 extern "system" fn get_is_guest(_: This, _: Handle, out: *mut bool) -> HRESULT {
     put(out, false)
@@ -149,7 +193,7 @@ extern "system" fn get_gamertag(
     const MODERN_SUFFIX: u32 = 2;
     let text = match component {
         MODERN_SUFFIX => "",
-        _ => GAMERTAG,
+        _ => active_gamertag(),
     };
     put_string(text, size, buffer, used)
 }
@@ -327,5 +371,110 @@ mod tests {
         let mut again = null();
         assert_eq!(add_result(&OBJECT, &mut block, &mut again), S_OK);
         assert_eq!(compare(&OBJECT, handle, again), 0);
+    }
+
+    #[test]
+    fn offline_identity_defaults_and_independent_overrides() {
+        let default = (0x0009_0000_0000_0001, "Player".to_owned());
+        assert_eq!(identity(None, None), default);
+        assert_eq!(identity(Some("invalid"), Some(" \t ")), default);
+        assert_eq!(
+            identity(Some("0009000000000002"), None),
+            (XUID + 1, "Player".to_owned())
+        );
+        assert_eq!(identity(None, Some("  Ava\n\0 ")), (XUID, "Ava".to_owned()));
+    }
+
+    #[test]
+    fn xuid_requires_sixteen_hex_digits_and_rejects_zero() {
+        for valid in [
+            "000900000000aBcD",
+            "0x000900000000ABCD",
+            "0X000900000000abcd",
+        ] {
+            assert_eq!(parse_xuid_env(valid), Some(0x0009_0000_0000_abcd));
+        }
+        for invalid in [
+            "",
+            "0x",
+            "0000000000000000",
+            "000900000000001",
+            "00090000000000001",
+            "000900000000000z",
+            "+009000000000001",
+            " 009000000000001",
+        ] {
+            assert_eq!(parse_xuid_env(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn gamertag_fits_classic_buffer_including_terminator() {
+        assert_eq!(sanitize_gamertag_env(" \0 Al\tê\n "), Some("Alê".into()));
+        assert_eq!(sanitize_gamertag_env("123456789012345").unwrap().len(), 15);
+        for invalid in ["", " \r\0\n ", "1234567890123456", "éééééééé"] {
+            assert_eq!(sanitize_gamertag_env(invalid), None);
+        }
+    }
+
+    #[test]
+    fn custom_identity_in_a_fresh_process() {
+        const CHILD: &str = "LARP_XUSER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(active_xuid(), 0x0009_0000_0000_abcd);
+            assert_eq!(active_gamertag(), "Ava");
+            lookup_and_components_agree_with_active_user();
+            return;
+        }
+
+        // Exercise the real environment without mutating a parallel test process.
+        let test = std::thread::current();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test.name().unwrap()])
+            .env(CHILD, "1")
+            .env("LARP_USER_ID", "0x000900000000abCd")
+            .env("LARP_GAMERTAG", "  A\tva ")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn lookup_and_components_agree_with_active_user() {
+        let this = std::ptr::null();
+        let mut id = 0;
+        assert_eq!(get_id(this, user(), &mut id), S_OK);
+        assert_eq!(id, active_xuid());
+        let mut handle = std::ptr::null();
+        assert_eq!(find_by_id(this, id, &mut handle), S_OK);
+        assert_eq!(handle, user());
+        assert_eq!(find_by_id(this, id ^ 1, &mut handle), USER_NOT_FOUND);
+        for component in [0, 1, 2, 3] {
+            let mut buf = [0xff; 16];
+            let mut used = 0;
+            let name = if component == 2 {
+                ""
+            } else {
+                active_gamertag()
+            };
+            assert_eq!(
+                get_gamertag(
+                    this,
+                    user(),
+                    component,
+                    buf.len(),
+                    buf.as_mut_ptr(),
+                    &mut used
+                ),
+                S_OK
+            );
+            assert_eq!(used, name.len() + 1);
+            assert_eq!(&buf[..used - 1], name.as_bytes());
+            assert_eq!(buf[used - 1], 0);
+        }
     }
 }
