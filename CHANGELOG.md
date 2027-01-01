@@ -6,6 +6,7 @@
 - **README:** removed the CodeFloe link and added the Radicle web link.
 - **Path tracing and smooth lamp shadows are compiled from their source** during the build. The 74 finished files are gone from the repository; the program contains the same bytes as before. Legacy goes through its list of prepared shaders once after the update.
 - **Two windows of Native** are named Vodka Continued.
+- **Smoother with DLSS or FSR frame generation.** While it runs, NVIDIA's background shader work stops if Windows Developer Mode is on. On processors with 16 threads or more, the game's own threads also prepare the drawing work instead of extra ones it had to wait for. RTX 3070 8 GB, Ryzen 7 5800X3D, Series S, 1440p, DLSS Balanced, frame generation 2x, four drives each: 13 instead of 41 slow frames (over 50 ms) a minute, 1% low 19.2 instead of 16.4 real FPS, average 27.5 instead of 27.9. Nothing changes without frame generation. `LARP_DEFER_LISTS=1` and `LARP_D3D12_BG_MODE=default` bring the old way back.
 
 ## 1.1.6 Beta 1 - Native: less work for the processor, and fixes for water and frame generation
 

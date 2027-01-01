@@ -3725,6 +3725,7 @@ pub(crate) fn thin_on() -> bool {
 /// translates from them).
 pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
+    crate::host::sync_background_mode();
 }
 
 /// The lists to run for a submission of the title's `lists`: with calls

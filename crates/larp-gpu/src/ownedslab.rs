@@ -8,10 +8,10 @@
 //! 2,320 (640 ms). Placing a buffer in a heap made already takes
 //! microseconds.
 //!
-//! Local copies use separate heaps for GPU-owned and uploaded buffers.
+//! Local and spilled copies each separate GPU-owned and uploaded buffers.
 //! A resource's private COM tag retires its range on final release. After
 //! outstanding submissions finish, reuse starts with a GPU clear before any reads or uploads.
-//! Shared buffers and the opt-out path only place into fresh ranges.
+//! Mapped staging buffers and the opt-out path only place into fresh ranges.
 //! Larger copies and failed placements fall back to committed buffers.
 //! Growth stays within twice the live bytes plus [`SLACK`] ([`may_grow`]).
 
@@ -20,6 +20,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::host::TitleBacking;
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
@@ -58,6 +59,17 @@ struct Book {
     counts: &'static Counts,
     capacity: u64,
     published: bool,
+}
+
+impl Book {
+    fn reserve(counts: &'static Counts, capacity: u64, allow: impl FnOnce(u64) -> bool) -> Option<Self> {
+        let _admission = std::ptr::eq(counts, &COUNTS).then(crate::cardmem::copy_admission);
+        if !allow(capacity) {
+            return None;
+        }
+        counts.reserved.fetch_add(capacity, Relaxed);
+        Some(Self { counts, capacity, published: false })
+    }
 }
 
 impl Drop for Book {
@@ -191,12 +203,11 @@ fn allocate<H: Clone>(
     let live = counts.live.load(Relaxed);
     let reserved = counts.reserved.load(Relaxed);
     let capacity = kind.capacity(bytes, reserved.saturating_sub(live));
-    let admitted = may_grow(live, reserved, bytes, capacity)
-        && (kind == Kind::Shared || allow(capacity));
-    let reservation = admitted.then(|| {
-        counts.reserved.fetch_add(capacity, Relaxed);
-        Book { counts, capacity, published: false }
-    });
+    let reservation = if may_grow(live, reserved, bytes, capacity) {
+        Book::reserve(counts, capacity, |cap| kind == Kind::Shared || allow(cap))
+    } else {
+        None
+    };
     drop(locked);
     drop(gone);
     let mut book = reservation?;
@@ -232,7 +243,7 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS));
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS));
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PoolKind {
+pub(crate) enum PoolKind {
     Owned,
     Uploaded,
 }
@@ -320,6 +331,15 @@ struct ReuseSlabs<H> {
 
 static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
 
+// Mapped staging buffers remain in SHARED. Never recycle their ranges
+// through a GPU-only pool, or count spills against local admission.
+static SPILL_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+    reserved: AtomicU64::new(0),
+};
+static SHARED_REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&SPILL_COUNTS, || false);
+
 fn over_budget() -> bool {
     crate::cardmem::figures().is_some_and(|f| f.over_budget())
 }
@@ -330,12 +350,6 @@ fn tight_over_budget() -> bool {
 
 fn reuse_capacity(tight: bool) -> u64 {
     if tight { 4 << 20 } else { 8 << 20 }
-}
-
-// Refusing a slab sends each buffer to a separate committed allocation,
-// which can cost more memory than growing even on a tight budget.
-fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) -> bool {
-    !explicit || may_grow(cap)
 }
 
 impl<H> ReuseSlabs<H> {
@@ -387,13 +401,10 @@ impl<H: Clone> ReuseSlabs<H> {
         if let Some(hit) = place(&mut pools[pool as usize]) {
             return Some(hit);
         }
-        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
-            || !allow(capacity)
-        {
+        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity) {
             return None;
         }
-        counts.reserved.fetch_add(capacity, Relaxed);
-        let mut book = Book { counts, capacity, published: false };
+        let mut book = Book::reserve(counts, capacity, allow)?;
         drop(pools);
         let heap = make(capacity)?;
         let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
@@ -514,7 +525,17 @@ static PENDING_ZEROS: Mutex<Vec<(ID3D12Resource, u64)>> = Mutex::new(Vec::new())
 static ZEROS_WAITING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn zero_source() -> Option<&'static ID3D12Resource> {
-    ZERO_SOURCE.get_or_init(|| crate::host::host()?.uav_buffer(crate::hostmem::Pool::Copies, LARGEST)).as_ref()
+    ZERO_SOURCE.get_or_init(|| {
+        let host = crate::host::host()?;
+        let pool = crate::hostmem::Pool::Copies;
+        // The first recycled slot can itself be a spill.
+        if !host.uma && budget_gate_enabled() && !crate::cardmem::may_grow(LARGEST)
+            && let Some(source) = host.uav_buffer_at(pool, LARGEST, true)
+        {
+            return Some(source);
+        }
+        host.uav_buffer(pool, LARGEST)
+    }).as_ref()
 }
 
 fn queue_zero<T>(pending: &Mutex<Vec<(T, u64)>>, waiting: &AtomicBool, needs_zero: bool, dst: &T, size: u64)
@@ -544,13 +565,35 @@ pub(crate) fn reserved() -> u64 {
     COUNTS.reserved.load(Relaxed)
 }
 
-fn budget_gate_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_COPY_SLAB_BUDGET").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "perf: gate copy slab growth on card budget (LARP_COPY_SLAB_BUDGET)");
-        on
+fn gate_override(value: Option<&str>) -> Option<bool> {
+    if larp_core::switch::is_on(value) {
+        Some(true)
+    } else if larp_core::switch::is_off(value) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// log_mode runs during host initialization. Cache only the override here,
+// since asking for DXGI figures would re-enter host initialization.
+fn budget_override() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = gate_override(std::env::var("LARP_COPY_SLAB_BUDGET").ok().as_deref());
+        tracing::info!(?asked, "perf: gate copy slab growth on tight budgets (LARP_COPY_SLAB_BUDGET)");
+        asked
     })
+}
+
+fn gate_for(asked: Option<bool>, tight: bool, packed: bool) -> bool {
+    // Direct slabs also run on some larger cards. Once their packing floor
+    // is full, refusing another GPU_UPLOAD slab must not just grow DEFAULT.
+    asked.unwrap_or(tight || packed)
+}
+
+pub(crate) fn budget_gate_enabled() -> bool {
+    gate_for(budget_override(), crate::cardmem::tight_budget(), crate::directslab::at_floor())
 }
 
 fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Vec<Now<H>> {
@@ -569,6 +612,11 @@ fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Vec<Now<
 pub(crate) fn sweep() {
     if !enabled() {
         return;
+    }
+    // Spills can outlive pressure or an explicit override on a large card.
+    if reuse_enabled() && SPILL_COUNTS.kept.load(Relaxed) != 0 {
+        let gone = SHARED_REUSE_SLABS.sweep(|stamp| crate::host::long_ago(stamp, 10_000, 300));
+        crate::host::release_each(gone, |h| h.size);
     }
     let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
     let (ms, frames) = if f.used > f.target() {
@@ -614,13 +662,7 @@ pub(crate) fn log_mode() {
     enabled();
     reuse_enabled();
     bins_enabled();
-    budget_gate_enabled();
-}
-
-fn local_place(size: u64, kind: Kind) -> Option<(ID3D12Heap, u64, Placed)> {
-    let kind = if bins_enabled() { kind } else { Kind::Legacy };
-    let gate = budget_gate_enabled();
-    place_owned(&SLABS, size, enabled(), kind, |cap| growth_allowed(gate, cap, crate::cardmem::may_grow), |cap| make(false, cap))
+    budget_override();
 }
 
 fn place_owned<H: Clone>(
@@ -637,20 +679,21 @@ fn place_owned<H: Clone>(
     allocate(slabs, size, kind, allow, make)
 }
 
-fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
+fn reuse_buffer(
+    size: u64, pool: PoolKind, shared: bool, allow: impl FnOnce(u64) -> bool,
+) -> Option<(ID3D12Resource, Placed)> {
     let host = crate::host::host()?;
-    let tight = crate::cardmem::tight_budget();
-    let slot = REUSE_SLABS.allocate(
-        pool, size, reuse_capacity(tight), !matches!(ZERO_SOURCE.get(), Some(None)),
-        |cap| growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
-        |cap| make(false, cap),
+    let slabs = if shared { &SHARED_REUSE_SLABS } else { &REUSE_SLABS };
+    let slot = slabs.allocate(
+        pool, size, reuse_capacity(crate::cardmem::tight_budget()), !matches!(ZERO_SOURCE.get(), Some(None)),
+        allow, |cap| make(shared, cap, slabs.counts),
     )?;
     let needs_zero = slot.needs_zero;
     if needs_zero {
         zero_source()?;
     }
     let buffer = match pool {
-        PoolKind::Owned => host.owned_title_buffer(size, Some((&slot.heap, slot.offset)))?,
+        PoolKind::Owned => host.owned_title_buffer(size, TitleBacking::Placed(&slot.heap, slot.offset))?,
         PoolKind::Uploaded => host.uav_buffer_from(&slot.heap, slot.offset, size)?,
     };
     let unknown = SlotTag::unknown(slot);
@@ -663,47 +706,66 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     }
     // Clear only the resource width. Padding to the next slot is inaccessible.
     queue_zero(&PENDING_ZEROS, &ZEROS_WAITING, needs_zero, &buffer, size);
-    crate::host::note_buffer("unordered access", &buffer, size);
+    crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
     Some((buffer, Placed { book: None, bytes: 0 }))
 }
 
-pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
-    if !enabled() || size == 0 || size > LARGEST {
+fn shadow_slabs_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers")
+}
+
+/// GPU-only copies. A disabled reuse path spills as a committed resource,
+/// never into the CPU-mapped staging allocator.
+pub(crate) fn copy_slab(
+    size: u64, pool: PoolKind, shared: bool, allow: impl FnOnce(u64) -> bool,
+) -> Option<(ID3D12Resource, Placed)> {
+    if size == 0 || size > LARGEST || !enabled() || (pool == PoolKind::Uploaded && !shadow_slabs_enabled()) {
         return None;
     }
     if reuse_enabled() {
-        return reuse_buffer(size, PoolKind::Owned);
+        return reuse_buffer(size, pool, shared, allow);
     }
-    let (heap, offset, placed) = local_place(size, Kind::Owned)?;
-    let buffer = crate::host::host()?.owned_title_buffer(size, Some((&heap, offset)))?;
-    crate::poolheap::hold(&buffer, &heap).then_some((buffer, placed))
-}
-
-/// Adapted from larpcity/larp#5400. Retain the heap on the resource
-/// itself before publishing it, including when it is a staging buffer
-/// whose lifetime can extend past the shadow's.
-pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(ID3D12Resource, Placed)> {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if size == 0 || size > LARGEST || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers") {
+    if shared {
         return None;
     }
-    if !shared && enabled() && reuse_enabled() {
-        return reuse_buffer(size, PoolKind::Uploaded);
-    }
-    let (heap, offset, placed) = if shared {
-        allocate(&SHARED, size, Kind::Shared, |_| unreachable!(), |cap| make(true, cap))?
-    } else {
-        local_place(size, Kind::Uploaded)?
+    let kind = match pool {
+        PoolKind::Owned => Kind::Owned,
+        PoolKind::Uploaded => Kind::Uploaded,
     };
+    let kind = if bins_enabled() { kind } else { Kind::Legacy };
+    let (heap, offset, placed) = place_owned(&SLABS, size, true, kind, allow, |cap| make(false, cap, &COUNTS))?;
+    let host = crate::host::host()?;
+    let buffer = match pool {
+        PoolKind::Owned => host.owned_title_buffer(size, TitleBacking::Placed(&heap, offset))?,
+        PoolKind::Uploaded => host.uav_buffer_from(&heap, offset, size)?,
+    };
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    if pool == PoolKind::Uploaded {
+        crate::host::note_buffer("unordered access", &buffer, size);
+    }
+    Some((buffer, placed))
+}
+
+/// Adapted from larpcity/larp#5400. Retain the heap on the staging
+/// buffer itself, since its lifetime can extend past the shadow's.
+pub(crate) fn mapped_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
+    if !shadow_slabs_enabled() {
+        return None;
+    }
+    let (heap, offset, placed) = allocate(&SHARED, size, Kind::Shared, |_| unreachable!(),
+        |cap| make(true, cap, &SHARED_COUNTS))?;
     let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
     if !crate::poolheap::hold(&buffer, &heap) {
         return None;
     }
-    crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
+    crate::host::note_buffer("shared", &buffer, size);
     Some((buffer, placed))
 }
 
-fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
+pub(crate) fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
     };
@@ -719,9 +781,8 @@ fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
+fn make(shared: bool, capacity: u64, counts: &Counts) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
-    let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: capacity,
         Properties: properties(shared),
@@ -951,7 +1012,7 @@ mod tests {
             let cap = reuse_capacity(tight);
             assert_eq!(cap, if tight { 4 << 20 } else { 8 << 20 });
             let first = slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
-                |n| growth_allowed(true, n, |bytes| bytes == cap), Some).unwrap();
+                |n| n == cap, Some).unwrap();
             let more = slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
                 |_| unreachable!(), |_| unreachable!()).unwrap();
             assert_eq!(more.heap_id, first.heap_id);
@@ -961,15 +1022,64 @@ mod tests {
     }
 
     #[test]
-    fn tight_over_budget_still_grows_unless_explicitly_gated() {
-        let slabs = reusable(|| true);
-        let cap = reuse_capacity(true);
-        let allocate = |explicit| slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
-            |n| growth_allowed(explicit, n, |_| false), Some);
-        assert!(allocate(true).is_none());
-        let first = allocate(false).unwrap();
-        assert_eq!(first.heap, 4 << 20);
-        assert_eq!(slabs.counts.reserved.load(Relaxed), first.heap);
+    fn pressure_reuses_local_before_spilling_then_clears_and_sweeps_system_slots() {
+        let local = reusable(|| false);
+        let shared = reusable(|| false);
+        let releases = Arc::new(AtomicU64::new(0));
+        let pending = Mutex::new(Vec::new());
+        let waiting = AtomicBool::new(false);
+        let take = |slabs: &'static ReuseSlabs<Arc<Probe>>, pool, allow| {
+            slabs.allocate(pool, ALIGN, ALIGN, true, |_| allow,
+                |_| Some(Arc::new(Probe(slabs, releases.clone()))))
+        };
+        for pool in [PoolKind::Owned, PoolKind::Uploaded] {
+            let first = take(local, pool, true).unwrap();
+            let local_id = first.heap_id;
+            drop(first);
+            let pressure = || take(local, pool, false).or_else(|| take(shared, pool, true)).unwrap();
+            let hit = pressure();
+            assert_eq!((hit.heap_id, hit.needs_zero), (local_id, true));
+            let spill = pressure();
+            assert!(std::ptr::eq(spill.slabs, shared));
+            assert!(!spill.needs_zero);
+            let id = spill.heap_id;
+            let pin = SlotTag::unknown(spill);
+            assert!(shared.sweep(|_| true).is_empty());
+            drop(pin);
+            let again = pressure();
+            assert_eq!((again.heap_id, again.offset), (id, 0));
+            queue_zero(&pending, &waiting, again.needs_zero, &again.heap_id, again.bytes);
+            assert!(waiting.swap(false, AcqRel));
+            assert_eq!(pending.lock().unwrap().pop(), Some((id, ALIGN)));
+            drop((hit, again));
+            assert!(shared.sweep(|_| false).is_empty());
+            let gone = shared.sweep(|_| true);
+            assert_eq!(gone.len(), 1);
+            assert_eq!(shared.counts.reserved.load(Relaxed), ALIGN);
+            drop(gone);
+            assert_eq!(shared.counts.reserved.load(Relaxed), 0);
+            assert_eq!(local.counts.kept.load(Relaxed), ALIGN);
+            drop(local.sweep(|_| true));
+        }
+        assert_eq!(releases.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn slab_gate_uses_tight_budget_unless_overridden() {
+        for tight in [false, true] {
+            let gate = |v| gate_for(gate_override(v), tight, false);
+            assert!(gate_for(None, tight, true));
+            assert!(!gate_for(Some(false), tight, true));
+            for raw in [None, Some(""), Some("unknown")] {
+                assert_eq!(gate(raw), tight);
+            }
+            for raw in ["0", " OFF ", "false"] {
+                assert!(!gate(Some(raw)));
+            }
+            for raw in ["1", " on ", "TRUE"] {
+                assert!(gate(Some(raw)));
+            }
+        }
     }
 
     #[test]
@@ -992,7 +1102,7 @@ mod tests {
                 assert!(matches, "expected every byte to be {expected:#x}");
             }
         };
-        let take = || reuse_buffer(LARGEST, PoolKind::Uploaded).unwrap();
+        let take = || reuse_buffer(LARGEST, PoolKind::Uploaded, false, |_| true).unwrap();
         let (first, placed) = take();
         let _pins: Vec<_> = (1..reuse_capacity(crate::cardmem::tight_budget()) / LARGEST).map(|_| take()).collect();
         assert!(!zeros_waiting());
@@ -1248,8 +1358,8 @@ mod tests {
         assert_eq!(shared.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
         assert_eq!(properties(false).Type, D3D12_HEAP_TYPE_DEFAULT);
         assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
-        assert!(shadow_buffer(0, true).is_none());
-        assert!(shadow_buffer(LARGEST + 1, false).is_none());
+        assert!(mapped_buffer(0).is_none());
+        assert!(copy_slab(LARGEST + 1, PoolKind::Uploaded, false, |_| unreachable!()).is_none());
     }
 
     #[test]

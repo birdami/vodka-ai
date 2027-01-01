@@ -65,7 +65,7 @@ fn priority_enabled() -> bool {
 fn priority(
     device: &ID3D12Device, allocation: &ID3D12Pageable, class: &'static str,
     request: Option<D3D12_RESIDENCY_PRIORITY>, first: &std::sync::Once,
-) {
+) -> bool {
     let result = if let Some(value) = request {
         device.cast::<ID3D12Device1>().and_then(|d| {
             // SAFETY: one whole heap or committed texture, never a placed
@@ -86,11 +86,13 @@ fn priority(
     if let Err(error) = result {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| tracing::warn!(class, %error, "target residency priority unavailable"));
+        return false;
     }
+    request.is_some()
 }
 
-fn heap_class(active: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
-    priority_enabled().then_some(if active {
+fn heap_class(high: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    priority_enabled().then_some(if high {
         D3D12_RESIDENCY_PRIORITY_HIGH
     } else {
         D3D12_RESIDENCY_PRIORITY_NORMAL
@@ -102,11 +104,105 @@ fn committed_class() -> Option<D3D12_RESIDENCY_PRIORITY> {
         .then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
 }
 
-pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bool) {
-    static ACTIVE: std::sync::Once = std::sync::Once::new();
-    static RETIRED: std::sync::Once = std::sync::Once::new();
-    let (name, first) = if active { ("AliasPool", &ACTIVE) } else { ("AliasPool/retired", &RETIRED) };
-    priority(device, heap, name, heap_class(active), first);
+// A driver call owns one heap at a time. None means a writer is in
+// flight. It alone must reconcile any pressure change or retirement that
+// races the call. Never wait for a writer or hold a lock across the call.
+struct Alias {
+    heap: ID3D12Heap,
+    high: Option<bool>,
+}
+
+#[derive(Default)]
+struct Aliases {
+    pressure: crate::cardmem::AliasPressure,
+    active: Vec<Alias>,
+}
+
+impl Aliases {
+    fn register(&mut self, heap: &ID3D12Heap) {
+        if priority_enabled() {
+            self.active.push(Alias { heap: heap.clone(), high: Some(false) });
+        }
+    }
+
+    fn retire(&mut self, heap: &ID3D12Heap) -> Option<Alias> {
+        let i = self.active.iter().position(|a| a.heap.as_raw() == heap.as_raw())?;
+        Some(self.active.swap_remove(i))
+    }
+
+    fn next(&mut self, failed: &[usize]) -> Option<(ID3D12Heap, bool)> {
+        let high = !self.pressure.demoted;
+        let a = self.active.iter_mut().find(|a| a.high == Some(!high) && !failed.contains(&(a.heap.as_raw() as usize)))?;
+        a.high = None;
+        Some((a.heap.clone(), high))
+    }
+
+    /// A promotion that finished after removal must be undone immediately.
+    fn complete(&mut self, heap: &ID3D12Heap, high: bool) -> bool {
+        if let Some(a) = self.active.iter_mut().find(|a| a.heap.as_raw() == heap.as_raw()) {
+            a.high = Some(high);
+            return false;
+        }
+        high
+    }
+}
+
+fn aliases() -> std::sync::MutexGuard<'static, Aliases> {
+    static ALIASES: std::sync::LazyLock<Mutex<Aliases>> = std::sync::LazyLock::new(Mutex::default);
+    ALIASES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_alias(device: &ID3D12Device, heap: &ID3D12Heap, high: bool) -> bool {
+    static HIGH: std::sync::Once = std::sync::Once::new();
+    static NORMAL: std::sync::Once = std::sync::Once::new();
+    priority(device, heap, "AliasPool", heap_class(high), if high { &HIGH } else { &NORMAL })
+}
+
+/// A retired heap will never get another tick. Allow one retry for a
+/// refused demotion without retaining the heap or waiting for Drop.
+fn lower_retired(mut lower: impl FnMut() -> bool) -> bool {
+    lower() || lower()
+}
+
+/// Register under poolheap's STATE, then apply after unlocking. Removing
+/// the registration on retirement also makes the Drop fallback idempotent.
+/// Returns true only when this call applied NORMAL.
+pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bool) -> bool {
+    if active {
+        aliases().register(heap);
+        return false;
+    }
+    let retired = aliases().retire(heap);
+    retired.is_some_and(|a| a.high == Some(true)) && lower_retired(|| set_alias(device, heap, false))
+}
+
+pub(crate) fn alias_pressure(card: Option<crate::cardmem::Figures>, tick: bool) {
+    update_aliases(card, tick, |heap, high| {
+        // Registered heaps always belong to the process-wide host.
+        let device = &crate::host::host().expect("published alias heap").device;
+        set_alias(device, heap, high)
+    });
+}
+
+fn update_aliases(card: Option<crate::cardmem::Figures>, tick: bool, mut apply: impl FnMut(&ID3D12Heap, bool) -> bool) {
+    let mut failed = Vec::new();
+    let mut pool = aliases();
+    pool.pressure.observe(card, tick);
+    while let Some((heap, high)) = pool.next(&failed) {
+        drop(pool);
+        let applied = apply(&heap, high);
+        // Keep the previous priority on failure. Retry on a later sample
+        // without spinning on this heap or skipping the remaining heaps.
+        if !applied {
+            failed.push(heap.as_raw() as usize);
+        }
+        let undo = aliases().complete(&heap, if applied { high } else { !high });
+        if undo {
+            lower_retired(|| apply(&heap, false));
+        }
+        drop(heap);
+        pool = aliases();
+    }
 }
 
 /// The card's copy of the title's graphics heap (`crate::shadow`, some 174 MB):
@@ -366,8 +462,96 @@ pub(crate) fn timing_counts() -> [u64; 4] {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn check_alias_priorities(prune: impl FnOnce(&ID3D12Device, &ID3D12Heap)) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: isolated test device and two minimum-sized buffer heaps.
+        unsafe {
+            let factory = CreateDXGIFactory1::<IDXGIFactory4>()?;
+            let adapter: IDXGIAdapter = if std::env::var_os("TEST_ALIAS_HARDWARE").is_some() {
+                factory.EnumAdapters(0)?
+            } else {
+                factory.EnumWarpAdapter()?
+            };
+            let name = adapter.GetDesc()?.Description;
+            eprintln!("alias residency on {}", String::from_utf16_lossy(&name).trim_end_matches('\0'));
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+        }
+        let device = device.unwrap();
+        let make = || -> windows::core::Result<ID3D12Heap> {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: 64 << 10,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+                ..Default::default()
+            };
+            let mut heap = None;
+            // SAFETY: plain creation on the live test device.
+            unsafe { device.CreateHeap(&desc, &mut heap)? };
+            Ok(heap.unwrap())
+        };
+        let (a, b) = (make()?, make()?);
+        let sample = |percent: u64| Some(crate::cardmem::Figures {
+            budget: 10_000 << 20, system: 10_000 << 20, used: percent * (100 << 20),
+        });
+        let tick = |percent| {
+            let mut calls = Vec::new();
+            update_aliases(sample(percent), true, |heap, high| {
+                assert!(set_alias(&device, heap, high));
+                calls.push((heap.as_raw(), high));
+                true
+            });
+            calls
+        };
+        heap_priority(&device, &a, true);
+        if !priority_enabled() {
+            assert!(tick(50).is_empty() && tick(100).is_empty() && aliases().active.is_empty());
+            return Ok(());
+        }
+        assert_eq!(tick(93), [(a.as_raw(), true)]);
+        assert_eq!(tick(94), [(a.as_raw(), false)]);
+        heap_priority(&device, &b, true);
+        for percent in [93, 87, 86, 86] {
+            assert!(tick(percent).is_empty());
+        }
+        assert_eq!(tick(86), [(a.as_raw(), true), (b.as_raw(), true)]);
+        let mut attempts = 0;
+        update_aliases(sample(95), true, |heap, high| {
+            assert!(!high);
+            attempts += 1;
+            heap.as_raw() != a.as_raw() && set_alias(&device, heap, high)
+        });
+        assert_eq!(attempts, 2);
+        assert_eq!(tick(94), [(a.as_raw(), false)]);
+        assert!(tick(80).is_empty() && tick(80).is_empty());
+        assert_eq!(tick(80).len(), 2);
+        prune(&device, &a);
+        assert_eq!(aliases().active.len(), 1);
+        assert_eq!(tick(99), [(b.as_raw(), false)]);
+        assert!(tick(80).is_empty() && tick(80).is_empty());
+        // Retire inside an outstanding promotion. No lock may be held
+        // and the writer must undo its now stale request, even if the
+        // first NORMAL call fails.
+        let mut race = Vec::new();
+        update_aliases(sample(80), true, |heap, high| {
+            if high {
+                heap_priority(&device, heap, false);
+            }
+            race.push(high);
+            if race.len() == 2 {
+                return false;
+            }
+            assert!(set_alias(&device, heap, high));
+            true
+        });
+        assert_eq!(race, [true, false, false]);
+        assert!(aliases().active.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn nvidia_wine_keeps_high_priority_on_the_shared_heap_only() {

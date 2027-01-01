@@ -1035,10 +1035,13 @@ pub(crate) struct State {
     /// takes them out of `input_copies`): the list's commands still name
     /// their buffers, so they are kept until it has run.
     carried_inputs: Vec<std::sync::Arc<crate::shadow::Shadow>>,
-    /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
+    /// Cached zero-GS `TOPO(19)` expanded indirect argument buffers for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
-    rect_indirect_cache: Option<RectIndirectCache>,
+    rect_indirect_cache: smallvec::SmallVec<[RectIndirectCache; RECT_INDIRECT_CACHE_CAP]>,
     clamp_run: Option<crate::indirect::ClampRun>,
+    /// `(list.id(), list.compute_epoch())` for which `Wait::WindowMask` has
+    /// already been emitted on the current open command list.
+    window_mask_wait: Option<(u64, u64)>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -1269,6 +1272,52 @@ const PERSISTENT_FAST: usize = 256;
 struct CachedSig(ID3D12CommandSignature);
 // SAFETY: D3D12 command signatures are immutable free-threaded COM interfaces.
 unsafe impl Send for CachedSig {}
+
+const RECT_INDIRECT_CACHE_CAP: usize = 4;
+
+/// Pure decision helper for [`stage_writes_buffers`].
+#[inline]
+fn stage_writes_buffers_from(
+    stores: bool,
+    replaced: bool,
+    root_uavs: &[(u8, u32)],
+    promoted_table_uavs: &[(u8, u8, u32, u8, u32)],
+    promoted_uav_bundle_entries: &[(u8, u8, u8, u32, u8)],
+) -> bool {
+    if stores {
+        return true;
+    }
+    if !replaced {
+        return false;
+    }
+    let is_buffer_uav = |encoded_shape: u8| matches!(encoded_shape & 0x3f, 10 | 11);
+    root_uavs.iter().any(|&(slot, _)| {
+        !crate::rt::is_positions_slot(slot)
+            && slot != larp_shader::emit::sites::SLOT_RT_COUNTS
+            && slot != larp_shader::emit::SLOT_FAULTS
+    }) || promoted_table_uavs.iter().any(|&(_, _, _, shape, _)| is_buffer_uav(shape))
+        || promoted_uav_bundle_entries.iter().any(|&(_, _, _, _, shape)| is_buffer_uav(shape))
+}
+
+/// Whether `stage` may write to any title buffer (affecting indirect arguments,
+/// CBVs, or buffer SRVs read by subsequent draws on the same host list).
+///
+/// For both translated and `.interface`-replaced shaders, `Translated::stores`
+/// is decoded from the console GFX10 bytecode (`pipeline::store_flags`, failing
+/// closed to `true` on undecodable code or indirect jumps). Replaced shaders
+/// that write only render targets or `RWTexture*` UAVs (`!t.stores`) do not
+/// modify title buffers unless they also bind a title buffer UAV explicitly.
+#[inline]
+fn stage_writes_buffers(stage: &crate::pipeline::host::Stage) -> bool {
+    let t = stage.translated();
+    stage_writes_buffers_from(
+        t.stores,
+        t.replaced,
+        &stage.root_uavs,
+        &stage.promoted_table_uavs,
+        stage.promoted_uav_bundle.as_ref().map_or(&[], |b| b.entries.as_slice()),
+    )
+}
 
 /// Cached zero-GS expanded indirect argument record on the current host list.
 struct RectIndirectCache {
@@ -1852,11 +1901,12 @@ impl ResolveOnce<'_> {
 
     /// Choose the fast path for one consumer group before its first
     /// effect. Fill only missing ordinals via the striped batch reader.
+    #[inline]
     fn gather<'a>(
-        &'a mut self, state: &State, list: &HostList, compute: bool,
+        &'a mut self, state: &State, compute: bool,
         heap: Option<&crate::descriptor::Heap>, uses: &'a [ViewUse],
     ) -> Option<ResolvedBatch<'a>> {
-        self.gather_with(state, compute, heap?, uses, || Self::scope(state, list))
+        self.gather_inner(state, compute, heap?, uses)
     }
 
     fn gather_with<'a>(
@@ -1865,6 +1915,23 @@ impl ResolveOnce<'_> {
     ) -> Option<ResolvedBatch<'a>> {
         if uses.is_empty() || self.scope.is_none() || !self.current(sample()) {
             return None;
+        }
+        let partial = self.gather_inner(state, compute, heap, uses)?.partial;
+        if !self.current(sample()) {
+            return None;
+        }
+        Some(ResolvedBatch { inputs: self, uses, partial })
+    }
+
+    fn gather_inner<'a>(
+        &'a mut self, state: &State, compute: bool, heap: &crate::descriptor::Heap,
+        uses: &'a [ViewUse],
+    ) -> Option<ResolvedBatch<'a>> {
+        if uses.is_empty() || self.scope.is_none() {
+            return None;
+        }
+        if uses.iter().all(|v| self.valid & (1u32 << v.input) != 0) {
+            return Some(ResolvedBatch { inputs: self, uses, partial: false });
         }
         let roots = state.roots_ref(compute);
         let slots = &state.table_slots[usize::from(compute)];
@@ -1897,7 +1964,7 @@ impl ResolveOnce<'_> {
             self.invalidate();
             return None;
         };
-        if !self.current(sample()) || (partial && uses.iter().all(|view| self.get(view).is_none())) {
+        if partial && uses.iter().all(|view| self.get(view).is_none()) {
             return None;
         }
         Some(ResolvedBatch { inputs: self, uses, partial })
@@ -3804,7 +3871,9 @@ impl State {
             blocks.clear();
             Vec::new()
         };
-        (oversized, self.rect_indirect_cache.take().map(|cache| cache.buffer))
+        let rects: smallvec::SmallVec<[ID3D12Resource; RECT_INDIRECT_CACHE_CAP]> =
+            self.rect_indirect_cache.drain(..).map(|cache| cache.buffer).collect();
+        (oversized, rects)
     }
 
     /// The list's submission has run (submissions are waited for): the
@@ -3819,6 +3888,7 @@ impl State {
         self.indirect_args_pin = None;
         self.indirect_count_pin = None;
         self.clamp_run = None;
+        self.window_mask_wait = None;
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -7352,6 +7422,7 @@ impl State {
             carried_inputs,
             rect_indirect_cache,
             clamp_run,
+            window_mask_wait,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -7472,8 +7543,9 @@ impl State {
         *input_index = None;
         input_copies.clear();
         carried_inputs.clear();
-        *rect_indirect_cache = None;
+        rect_indirect_cache.clear();
         *clamp_run = None;
+        *window_mask_wait = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -7632,6 +7704,7 @@ impl State {
             carried_inputs,
             rect_indirect_cache: _,
             clamp_run,
+            window_mask_wait,
             fed_held: _,
             kept_list: _,
             kept_ptrs: _,
@@ -7727,6 +7800,7 @@ impl State {
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
         // Only adjacent indirect executions of one recording share a clamp.
         *clamp_run = None;
+        *window_mask_wait = None;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -8414,8 +8488,9 @@ impl State {
     /// Marks host pipeline/roots/heaps/inputs invalid and defers graphics
     /// fixed-function replay until [`Self::flush_replay`] before a graphics draw.
     fn mark_replay_needed(&mut self, dirty_targets: bool) {
-        self.rect_indirect_cache = None;
+        self.rect_indirect_cache.clear();
         self.clamp_run = None;
+        self.window_mask_wait = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -9099,6 +9174,7 @@ impl State {
         } else {
             None
         };
+        let mut stage_moved_published = None;
         let hoisted_epochs = if p.bindings.epochs {
             let refresh_key = list.refresh_key();
             let indirect_epoch = sent_epochs.1;
@@ -9114,13 +9190,16 @@ impl State {
                 self.prepare_srv_cache(refresh_key, indirect_epoch, buffer_seq);
             }
             if let Some((_, _, heap_key, Some(_), list_id, live_serial)) = list_ctx {
+                let moved = crate::descriptor::stage::moved();
+                let published = crate::descriptor::stage::published();
+                stage_moved_published = Some((moved, published));
                 self.staged_memo.sync(StagedScope {
                     heap_key,
                     list_id,
                     live_serial,
-                    moved: crate::descriptor::stage::moved(),
+                    moved,
                     seq: stage_seq,
-                    published: crate::descriptor::stage::published(),
+                    published,
                 }, self.flags.carry_stream_isolate);
             }
             self.prepare_cbv_cache(refresh_key, indirect_epoch, buffer_seq);
@@ -9133,8 +9212,33 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = self.flags.promoted_stage_cache;
         let pso_raw = p.pso.as_raw() as usize;
-        let mut writes_or_replaced = false;
-        let mut inputs = ResolveOnce::new(p.share_inputs.then(|| ResolveOnce::scope(self, list)));
+        let mut writes_buffers = false;
+        let initial_scope = p.share_inputs.then(|| {
+            if let Some((refresh_key, indirect_epoch, stage_seq)) = hoisted_epochs {
+                let (stage_moved, published) = stage_moved_published.unwrap_or_else(|| {
+                    if p.view_uses.iter().any(|v| v.content().is_some()) {
+                        (crate::descriptor::stage::moved(), crate::descriptor::stage::published())
+                    } else {
+                        (0, 0)
+                    }
+                });
+                PromotedStageEpoch {
+                    list_id: refresh_key.0,
+                    refresh_epoch: refresh_key.1,
+                    indirect_epoch,
+                    stage_seq,
+                    stage_moved,
+                    published,
+                    texture_writes: sent_epochs.2,
+                    objects_emptied: self.seen.opened,
+                    live_serial: self.live.serial(),
+                    heap_key: self.heaps[0],
+                }
+            } else {
+                ResolveOnce::scope(self, list)
+            }
+        });
+        let mut inputs = ResolveOnce::new(initial_scope);
         let input_heap = list_ctx.map(|ctx| ctx.0).or_else(|| {
             (!p.view_uses.is_empty() && self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
         });
@@ -9205,7 +9309,8 @@ impl State {
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
-            writes_or_replaced |= writes || t.replaced;
+            let stage_writes = stage_writes_buffers(stage);
+            writes_buffers |= stage_writes;
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
@@ -9307,7 +9412,7 @@ impl State {
                 const PROMOTED_BATCH: usize = 24;
                 if !stage.promoted_srvs.is_empty() {
                     let mut srv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
-                    let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::RootSrv));
+                    let batch = inputs.gather(self, compute, input_heap, uses(ViewGroup::RootSrv));
                     let (srv_records, srv_valid) = if batch.is_none_or(|b| b.partial) && stage.promoted_srvs.len() >= 2
                         && stage.promoted_srvs.len() <= PROMOTED_BATCH
                     {
@@ -9373,7 +9478,7 @@ impl State {
                     let mut seen_synced = true;
                     if !stage.promoted_table_srvs.is_empty() {
                         let mut tsrv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; PROMOTED_BATCH];
-                        let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::TableSrv));
+                        let batch = inputs.gather(self, compute, input_heap, uses(ViewGroup::TableSrv));
                         let (tsrv_records, tsrv_valid) = if batch.is_none_or(|b| b.partial) && stage.promoted_table_srvs.len() >= 2
                             && stage.promoted_table_srvs.len() <= PROMOTED_BATCH
                         {
@@ -9450,7 +9555,7 @@ impl State {
                     }
                     if let Some(bundle) = &stage.promoted_bundle {
                         let batch = (bundle.entries.len() <= BUNDLE_RECORDS && usize::from(bundle.count) <= BUNDLE_RECORDS)
-                            .then(|| inputs.gather(self, list, compute, Some(heap), uses(ViewGroup::BundleSrv))).flatten();
+                            .then(|| inputs.gather(self, compute, Some(heap), uses(ViewGroup::BundleSrv))).flatten();
                         let mut steady = true;
                         let Some(first) = self.promoted_bundle_slot(
                             list,
@@ -9766,7 +9871,7 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
-            if writes || t.stores_images || t.replaced || plan.memory || plan.structures {
+            if stage_writes || t.stores_images || plan.memory || plan.structures {
                 inputs.invalidate();
             }
             if !stage.promoted_cbvs.is_empty() {
@@ -9782,7 +9887,7 @@ impl State {
                 } else {
                     const CBV_BATCH: usize = 24;
                     let mut cbv_buf = [const { std::mem::MaybeUninit::<[u64; 4]>::uninit() }; CBV_BATCH];
-                    let batch = inputs.gather(self, list, compute, input_heap, uses(ViewGroup::Cbv));
+                    let batch = inputs.gather(self, compute, input_heap, uses(ViewGroup::Cbv));
                     let (cbv_records, cbv_valid) = if batch.is_none_or(|b| b.partial) && stage.promoted_cbvs.len() >= 2
                         && stage.promoted_cbvs.len() <= CBV_BATCH
                     {
@@ -9921,7 +10026,7 @@ impl State {
         // Every stage binds snapshots from before this draw's writes. Only
         // advance after the last CBV/SRV lookup, so none survive into the
         // next draw. Dispatch advances its epoch when recorded.
-        if writes_or_replaced && !compute {
+        if writes_buffers && !compute {
             list.bump_indirect_epoch();
         }
         #[cfg(feature = "diagnostics")]
@@ -10653,11 +10758,9 @@ impl State {
                 }
             })
         });
-        if p.stages.iter().any(|s| {
-            let t = s.translated();
-            t.stores || t.replaced
-        }) {
-            self.rect_indirect_cache = None;
+        list.bump_compute_epoch();
+        if p.indirect.writes_buffers && p.stages.iter().any(stage_writes_buffers) {
+            self.rect_indirect_cache.clear();
             list.bump_indirect_epoch();
         }
         if crate::full_pt::before(list, p, || self.view_shifts(list)) {
@@ -16291,7 +16394,7 @@ impl State {
         }
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let writes_buffers = p.indirect.writes_buffers;
+        let writes_buffers = p.indirect.writes_buffers && p.stages.iter().any(stage_writes_buffers);
         let guard = parts.is_none() && kind == DISPATCH && max != 0
             && (p.indirect.capped || crate::indirect::guard_enabled() && p.indirect.guarded);
         let hoist = (parts.is_some() || guard) && crate::indirect::hoist_enabled()
@@ -16299,8 +16402,12 @@ impl State {
             && (parts.is_some() || stride == crate::indirect::PART_BYTES as u32);
         // Ahead of the refresh, any rectangle expansion and the fetch. It
         // advances `indirect_epoch`, so nothing cached of these arguments or
-        // the shaders' inputs from before it is reused.
-        if p.indirect.needs_window_mask_wait(window_fence_enabled) {
+        // the shaders' inputs from before it is reused. Back-to-back window
+        // draws on the same list with no intervening title compute dispatch
+        // share one barrier.
+        if p.indirect.needs_window_mask_wait(window_fence_enabled)
+            && should_emit_window_mask_wait(&mut self.window_mask_wait, (list.id(), list.compute_epoch()))
+        {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
         }
         let mut run = self.clamp_run.take();
@@ -16313,10 +16420,11 @@ impl State {
             let resolved = if expand_rects {
                 let list_id = list.id();
                 let epoch = list.indirect_epoch();
-                let cached = self.rect_indirect_cache.as_ref().filter(|c| {
-                    c.list_id == list_id
-                        && c.epoch == epoch
-                        && c.kind == kind
+                if self.rect_indirect_cache.first().is_some_and(|c| c.list_id != list_id || c.epoch != epoch) {
+                    self.rect_indirect_cache.clear();
+                }
+                let cached = self.rect_indirect_cache.iter().find(|c| {
+                    c.kind == kind
                         && c.stride == stride
                         && c.max == max
                         && c.arguments == arguments
@@ -16338,7 +16446,10 @@ impl State {
                             if max > 0 {
                                 ran_compute = true;
                             }
-                            self.rect_indirect_cache = Some(RectIndirectCache {
+                            if self.rect_indirect_cache.len() == RECT_INDIRECT_CACHE_CAP {
+                                self.rect_indirect_cache.remove(0);
+                            }
+                            self.rect_indirect_cache.push(RectIndirectCache {
                                 list_id,
                                 epoch,
                                 kind,
@@ -16472,16 +16583,20 @@ impl State {
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(list, p, rr_frame);
         }
-        // Only buffer-storing or replaced pipelines can modify buffers read by
-        // subsequent draws. For graphics/mesh draws `bind` already bumped
-        // `indirect_epoch` when `writes_or_replaced` is true; compute dispatches
-        // bump here. Read-only mesh draws leave `indirect_epoch` intact so
+        // Only buffer-storing pipelines (or replaced shaders with explicit
+        // title buffer UAVs) can modify buffers read by subsequent draws. For
+        // graphics/mesh draws `bind` already bumped `indirect_epoch` when
+        // `stage_writes_buffers` is true; compute dispatches bump here.
+        // Read-only mesh draws leave `indirect_epoch` intact so
         // `PromotedStageCache`, `BundleRecordCache`, `Sent`, and CBV caches stay warm.
+        if kind == DISPATCH {
+            list.bump_compute_epoch();
+        }
         if writes_buffers {
             if kind == DISPATCH {
                 list.bump_indirect_epoch();
             }
-            self.rect_indirect_cache = None;
+            self.rect_indirect_cache.clear();
         } else if hoist {
             self.clamp_run = run;
         }
@@ -16604,6 +16719,17 @@ impl State {
 
 fn window_fence_setting(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
+}
+
+/// Returns `true` and records `key` when `Wait::WindowMask` has not yet been
+/// emitted for `(list_id, compute_epoch)` on the current open command list.
+#[inline]
+fn should_emit_window_mask_wait(last: &mut Option<(u64, u64)>, key: (u64, u64)) -> bool {
+    if *last == Some(key) {
+        return false;
+    }
+    *last = Some(key);
+    true
 }
 
 /// `LARP_WINDOW_FENCE=0` leaves the distant windows to the title's barriers.
@@ -17773,7 +17899,7 @@ mod tests {
         let mut state = Box::<State>::default();
         state.upload_block(0x1000, 256);
         state.upload_blocks[0].copy = Some((crate::mips::test_buffer(), 0, 0x2000));
-        state.rect_indirect_cache = Some(RectIndirectCache {
+        state.rect_indirect_cache.push(RectIndirectCache {
             list_id: 1,
             epoch: 0,
             kind: 0,
@@ -17788,11 +17914,28 @@ mod tests {
 
         state.tables_done();
         assert!(state.upload_blocks[0].copy.is_some());
-        assert!(state.rect_indirect_cache.is_some());
+        assert!(!state.rect_indirect_cache.is_empty());
         // Final return may encounter tables already given back.
         crate::list::release_back_for_test(&mut state);
         assert!(state.upload_blocks.is_empty());
-        assert!(state.rect_indirect_cache.is_none());
+        assert!(state.rect_indirect_cache.is_empty());
+    }
+
+    #[test]
+    fn stage_writes_buffers_ignores_texture_only_replacements_and_catches_buffer_uavs() {
+        assert!(!stage_writes_buffers_from(false, false, &[], &[], &[]));
+        assert!(stage_writes_buffers_from(true, false, &[], &[], &[]));
+        // Texture-only replacement (Tex2D = shape 2) and host-only RT root UAVs.
+        let host_rt_roots = [
+            (larp_shader::emit::sites::SLOT_RT_COUNTS, 1),
+            (larp_shader::emit::SLOT_FAULTS, 2),
+        ];
+        assert!(!stage_writes_buffers_from(false, true, &host_rt_roots, &[(0, 1, 0, 2, 3)], &[(0, 0, 1, 0, 2)]));
+        // Explicit title root UAV or typed/raw buffer UAV (shape 10 / 11) still invalidates.
+        assert!(stage_writes_buffers_from(false, true, &[(5, 1)], &[], &[]));
+        assert!(stage_writes_buffers_from(false, true, &[], &[(0, 1, 0, 10, 3)], &[]));
+        assert!(stage_writes_buffers_from(false, true, &[], &[(0, 1, 0, 11 | 0x80, 3)], &[]));
+        assert!(stage_writes_buffers_from(false, true, &[], &[], &[(0, 0, 1, 0, 11)]));
     }
 
     #[test]
@@ -18167,6 +18310,36 @@ mod tests {
         }
         for off in ["0", " 0 \n"] {
             assert!(!window_fence_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn window_mask_wait_deduplicates_until_compute_epoch_or_list_changes() {
+        let mut last = None;
+        // First distant-window indirect draw emits the barrier.
+        assert!(should_emit_window_mask_wait(&mut last, (10, 3)));
+        // Back-to-back window draws on the same list with no intervening compute dispatch skip it.
+        assert!(!should_emit_window_mask_wait(&mut last, (10, 3)));
+        assert!(!should_emit_window_mask_wait(&mut last, (10, 3)));
+        // A compute dispatch bumps compute_epoch and forces a fresh barrier.
+        assert!(should_emit_window_mask_wait(&mut last, (10, 4)));
+        assert!(!should_emit_window_mask_wait(&mut last, (10, 4)));
+        // A new or reset HostList gets a fresh list_id and forces a fresh barrier.
+        assert!(should_emit_window_mask_wait(&mut last, (11, 0)));
+        assert!(!should_emit_window_mask_wait(&mut last, (11, 0)));
+
+        // Every State lifecycle boundary clears window_mask_wait so a fresh barrier emits.
+        let mut state = State::default();
+        for clear in [
+            (|s: &mut State| s.reset(std::ptr::null())) as fn(&mut State),
+            |s| s.tables_done(),
+            |s| s.begin_segment_state(std::ptr::null()),
+            |s| s.mark_replay_needed(false),
+        ] {
+            state.window_mask_wait = Some((11, 0));
+            clear(&mut state);
+            assert_eq!(state.window_mask_wait, None);
+            assert!(should_emit_window_mask_wait(&mut state.window_mask_wait, (11, 0)));
         }
     }
 

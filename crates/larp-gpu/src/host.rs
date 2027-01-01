@@ -284,8 +284,23 @@ pub(crate) struct Host {
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
     adapter_memory: OnceLock<u64>,
+    /// On UMA, moving a DEFAULT buffer to L0 cannot free dedicated memory.
+    pub(crate) uma: bool,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+}
+
+pub(crate) enum TitleBacking<'a> {
+    Placed(&'a ID3D12Heap, u64),
+    Committed { shared: bool },
+}
+
+#[track_caller]
+fn note_committed_buffer(shared: bool, size: u64) {
+    crate::made::at(if shared { "shared buffer" } else { "card buffer" }, size);
+    let index = if shared { 2 } else { 4 };
+    MADE[index].fetch_add(1, Ordering::Relaxed);
+    MADE[index + 1].fetch_add(size, Ordering::Relaxed);
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -2921,7 +2936,14 @@ static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 
 /// The thread that holds the submission lock starts (`on`) or stops
 /// working; whether it worked until now.
+#[inline]
 fn working(on: bool) -> bool {
+    if !card_clock_enabled() {
+        if WORKING[1].load(Ordering::Relaxed) != 0 {
+            WORKING[1].store(0, Ordering::Relaxed);
+        }
+        return false;
+    }
     let now = now_us() + 1;
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
     if since != 0 {
@@ -2939,7 +2961,11 @@ fn worked() -> u64 {
 
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
+#[inline]
 fn stood(since: std::time::Instant) {
+    if !card_clock_enabled() {
+        return;
+    }
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
@@ -3321,26 +3347,44 @@ fn presents_ahead_line() {
     (p.presents, p.air, p.call, p.land) = (0, (0, 0), (0, 0), (0, 0, 0));
 }
 
+fn card_clock_enabled_for(
+    diagnostics: bool,
+    forced: bool,
+    advisor: crate::overlay::advisor::Mode,
+    overlay_shown: bool,
+) -> bool {
+    diagnostics || forced || advisor == crate::overlay::advisor::Mode::Always || overlay_shown
+}
+
 fn card_clock_enabled() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
-    // The automatic advisor also consumes GPU busy samples without F9 open.
-    cfg!(feature = "diagnostics")
-        || *FORCE.get_or_init(|| {
+    // In default Mode::Auto without F9/F10 open, advisor alerts inspect only
+    // VRAM/RAM/shared-memory/shader pressure (never gpu_busy). Only Mode::Always
+    // (persistent limiter bar) or a visible overlay (F9/F10) consumes GPU busy.
+    card_clock_enabled_for(
+        cfg!(feature = "diagnostics"),
+        *FORCE.get_or_init(|| {
             crate::pipeline::evidence::session().is_some()
                 || std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| v.trim() == "1")
-        })
-        || crate::overlay::advisor::mode() != crate::overlay::advisor::Mode::Off
-        || crate::overlay::shown()
+        }),
+        crate::overlay::advisor::mode(),
+        crate::overlay::shown(),
+    )
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time. Returns the card's busy share by this count, in percent.
 fn card_clock_line(frames: f64, ms: f64) -> f64 {
-    let [idle, behind, stood, both, graphics, compute] =
-        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     if !card_clock_enabled() {
+        if CARD_CLOCK_US.iter().any(|c| c.load(Ordering::Relaxed) != 0) {
+            for c in &CARD_CLOCK_US {
+                c.store(0, Ordering::Relaxed);
+            }
+        }
         return f64::NAN;
     }
+    let [idle, behind, stood, both, graphics, compute] =
+        CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -3351,6 +3395,17 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
         busy
     );
     busy
+}
+
+#[test]
+fn card_clock_stays_off_in_auto_advisor_mode_without_overlay() {
+    use crate::overlay::advisor::Mode;
+    assert!(!card_clock_enabled_for(false, false, Mode::Off, false));
+    assert!(!card_clock_enabled_for(false, false, Mode::Auto, false));
+    assert!(card_clock_enabled_for(false, false, Mode::Always, false));
+    assert!(card_clock_enabled_for(false, false, Mode::Auto, true));
+    assert!(card_clock_enabled_for(false, true, Mode::Off, false));
+    assert!(card_clock_enabled_for(true, false, Mode::Off, false));
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes), since the
@@ -4123,17 +4178,58 @@ fn parse_bg_mode(value: &str) -> Option<D3D12_BACKGROUND_PROCESSING_MODE> {
     }
 }
 
+fn set_background_mode(host: &Host, mode: D3D12_BACKGROUND_PROCESSING_MODE) -> windows::core::Result<()> {
+    host.device.cast::<ID3D12Device6>().and_then(|device| {
+        // SAFETY: a live device, no completion event or output pointer.
+        unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
+    })
+}
+
+/// Whether [`sync_background_mode`] decides: an NVIDIA card, nothing asked
+/// for, and the title's pipeline jobs have drained.
+static BG_FOLLOWS_FG: AtomicBool = AtomicBool::new(false);
+/// Whether [`sync_background_mode`] has stopped the work. Held over both calls
+/// to the driver: [`background_action`] would allow the work again.
+static BG_STOPPED: Mutex<bool> = Mutex::new(false);
+
+/// NVIDIA's driver recompiles shaders in the background while the game runs.
+/// It can free one that is still bound (`nvwgf2umx.dll+0xfd8ab9`, 0xC0000409;
+/// reported with frame generation on) and takes about three processor
+/// threads, which makes the real frames between generated ones uneven. So
+/// that work stops while a generator runs. Without one it stays: its shaders
+/// are worth a few percent where the card is the limit. Called every frame.
+pub(crate) fn sync_background_mode() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if !BG_FOLLOWS_FG.load(Ordering::Relaxed) {
+        return;
+    }
+    let stop = crate::dlssfg::generated_each() != 0;
+    if ASKED.swap(stop, Ordering::Relaxed) == stop {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let mode = if stop { D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK } else { D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED };
+    let mut stopped = BG_STOPPED.lock().unwrap_or_else(|e| e.into_inner());
+    match set_background_mode(host, mode) {
+        Ok(()) => {
+            *stopped = stop;
+            tracing::info!(stopped = stop, "NVIDIA background shader work follows frame generation");
+        }
+        Err(error) => {
+            BG_FOLLOWS_FG.store(false, Ordering::Relaxed);
+            tracing::info!(hresult = ?error.code(), "NVIDIA background shader work stays on: stopping it requires Windows Developer Mode");
+        }
+    }
+}
+
 /// Apply the optional driver override only after the title's pipeline jobs drain.
 pub(crate) fn apply_background_mode(host: &Host) {
     static APPLY: std::sync::Once = std::sync::Once::new();
     APPLY.call_once(|| {
         let value = std::env::var("LARP_D3D12_BG_MODE").unwrap_or_default();
+        BG_FOLLOWS_FG.store(value.trim().is_empty() && crate::vendor::nvidia(), Ordering::Relaxed);
         let Some(mode) = parse_bg_mode(&value) else { return };
-        let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
-            // SAFETY: a live device, no completion event or output pointer.
-            unsafe { device.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) }
-        });
-        match result {
+        match set_background_mode(host, mode) {
             Ok(()) => tracing::info!(mode = %value, "D3D12 background processing mode applied"),
             Err(error) => tracing::info!(
                 mode = %value,
@@ -4154,6 +4250,7 @@ pub(crate) fn apply_background_mode(host: &Host) {
 /// `commit` tells the driver that it has measured enough and may finish its
 /// shader work, `discard` that what it measured so far no longer counts. Made
 /// in the world, at most every 10 s; the driver may measure again in between.
+/// Not while the work is stopped ([`sync_background_mode`]).
 pub(crate) fn background_action() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static ACTION: OnceLock<Option<D3D12_MEASUREMENTS_ACTION>> = OnceLock::new();
@@ -4167,6 +4264,10 @@ pub(crate) fn background_action() {
         return;
     }
     let Some(host) = host() else { return };
+    let stopped = BG_STOPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if *stopped {
+        return;
+    }
     let mut further = windows::core::BOOL(0);
     let result = host.device.cast::<ID3D12Device6>().and_then(|device| {
         // SAFETY: a live device, no completion event, and a value of ours for the answer.
@@ -4346,7 +4447,7 @@ fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
         && (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c)
 }
 
-type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
+type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1, bool);
 
 /// Use the launcher's high-performance ordering. Older DXGI and some
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
@@ -4380,7 +4481,7 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
         match checked_device(&adapter, desc.VendorId, usage) {
-            Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
+            Ok((device, integrated)) => Some(((device, adapter, desc, integrated), integrated)),
             Err(error) => {
                 tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, attempted_luid = %adapter_luid(&desc),
                     ?usage, error = %error.error, "host device: skipping unsupported adapter");
@@ -4737,7 +4838,7 @@ fn create(
                 ),
             }
         }
-        let (device, selected, desc) = select(usage)?;
+        let (device, selected, desc, uma) = select(usage)?;
         // Before the device reaches another thread (and Streamline): the hook
         // rewrites the driver's method table, which then has no other caller.
         crate::fgcar::prepare(&device);
@@ -4873,6 +4974,7 @@ fn create(
             present_lock: Mutex::new(()),
             adapter,
             adapter_memory: OnceLock::new(),
+            uma,
             shadow_od: policy.shadow_od,
         })
     }
@@ -5417,7 +5519,7 @@ mod recording_tests {
                     session.deferred(|d| d.ends_at_write = true);
                     session.card_reads(|r| r.push((7, 10, 20)));
                 },
-                || false,
+                || None,
                 || assert!(record.try_pipelines().is_some()),
             );
             assert!(matches!(state, closing::State::Closed));
@@ -5528,6 +5630,10 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// Bumped whenever a title compute dispatch (direct or indirect) is
+    /// recorded on this list; deduplicates back-to-back `Wait::WindowMask`
+    /// barriers when no intervening compute shader ran.
+    compute_epoch: std::sync::atomic::AtomicU64,
     /// Title dispatches recorded since the list opened or since the last
     /// barrier of [`crate::barriers::before_dispatch`].
     pub(crate) compute_run: std::sync::atomic::AtomicU32,
@@ -5651,15 +5757,19 @@ static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()))
+    *DEFER.get_or_init(|| defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref(), carriers_on()))
 }
 
-fn defer_close_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+fn defer_close_requested(value: Option<&str>, carriers: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => true,
+        Some("0" | "false" | "off" | "no") => false,
+        _ => carriers,
+    }
 }
 
 /// Whether the title recordings of one submission may share host lists
-/// (`LARP_CARRIERS=1`; off by default until it is measured and looked at).
+/// (default on when eligible; `LARP_CARRIERS=0` disables it).
 ///
 /// The title resets a list for every task of a phase, well over a hundred a
 /// frame, and each was a host list of its own: a native `Reset` and `Close`,
@@ -5683,21 +5793,33 @@ fn defer_close_requested(value: Option<&str>) -> bool {
 /// - A list takes a bounded number of recordings and words, so the command
 ///   memory one allocator grows to stays what a large title list asks for.
 ///
-/// Off where each title list is looked at by itself: a diagnostics build
-/// (captures, pass records, per-list timing), `LARP_GPU_TIMING` (each list
-/// runs alone) and `LARP_D3D12_DRED` (its markers name a list's commands).
-/// `LARP_CARRIERS=0`, or unset, is one host list per title recording.
+/// Off where each title list is looked at by itself or defers an evaluation
+/// to submission: a diagnostics build (captures, pass records, per-list
+/// timing), `LARP_GPU_TIMING` (each list runs alone), `LARP_D3D12_DRED` (its
+/// markers name a list's commands), and raw reflections (`LARP_RR_RAW` /
+/// `raw_reflections`, which defer RR evaluate to submission).
+/// `LARP_CARRIERS=0` (`false`/`off`/`no`) forces one host list per title recording.
 pub(crate) fn carriers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = carriers_requested(std::env::var("LARP_CARRIERS").ok().as_deref());
-        let refused = carriers_refused(late(), dred_on(), cfg!(feature = "diagnostics"));
+        let refused = carriers_refused(
+            late(),
+            dred_on(),
+            cfg!(feature = "diagnostics"),
+            crate::rrraw::requested(),
+        );
         let on = asked && refused.is_none();
         if asked {
             tracing::info!(
                 on,
                 refused = refused.unwrap_or("no"),
-                "carriers: the title recordings of a submission share host lists (LARP_CARRIERS=1)"
+                "carriers: the title recordings of a submission share host lists (LARP_CARRIERS)"
+            );
+        } else {
+            tracing::info!(
+                on = false,
+                "carriers: disabled by LARP_CARRIERS; one host list per title recording"
             );
         }
         on
@@ -5716,17 +5838,19 @@ fn budget_is_shared(zeroed: bool, on_card: bool) -> bool {
 }
 
 fn carriers_requested(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 /// Why title recordings do not share host lists here, asked for or not.
-fn carriers_refused(late: bool, dred: bool, diagnostics: bool) -> Option<&'static str> {
+fn carriers_refused(late: bool, dred: bool, diagnostics: bool, raw_reflections: bool) -> Option<&'static str> {
     if diagnostics {
         Some("a diagnostics build looks at each title list by itself")
     } else if !late {
         Some("LARP_GPU_TIMING runs each title list alone")
     } else if dred {
         Some("LARP_D3D12_DRED names the commands of each title list")
+    } else if raw_reflections {
+        Some("raw reflections defer their evaluate to submission")
     } else {
         None
     }
@@ -5790,7 +5914,9 @@ mod closing {
 
     pub(super) enum State<T = ID3D12GraphicsCommandList> {
         Open,
-        Parked,
+        /// Kept open until submit (`tail: false`, `LARP_DEFER_CLOSE`) or also
+        /// claimable as a carrier's open end (`tail: true`, `HostList::close_tail`).
+        Parked { tail: bool },
         Closing(Arc<Ticket<T>>),
         Closed,
     }
@@ -5798,10 +5924,10 @@ mod closing {
     impl<T> State<T> {
         // Preparation may itself record commands, so decide whether to park
         // only after flushing the recording. Submit only finishes parked work.
-        pub(super) fn recorded(prepare: impl FnOnce(), park: impl FnOnce() -> bool, close: impl FnOnce()) -> Self {
+        pub(super) fn recorded(prepare: impl FnOnce(), park: impl FnOnce() -> Option<bool>, close: impl FnOnce()) -> Self {
             prepare();
-            if park() {
-                Self::Parked
+            if let Some(tail) = park() {
+                Self::Parked { tail }
             } else {
                 close();
                 Self::Closed
@@ -5810,15 +5936,16 @@ mod closing {
 
         #[cfg(debug_assertions)]
         pub(super) fn assert_recording(&self) {
-            debug_assert!(matches!(self, Self::Open | Self::Parked));
+            debug_assert!(matches!(self, Self::Open | Self::Parked { .. }));
         }
 
-        /// A list left open is taken for the title recording after it
-        /// ([`HostList::claim_tail`]): it records again, and is no longer
-        /// one of those left open (`retired`). False, with nothing done, for
-        /// any other: one closed, being closed or never left.
+        /// A list left open as a carrier tail is taken for the title recording
+        /// after it ([`HostList::claim_tail`]): it records again, and is no
+        /// longer one of those left open (`retired`). False, with nothing done,
+        /// for any other: one parked only for deferred close (`tail: false`),
+        /// closed, being closed or never left.
         pub(super) fn claim(&mut self, retired: impl FnOnce()) -> bool {
-            if !matches!(self, Self::Parked) {
+            if !matches!(self, Self::Parked { tail: true }) {
                 return false;
             }
             retired();
@@ -5830,7 +5957,7 @@ mod closing {
         pub(super) fn finish(&mut self, parked: impl FnOnce(), join: impl FnOnce(&Ticket<T>), retired: impl FnOnce()) {
             match self {
                 Self::Open | Self::Closed => return,
-                Self::Parked => parked(),
+                Self::Parked { .. } => parked(),
                 Self::Closing(ticket) => join(ticket),
             }
             retired();
@@ -5995,11 +6122,29 @@ mod closing {
         }
 
         #[test]
-        fn worker_close_is_default_and_can_be_rolled_back() {
-            for (value, deferred) in [(None, false), (Some("0"), false), (Some(" 1 "), true), (Some("off"), false)] {
-                assert_eq!(defer_close_requested(value), deferred);
+        fn worker_close_is_default_without_carriers_and_deferred_with_carriers() {
+            for (value, carriers, deferred) in [
+                (None, false, false),
+                (None, true, true),
+                (Some(""), false, false),
+                (Some(""), true, true),
+                (Some("2"), false, false),
+                (Some("2"), true, true),
+                (Some("0"), true, false),
+                (Some("false"), true, false),
+                (Some("off"), true, false),
+                (Some("no"), true, false),
+                (Some(" 1 "), false, true),
+                (Some("true"), false, true),
+                (Some("on"), false, true),
+                (Some("yes"), false, true),
+            ] {
+                assert_eq!(defer_close_requested(value, carriers), deferred, "{value:?} {carriers}");
             }
-            assert_eq!(defer_close(), defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()));
+            assert_eq!(
+                defer_close(),
+                defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref(), carriers_on())
+            );
         }
 
         #[test]
@@ -6016,7 +6161,7 @@ mod closing {
                     || dirty.set(false),
                     || {
                         assert!(!dirty.get());
-                        defer && eligible
+                        (defer && eligible).then_some(false)
                     },
                     close,
                 );
@@ -6033,49 +6178,60 @@ mod closing {
 
         /// A carrier's open end: left open by the recording translated
         /// before its submission, taken once by the recording after it, and
-        /// then closed once by that one. Nothing else can take it, and one
-        /// nothing took is closed once by whoever places the submission.
+        /// then closed once by that one. Nothing else can take it (including
+        /// a list parked only for deferred close), and one nothing took is
+        /// closed once by whoever places the submission.
         #[test]
         fn open_tail_is_claimed_once_and_only_while_left_open() {
             use std::cell::Cell;
             let (closes, parked) = (Cell::new(0), Cell::new(0i32));
             let close = || closes.set(closes.get() + 1);
-            let left_open = |want: bool| {
+            let left_open = |want: Option<bool>| {
                 State::<()>::recorded(|| {}, || {
-                    parked.set(parked.get() + i32::from(want));
+                    parked.set(parked.get() + i32::from(want.is_some()));
                     want
                 }, close)
             };
             let retire = || parked.set(parked.get() - 1);
-            // Left open, then taken: recording again, no native close, and
-            // not counted among the lists left open any more.
-            let mut tail = left_open(true);
-            assert!(matches!(tail, State::Parked));
+            // Left open as a carrier tail, then taken: recording again, no
+            // native close, and not counted among the lists left open any more.
+            let mut tail = left_open(Some(true));
+            assert!(matches!(tail, State::Parked { tail: true }));
             assert!(tail.claim(retire));
             assert!(matches!(tail, State::Open));
             assert_eq!((closes.get(), parked.get()), (0, 0));
             // Once: a second recording finds it recording, not left open.
             assert!(!tail.claim(|| unreachable!()));
             // The recording after it ends the list for good.
-            tail = left_open(false);
+            tail = left_open(None);
             assert!(matches!(tail, State::Closed));
             assert_eq!(closes.get(), 1);
             assert!(!tail.claim(|| unreachable!()));
             tail.finish(|| unreachable!(), |_| unreachable!(), || unreachable!());
-            // Left open and never taken: closed once where the submission is
-            // placed, and counted out once.
-            let mut unused = left_open(true);
+            // Parked only for deferred close (e.g. close_title or non-whole
+            // close_tail): never claimable as a carrier tail, still closed once.
+            let mut deferred = left_open(Some(false));
+            assert!(matches!(deferred, State::Parked { tail: false }));
+            assert!(!deferred.claim(|| unreachable!()));
+            for _ in 0..2 {
+                deferred.finish(close, |_| unreachable!(), retire);
+            }
+            assert!(matches!(deferred, State::Closed));
+            assert_eq!((closes.get(), parked.get()), (2, 0));
+            // Left open as a tail and never taken: closed once where the
+            // submission is placed, and counted out once.
+            let mut unused = left_open(Some(true));
             for _ in 0..2 {
                 unused.finish(close, |_| unreachable!(), retire);
             }
             assert!(matches!(unused, State::Closed));
-            assert_eq!((closes.get(), parked.get()), (2, 0));
+            assert_eq!((closes.get(), parked.get()), (3, 0));
             assert!(!unused.claim(|| unreachable!()));
             // One not eligible (no commands of its own, a write a queue waits
             // for at its end, the cap reached) was closed by its recording.
-            let mut closed = left_open(false);
+            let mut closed = left_open(None);
             assert!(!closed.claim(|| unreachable!()));
-            assert_eq!((closes.get(), parked.get()), (3, 0));
+            assert_eq!((closes.get(), parked.get()), (4, 0));
         }
 
         #[test]
@@ -6083,7 +6239,7 @@ mod closing {
             let mut state = State::<()>::Open;
             // close_inline reports a fatal error and never returns on failure.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                state = State::recorded(|| {}, || false, || panic!("native Close failed"));
+                state = State::recorded(|| {}, || None, || panic!("native Close failed"));
             }));
             assert!(result.is_err());
             assert!(matches!(state, State::Open));
@@ -6140,7 +6296,11 @@ mod closing {
         #[test]
         fn close_join_runs_bookkeeping_once() {
             let c = Closer::new();
-            for mut state in [State::Parked, State::Closing(c.enqueue(&()).unwrap())] {
+            for mut state in [
+                State::Parked { tail: false },
+                State::Parked { tail: true },
+                State::Closing(c.enqueue(&()).unwrap()),
+            ] {
                 let closed = std::cell::Cell::new(0);
                 let mut retired = 0;
                 for _ in 0..4 {
@@ -14331,6 +14491,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                compute_epoch: std::sync::atomic::AtomicU64::new(0),
                 compute_run: std::sync::atomic::AtomicU32::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
@@ -19278,12 +19439,14 @@ impl HostList {
         *self.close_state() = closing::State::Closed;
     }
 
-    /// Close on the recording worker by default. LARP_DEFER_CLOSE=1 keeps a
-    /// bounded set open for maintenance commands appended by the submitter.
+    /// Close on the recording worker when deferred close is off. When
+    /// `LARP_DEFER_CLOSE` is active (default on with `carriers_on()`), keep a
+    /// bounded set open (`Parked { tail: false }`) for maintenance commands
+    /// appended by the submitter without exposing them as carrier tails.
     pub(crate) fn close_title(&self) {
         let state = closing::State::recorded(
             || self.prepare_close(),
-            || self.try_park(),
+            || self.try_park().then_some(false),
             || self.close_native(),
         );
         *self.close_state() = state;
@@ -19292,14 +19455,21 @@ impl HostList {
     /// [`HostList::close_title`] of a title recording that was translated
     /// before its submission came ([`carriers_on`]): what a close records is
     /// recorded, and with `whole` (nothing of the recording went into
-    /// another host list, and it holds no wait) the list is left open, for
-    /// the recordings that follow it in its submission to go on in
-    /// ([`HostList::claim_tail`]). Whoever places the submission closes it
-    /// if none does ([`HostList::seal_tail`]).
+    /// another host list, and it holds no wait) the list is left open as a
+    /// carrier tail (`Parked { tail: true }`), for the recordings that follow
+    /// it in its submission to go on in ([`HostList::claim_tail`]). Otherwise
+    /// it may still be parked for submitter maintenance (`Parked { tail: false }`)
+    /// when `LARP_DEFER_CLOSE` is on, but cannot be claimed as a carrier tail.
     pub(crate) fn close_tail(&self, whole: bool) {
         let state = closing::State::recorded(
             || self.prepare_close(),
-            || whole && self.try_park_tail() || self.try_park(),
+            || {
+                if whole && self.try_park_tail() {
+                    Some(true)
+                } else {
+                    self.try_park().then_some(false)
+                }
+            },
             || self.close_native(),
         );
         *self.close_state() = state;
@@ -19336,7 +19506,7 @@ impl HostList {
     /// Whether the list was left open for the recordings after it
     /// ([`HostList::close_tail`]) and can still take one.
     pub(crate) fn tail_open(&self) -> bool {
-        self.can_carry() && self.pending_close()
+        self.can_carry() && matches!(*self.close_state(), closing::State::Parked { tail: true })
     }
 
     /// Takes the list left open ([`HostList::close_tail`]) for the title
@@ -19375,13 +19545,16 @@ impl HostList {
     }
 
     /// The title recording in the list is at its end and another follows in
-    /// the same list ([`carriers_on`]): what the title's close records is
-    /// recorded here, in its place (the barriers still to come, the title's
-    /// queries, the budget's notes, the fills held for the close, the
-    /// layer's textures back at rest), and the list stays open: no native
-    /// `Close`.
+    /// the same list ([`carriers_on`]): keep pending enhanced barriers queued
+    /// so they can coalesce with the next segment's opening barriers, and keep
+    /// layer-owned texture states tracked in `away` until the carrier closes
+    /// ([`HostList::prepare_close`]). Still finish per-recording queries,
+    /// indirect budgets, and deferred closes.
     pub(crate) fn end_segment(&self) {
-        self.prepare_close();
+        crate::query::close(self);
+        self.card_budget_out();
+        self.deferred().at_close.run(true);
+        self.writing.store(false, Ordering::Release);
         // The next recording's first clamp zeroes the budget again, as in a
         // list of its own: each title list has the whole of it. Not where
         // it has no copy on the card: no recording goes on behind this one
@@ -19403,11 +19576,22 @@ impl HostList {
     }
 
     /// Closes a list left open ([`HostList::close_tail`]) that no recording
-    /// followed in, before its submission takes it. Not with
-    /// `LARP_DEFER_CLOSE`, which keeps lists open for the submission itself.
-    /// Whether it was open.
+    /// followed in, before its submission takes it. With `LARP_DEFER_CLOSE`,
+    /// clears its carrier-tail flag while keeping the list parked for
+    /// submitter maintenance so no later submission can claim it as a tail.
+    /// Returns whether it was an open carrier tail.
     pub(crate) fn seal_tail(&self) -> bool {
-        !defer_close() && self.close_left_open()
+        if defer_close() {
+            let mut state = self.close_state();
+            if let closing::State::Parked { tail } = &mut *state
+                && *tail
+            {
+                *tail = false;
+                return true;
+            }
+            return false;
+        }
+        self.close_left_open()
     }
 
     /// Closes the list if it was left open ([`HostList::close_tail`], or for
@@ -19440,7 +19624,7 @@ impl HostList {
     }
 
     fn pending_close(&self) -> bool {
-        matches!(*self.close_state(), closing::State::Parked)
+        matches!(*self.close_state(), closing::State::Parked { .. })
     }
 
     fn recording_list(&self) -> &ID3D12GraphicsCommandList {
@@ -19456,7 +19640,7 @@ impl HostList {
 
     fn close_parked_async(&self) {
         let mut state = self.close_state();
-        if !matches!(*state, closing::State::Parked) {
+        if !matches!(*state, closing::State::Parked { .. }) {
             if matches!(*state, closing::State::Closing(_)) {
                 drop(state);
                 self.finish_pending_close();
@@ -19652,6 +19836,7 @@ impl HostList {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.compute_epoch.store(0, Ordering::Relaxed);
         self.compute_run.store(0, Ordering::Relaxed);
         clear_deferred(&self.record, &self.held_lately);
         drop(self.take_live());
@@ -19851,6 +20036,19 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn indirect_epoch(&self) -> u64 {
         self.indirect_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Bumps the list's compute dispatch epoch whenever a title compute
+    /// dispatch (direct or indirect) is recorded.
+    #[inline(always)]
+    pub(crate) fn bump_compute_epoch(&self) {
+        self.compute_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Current title compute dispatch epoch for this recording.
+    #[inline(always)]
+    pub(crate) fn compute_epoch(&self) -> u64 {
+        self.compute_epoch.load(Ordering::Relaxed)
     }
 
     #[cfg_attr(feature = "diagnostics", track_caller)]
@@ -20135,6 +20333,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
+            self.flush_pending_barriers();
             // SAFETY: an open list and live textures (`away`).
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
@@ -24718,15 +24917,8 @@ impl Host {
     /// counted in `pool` (`crate::hostmem`); committed, so zeroed.
     #[track_caller]
     pub(crate) fn shared_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        crate::made::at("shared buffer", size);
-        MADE[2].fetch_add(1, Ordering::Relaxed);
-        MADE[3].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
-        };
+        note_committed_buffer(true, size);
+        let heap = crate::ownedslab::properties(true);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -24889,13 +25081,13 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
-        crate::made::at("card buffer", size);
-        MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
+        self.uav_buffer_at(pool, size, false)
+    }
+
+    #[track_caller]
+    pub(crate) fn uav_buffer_at(&self, pool: Pool, size: u64, shared: bool) -> Option<ID3D12Resource> {
+        note_committed_buffer(shared, size);
+        let heap = crate::ownedslab::properties(shared);
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -24911,7 +25103,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
+        // SAFETY: plain creation of a UAV buffer, without a CPU mapping.
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
@@ -24941,7 +25133,7 @@ impl Host {
     pub(crate) fn owned_title_buffer(
         &self,
         size: u64,
-        placement: Option<(&ID3D12Heap, u64)>,
+        backing: TitleBacking<'_>,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
@@ -24958,34 +25150,36 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
-            if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
-            } else {
-                crate::made::at("card buffer", size);
-                MADE[4].fetch_add(1, Ordering::Relaxed);
-                MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-                device.CreateCommittedResource3(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_BARRIER_LAYOUT_UNDEFINED,
-                    None,
-                    None,
-                    None,
-                    &mut buffer,
-                ).map(|()| {
-                    if let Some(buffer) = &buffer {
-                        crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        note_buffer("unordered access", buffer, size);
-                    }
-                })
+            match backing {
+                TitleBacking::Placed(heap, offset) => device.CreatePlacedResource2(
+                    heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer,
+                ),
+                TitleBacking::Committed { shared } => {
+                    note_committed_buffer(shared, size);
+                    let heap = crate::ownedslab::properties(shared);
+                    device.CreateCommittedResource3(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_BARRIER_LAYOUT_UNDEFINED,
+                        None,
+                        None,
+                        None,
+                        &mut buffer,
+                    ).map(|()| {
+                        if let Some(buffer) = &buffer {
+                            crate::hostmem::committed(Pool::Copies, &heap, buffer);
+                            note_buffer("unordered access", buffer, size);
+                        }
+                    })
+                }
             }
         };
         match made {
             Ok(()) => buffer,
             Err(error) => {
-                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                let placed = matches!(backing, TitleBacking::Placed(..));
+                tracing::warn!(%error, size, placed, "host buffers: no GPU-owned title buffer");
                 None
             }
         }
@@ -28318,7 +28512,7 @@ mod fed_prelude_tests {
                 e
             })?;
             let desc = adapter.GetDesc1()?;
-            Ok((device, adapter, desc))
+            Ok((device, adapter, desc, true))
         }
     }
 
@@ -28759,7 +28953,7 @@ mod removal_report_tests {
         let list = host().unwrap().new_list().unwrap();
         list.prepare_close();
         PENDING_CLOSES.fetch_add(1, Ordering::Relaxed);
-        *list.close_state() = closing::State::Parked;
+        *list.close_state() = closing::State::Parked { tail: false };
         list.close_parked_async();
         list.open_side(LEASE_LIST, &list.list).unwrap();
         assert!(matches!(*list.close_state(), closing::State::Open));
@@ -28767,32 +28961,44 @@ mod removal_report_tests {
         list.release();
     }
 
-    /// `LARP_CARRIERS` is off unless asked for, and off however it is asked
-    /// wherever each title list is looked at by itself.
+    /// `LARP_CARRIERS` defaults on when recordings can share host lists, can
+    /// be opted out (`0`/`off`/`false`/`no`), and is refused wherever each
+    /// title list is looked at by itself or defers RR evaluate to submission.
     #[test]
-    fn carriers_are_opt_in_and_refused_where_lists_are_looked_at_singly() {
+    fn carriers_default_on_and_refused_where_lists_are_looked_at_singly() {
         for (value, asked) in [
-            (None, false), (Some("0"), false), (Some("off"), false), (Some(""), false), (Some("2"), false),
+            (None, true), (Some(""), true), (Some("2"), true),
+            (Some("0"), false), (Some("off"), false), (Some(" OFF "), false),
+            (Some("false"), false), (Some(" False "), false), (Some("no"), false),
             (Some("1"), true), (Some(" ON "), true), (Some("true"), true), (Some("yes"), true),
         ] {
             assert_eq!(carriers_requested(value), asked, "{value:?}");
         }
-        // (late, LARP_D3D12_DRED markers, a diagnostics build)
-        assert_eq!(carriers_refused(true, false, false), None);
-        for (late, dred, diagnostics) in [
-            (false, false, false), (true, true, false), (true, false, true), (false, true, true),
+        // (late, LARP_D3D12_DRED markers, a diagnostics build, raw reflections)
+        assert_eq!(carriers_refused(true, false, false, false), None);
+        for (late, dred, diagnostics, raw_reflections) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (true, false, false, true),
+            (false, true, true, true),
         ] {
-            assert!(carriers_refused(late, dred, diagnostics).is_some(), "{late} {dred} {diagnostics}");
+            assert!(
+                carriers_refused(late, dred, diagnostics, raw_reflections).is_some(),
+                "{late} {dred} {diagnostics} {raw_reflections}"
+            );
         }
         // A diagnostics build covers its captures and pass records, which
         // exist nowhere else; this build is one or it is not.
         assert_eq!(
-            carriers_refused(true, false, cfg!(feature = "diagnostics")).is_some(),
+            carriers_refused(true, false, cfg!(feature = "diagnostics"), false).is_some(),
             cfg!(feature = "diagnostics")
         );
-        // Not asked for here: one host list per title recording.
         if std::env::var_os("LARP_CARRIERS").is_none() {
-            assert!(!carriers_on());
+            assert_eq!(
+                carriers_on(),
+                carriers_refused(late(), dred_on(), cfg!(feature = "diagnostics"), crate::rrraw::requested()).is_none()
+            );
         }
     }
 
@@ -28862,7 +29068,7 @@ mod removal_report_tests {
         assert!(!list.shares_budget());
         list.prepare_close();
         PENDING_CLOSES.fetch_add(1, Ordering::Relaxed);
-        *list.close_state() = closing::State::Parked;
+        *list.close_state() = closing::State::Parked { tail: true };
         assert!(list.tail_open() && list.claim_tail());
         assert!(!list.deferred().budget_zeroed);
         assert!(matches!(*list.close_state(), closing::State::Open));

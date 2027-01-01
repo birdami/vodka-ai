@@ -86,9 +86,17 @@ pub(crate) fn on() -> bool {
             return false;
         }
         let _ = AUTO.set(auto);
+        FOLLOWS_FG.store(follows_fg(asked.as_deref(), translator_logical()), Relaxed);
         start();
         true
     })
+}
+
+/// Whether frame generation decides who translates: with nothing asked for,
+/// and from 16 logical processors. On 12 the title's threads have no time for
+/// it (8% fewer real frames and more slow ones).
+fn follows_fg(asked: Option<&str>, logical: usize) -> bool {
+    asked.is_none_or(str::is_empty) && logical >= 16
 }
 
 /// The log line for a run whose `LARP_DEFER_LISTS` (lower case) turns
@@ -102,7 +110,7 @@ fn switched_off(asked: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod switch_tests {
-    use super::switched_off;
+    use super::{follows_fg, switched_off};
 
     #[test]
     fn a_run_without_deferred_lists_says_so() {
@@ -112,6 +120,10 @@ mod switch_tests {
         }
         for on in [None, Some(""), Some("1"), Some("auto"), Some("on")] {
             assert_eq!(switched_off(on), None, "{on:?}");
+        }
+        for (asked, follows) in [(None, true), (Some(""), true), (Some("1"), false), (Some("0"), false), (Some("auto"), false)] {
+            assert_eq!(follows_fg(asked, 16), follows, "{asked:?}");
+            assert!(!follows_fg(asked, 12), "{asked:?}");
         }
     }
 }
@@ -127,10 +139,11 @@ use trace::RecordingTrace;
 /// A recording no thread of ours has begun by then is *free*: it goes behind
 /// the one before it in the submission, into the same list of ours, as long
 /// as that one is free too or was translated before and left its list open
-/// for it (`crate::list::close_tail`). So that most are free, a recording of
-/// less than a chunk is not handed to the threads when the title closes it but
-/// held for its submission ([`Limits::small_words`]); a larger one starts as
-/// before, while the title still records, and the wait for it stays short.
+/// for it (`crate::list::close_tail`). So that small and medium recordings are
+/// free, a non-solo recording stays buffered up to [`Limits::small_words`]
+/// before its first hand-over and is held for its submission if closed within
+/// that limit; a larger recording starts streaming at `CHUNK` once it crosses
+/// `small_words` so wait times stay short.
 /// A run of free recordings is one job for one thread, the next run another's.
 ///
 /// Never placed with another: a recording a thread is at, one the submission
@@ -168,10 +181,10 @@ mod carriers {
     /// What is held for its submission, and how much one host list takes.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub(super) struct Limits {
-        /// `LARP_CARRIER_SMALL_WORDS`: a recording of at most so many words
-        /// when the title closes it, none of them handed over yet, is held
-        /// for its submission. At most a chunk (a longer one was handed over
-        /// at its first chunk); 0 holds none.
+        /// `LARP_CARRIER_SMALL_WORDS`: a non-solo recording of at most so many
+        /// words when the title closes it, none of them handed over yet, is
+        /// held for its submission (clamped to `min(max_words, 4096)` so
+        /// buffered chunks stay inside the `WORDS` pool cap); 0 holds none.
         pub(super) small_words: usize,
         /// `LARP_CARRIER_MAX_WORDS`: the words of title recordings one host
         /// list takes. A host list's command memory is its allocator's until
@@ -189,14 +202,19 @@ mod carriers {
 
     impl Limits {
         pub(super) const DEFAULT: Limits =
-            Limits { small_words: CHUNK, max_words: 8192, max_segments: 32, run_words: 1536 };
+            Limits { small_words: 2048, max_words: 16384, max_segments: 64, run_words: 4096 };
 
         pub(super) fn from(asked: impl Fn(&str) -> Option<String>) -> Self {
             let number = |name: &str| asked(name).and_then(|v| v.trim().parse::<u64>().ok());
             let d = Self::DEFAULT;
+            let max_words = number("LARP_CARRIER_MAX_WORDS").map_or(d.max_words, |n| n.clamp(CHUNK as u64, 1 << 20));
+            // Keep buffered first chunks <= 4096 words so Vec growth stays <= 5120 <= 16 * CHUNK
+            // and returns cleanly to the pooled `WORDS` cache without eviction churn.
+            let small_cap = max_words.min(4096);
             Limits {
-                small_words: number("LARP_CARRIER_SMALL_WORDS").map_or(d.small_words, |n| n.min(CHUNK as u64) as usize),
-                max_words: number("LARP_CARRIER_MAX_WORDS").map_or(d.max_words, |n| n.clamp(CHUNK as u64, 1 << 20)),
+                small_words: number("LARP_CARRIER_SMALL_WORDS")
+                    .map_or(d.small_words.min(small_cap as usize), |n| n.min(small_cap) as usize),
+                max_words,
                 max_segments: number("LARP_CARRIER_MAX_SEGMENTS").map_or(d.max_segments, |n| n.clamp(1, 1024) as u32),
                 run_words: number("LARP_CARRIER_RUN_WORDS").map_or(d.run_words, |n| n.max(1)),
             }
@@ -359,6 +377,10 @@ static AUTO: OnceLock<bool> = OnceLock::new();
 /// Whether threads of ours translate what is handed over now (always with
 /// `LARP_DEFER_LISTS=1`; as [`adapt`] decides with `auto`).
 static DEFERRING: AtomicBool = AtomicBool::new(true);
+/// The title's own threads translate while a generator runs ([`follows_fg`]). Ours are worth several percent of frame rate without one,
+/// but with one the submission's waits for them (`thin_wait_ms`) make the
+/// real frames uneven.
+static FOLLOWS_FG: AtomicBool = AtomicBool::new(false);
 static ADAPT: Mutex<Option<adapt::Adapt>> = Mutex::new(None);
 
 fn deferring() -> bool {
@@ -378,6 +400,12 @@ pub(crate) fn frame(now: std::time::Instant) {
         }
     }
     if !AUTO.get().copied().unwrap_or(false) {
+        if FOLLOWS_FG.load(Relaxed) {
+            let ours = crate::dlssfg::generated_each() == 0;
+            if DEFERRING.swap(ours, Relaxed) != ours {
+                tracing::info!(ours, "deferred lists: who translates follows frame generation");
+            }
+        }
         return;
     }
     let mut adapt = held(&ADAPT);
@@ -507,6 +535,12 @@ pub(super) struct Front {
     has_work: bool,
     /// Even a state-only prefix can have external work recorded on its back.
     handed_any: bool,
+    /// Word count at which [`Self::put`] / [`Self::put_with`] hands over the
+    /// current buffer: starts at `max(chunk(), hold_limit)` in [`Self::begin`]
+    /// so medium non-solo recordings stay `Slot::Free` for carrier coalescing,
+    /// then drops to `chunk()` after the first hand-over, a carrier breaker, or
+    /// an external call.
+    hand_over_at: usize,
     /// The words not handed over yet begin with an evaluate that waits for
     /// the submission ([`defer_rr_evaluate`]), and are kept until then.
     deferred_rr: bool,
@@ -595,6 +629,7 @@ impl Front {
         self.unrecorded.clear();
         self.has_work = false;
         self.handed_any = false;
+        self.hand_over_at = first_hand_over_limit(chunk(), carriers::hold_limit());
         self.closed = false;
         self.submitted = false;
         self.placed = false;
@@ -634,11 +669,12 @@ impl Front {
             && let Some(recording) = &self.recording
         {
             recording.solo.store(true, Relaxed);
+            self.hand_over_at = chunk();
         }
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.hand_over_at {
             self.hand_over();
         }
     }
@@ -662,7 +698,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= self.hand_over_at {
             self.hand_over();
         }
     }
@@ -678,6 +714,7 @@ impl Front {
             std::mem::take(&mut self.words)
         } else {
             self.handed_any = true;
+            self.hand_over_at = chunk();
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
@@ -779,6 +816,14 @@ impl Front {
             }
         }
     }
+}
+
+/// First hand-over word threshold for a fresh non-solo recording: stays at
+/// `max(base, hold)` while carrier holding is active so medium lists remain
+/// `Slot::Free`, and equals `base` (`CHUNK`) when carrier holding is off.
+#[inline]
+fn first_hand_over_limit(base: usize, hold: Option<usize>) -> usize {
+    hold.map_or(base, |hold| base.max(hold))
 }
 
 /// Streams' memory to use again.
@@ -3414,9 +3459,15 @@ fn cap_16t() -> bool {
     *CAP.get_or_init(|| is_on(std::env::var("LARP_THIN_CAP_16T").ok().as_deref()))
 }
 
-fn threads_for(logical: usize, physical: usize, explicit: Option<usize>, cap_16t: bool) -> usize {
+/// Translators on four cores with SMT (eight logical processors): half of them,
+/// the rule of the larger processors.
+const FOUR_CORES_SMT: usize = 4;
+
+fn threads_for(logical: usize, physical: usize, smt: bool, explicit: Option<usize>, cap_16t: bool) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         n.min(MOST_THREADS)
+    } else if (logical, physical, smt) == (8, 4, true) {
+        FOUR_CORES_SMT
     } else if logical <= 6 || (1..=4).contains(&physical) {
         2
     } else if logical <= 8 {
@@ -3435,7 +3486,10 @@ fn threads() -> usize {
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         let explicit = std::env::var("LARP_THIN_THREADS").ok().and_then(|s| s.trim().parse().ok());
-        threads_for(translator_logical(), STREAM_TOPOLOGY.get().map_or(0, |t| t.0), explicit, cap_16t())
+        let physical = STREAM_TOPOLOGY.get().map_or(0, |t| t.0);
+        // Four fast cores without SMT beside four small ones are eight processors too.
+        let smt = WorkerCpus::current().frame == 2 * physical;
+        threads_for(translator_logical(), physical, smt, explicit, cap_16t())
     })
 }
 
@@ -3680,6 +3734,7 @@ pub(super) fn for_external(this: This) -> (This, Option<External>) {
             RR_EARLY.fetch_add(1, Relaxed);
             front.release_rr();
         }
+        front.hand_over_at = chunk();
         front.hand_over();
         recording
     };
@@ -3720,6 +3775,7 @@ pub(crate) fn defer_rr_evaluate(this: This, resources: &[This], run: impl FnOnce
     }
     let Some(recording) = front.recording.clone() else { return false };
     recording.solo.store(true, Relaxed);
+    front.hand_over_at = chunk();
     front.hand_over();
     front.deferred_rr = true;
     for &resource in resources {
@@ -6281,14 +6337,19 @@ mod scheduler_tests {
             (8, 8, 16, 12, false, 12, 6, 4, 5),
             (12, 6, 8, 20, false, 20, 8, 7, 8),
             (16, 8, 8, 24, false, 24, 8, 7, 8),
-            (8, 4, 0, 8, false, 8, 2, 1, 2),
+            (8, 4, 0, 8, false, 8, FOUR_CORES_SMT, 2.min(FOUR_CORES_SMT - 1), 3.min(FOUR_CORES_SMT)),
+            (4, 4, 4, 8, false, 8, 2, 1, 2), // four fast cores without SMT, four small ones
+            // Four fast cores with SMT, four or eight small ones: unbound, then bound to the fast ones.
+            (8, 4, 4, 12, false, 12, 2, 1, 2),
+            (8, 4, 8, 16, false, 16, 2, 1, 2),
+            (8, 4, 8, 16, true, 8, FOUR_CORES_SMT, 2.min(FOUR_CORES_SMT - 1), 3.min(FOUR_CORES_SMT)),
             (12, 6, 0, 12, false, 12, 6, 4, 5),
             (16, 8, 0, 16, false, 16, 8, 6, 7),
             (8, 8, 0, 16, false, 8, 3, 2, 3),
         ] {
             let logical = translator_logical_for(WorkerCpus::new(frame, background, available), fast);
             assert_eq!(logical, budget);
-            let n = threads_for(logical, physical, None, false);
+            let n = threads_for(logical, physical, frame == 2 * physical, None, false);
             assert_eq!(n, workers);
             assert_eq!(boost_cap(logical, n, Pressure::BoostOnly), boost_only);
             assert_eq!(boost_cap(logical, n, Pressure::Active), active);
@@ -6299,15 +6360,17 @@ mod scheduler_tests {
     #[test]
     fn frame_pool_sizing_honours_physical_cores_and_overrides() {
         for (logical, physical, expected, capped) in [
-            (6, 6, 2, 2), (8, 4, 2, 2), (8, 8, 3, 3), (10, 5, 5, 5), (12, 6, 6, 6),
+            (4, 4, 2, 2), (6, 3, 2, 2), (6, 4, 2, 2), (7, 4, 2, 2), (8, 4, FOUR_CORES_SMT, FOUR_CORES_SMT),
+            (6, 6, 2, 2), (8, 0, 3, 3), (8, 8, 3, 3), (10, 5, 5, 5), (12, 6, 6, 6),
             (14, 7, 7, 6), (15, 0, 7, 6), (16, 8, 8, 6), (16, 4, 2, 2), (17, 0, 8, 8),
             (24, 12, 8, 8), (32, 16, 8, 8),
         ] {
+            let smt = logical == 2 * physical;
             for (cap, count) in [(false, expected), (true, capped)] {
-                assert_eq!(threads_for(logical, physical, None, cap), count);
-                assert_eq!(threads_for(logical, physical, Some(0), cap), count);
+                assert_eq!(threads_for(logical, physical, smt, None, cap), count);
+                assert_eq!(threads_for(logical, physical, smt, Some(0), cap), count);
                 for n in [1, 7, 8, 12, usize::MAX] {
-                    assert_eq!(threads_for(logical, physical, Some(n), cap), n.min(MOST_THREADS));
+                    assert_eq!(threads_for(logical, physical, smt, Some(n), cap), n.min(MOST_THREADS));
                 }
             }
         }
@@ -9796,6 +9859,8 @@ mod chunk_tests {
         let mut list = super::upload_tests::closed_list();
         let front = list.thin.get_mut().unwrap();
         front.begin(0, std::ptr::null());
+        // Exercise streaming chunk splits at `chunk()` regardless of carrier holding.
+        front.hand_over_at = chunk();
         let recording = front.recording.clone().unwrap();
         // Inspect the stream without scheduling a translator.
         held(&recording.inner).scheduled = true;
@@ -10547,27 +10612,85 @@ mod carrier_tests {
     }
 
     #[test]
-    fn limits_default_to_a_chunk_held_and_bounded_lists_and_are_clamped() {
+    fn limits_default_to_held_medium_lists_and_bounded_lists_and_are_clamped() {
         let asked = |pairs: &'static [(&'static str, &'static str)]| {
             Limits::from(move |name| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| (*value).to_owned()))
         };
         let defaults = asked(&[]);
         assert_eq!(defaults, Limits::DEFAULT);
-        assert_eq!(defaults.small_words, CHUNK, "what the title closes before its first hand-over");
-        assert!((256..=512).contains(&defaults.small_words));
+        assert_eq!(defaults.small_words, 2048);
+        assert!(defaults.small_words <= 4096);
         assert!(defaults.max_words >= CHUNK as u64 && defaults.max_segments > 1);
         assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", " 256 ")]).small_words, 256);
-        // A longer recording was handed over at its first chunk: none is held past one.
-        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "4096")]).small_words, CHUNK);
+        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "4096")]).small_words, 4096);
+        // Capped at min(max_words, 4096) so pooled word buffers stay inside 16 * CHUNK.
+        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "999999")]).small_words, 4096);
         assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "0")]).small_words, 0);
-        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "many")]).small_words, CHUNK);
+        assert_eq!(asked(&[("LARP_CARRIER_SMALL_WORDS", "many")]).small_words, 2048);
         assert_eq!(asked(&[("LARP_CARRIER_MAX_WORDS", "1")]).max_words, CHUNK as u64);
+        assert_eq!(asked(&[("LARP_CARRIER_MAX_WORDS", "1")]).small_words, CHUNK);
         assert_eq!(asked(&[("LARP_CARRIER_MAX_WORDS", "4096")]).max_words, 4096);
         assert_eq!(asked(&[("LARP_CARRIER_MAX_WORDS", "99999999999")]).max_words, 1 << 20);
         assert_eq!(asked(&[("LARP_CARRIER_MAX_SEGMENTS", "0")]).max_segments, 1);
         assert_eq!(asked(&[("LARP_CARRIER_MAX_SEGMENTS", "8")]).max_segments, 8);
+        assert_eq!(asked(&[("LARP_CARRIER_MAX_SEGMENTS", "99999")]).max_segments, 1024);
         assert_eq!(asked(&[("LARP_CARRIER_RUN_WORDS", "0")]).run_words, 1);
         assert_eq!(asked(&[("LARP_CARRIER_RUN_WORDS", "768")]).run_words, 768);
+    }
+
+    #[test]
+    fn front_holds_medium_recordings_until_limit_then_streams_at_chunk() {
+        assert_eq!(first_hand_over_limit(CHUNK, None), CHUNK);
+        assert_eq!(first_hand_over_limit(CHUNK, Some(256)), CHUNK);
+        assert_eq!(first_hand_over_limit(CHUNK, Some(2048)), 2048);
+
+        // 1. Medium recording (> CHUNK, <= small_words) stays buffered and is held on close.
+        let mut front = Front::default();
+        front.begin(0, NULL);
+        front.hand_over_at = first_hand_over_limit(chunk(), Some(2048));
+        let rec = front.recording.clone().unwrap();
+        held(&rec.inner).scheduled = true;
+        while front.words.len() < chunk() + 128 {
+            front.put([plain_op::TOPOLOGY, 4]);
+        }
+        assert_eq!(rec.handed.load(Acquire), 0);
+        front.close_holding(Some(2048));
+        assert!(held(&rec.inner).held);
+        assert_eq!(rec.handed.load(Acquire), 1);
+
+        // 2. Giant recording crossing small_words hands over once, then streams at CHUNK.
+        front.begin(0, NULL);
+        front.hand_over_at = first_hand_over_limit(chunk(), Some(2048));
+        let rec = front.recording.clone().unwrap();
+        held(&rec.inner).scheduled = true;
+        while front.words.len() + 2 < 2048 {
+            front.put([plain_op::TOPOLOGY, 4]);
+        }
+        assert_eq!(rec.handed.load(Acquire), 0);
+        front.put([plain_op::DRAW, 3, 1, 0, 0]);
+        assert_eq!(rec.handed.load(Acquire), 1);
+        assert_eq!(front.hand_over_at, chunk());
+        while rec.handed.load(Acquire) < 2 {
+            front.put([plain_op::TOPOLOGY, 4]);
+        }
+        assert!(held(&rec.inner).chunks[1].len() >= chunk() && held(&rec.inner).chunks[1].len() < chunk() + 8);
+        front.close_holding(Some(2048));
+        assert!(!held(&rec.inner).held);
+
+        // 3. Carrier breaker past CHUNK immediately drops hand_over_at to CHUNK and hands over.
+        front.begin(0, NULL);
+        front.hand_over_at = first_hand_over_limit(chunk(), Some(2048));
+        let rec = front.recording.clone().unwrap();
+        held(&rec.inner).scheduled = true;
+        while front.words.len() < chunk() + 64 {
+            front.put([plain_op::TOPOLOGY, 4]);
+        }
+        assert_eq!(rec.handed.load(Acquire), 0);
+        front.put([plain_op::WAIT_VALUE, 0x1000, 1, 0, 0]);
+        assert!(rec.solo.load(Acquire));
+        assert_eq!(front.hand_over_at, chunk());
+        assert_eq!(rec.handed.load(Acquire), 1);
+        front.close_holding(Some(2048));
     }
 
     #[test]
@@ -11311,6 +11434,17 @@ mod carrier_tests {
     #[test]
     fn without_the_switch_every_recording_has_its_own_list_as_before() {
         if carriers::on() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "list::thin::carrier_tests::without_the_switch_every_recording_has_its_own_list_as_before",
+                    "--nocapture",
+                ])
+                .env("LARP_CARRIERS", "0")
+                .status()
+                .unwrap();
+            assert!(status.success(), "LARP_CARRIERS=0 child test failed: {status}");
             return;
         }
         assert_eq!(carriers::hold_limit(), None);

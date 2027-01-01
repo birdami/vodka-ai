@@ -58,6 +58,26 @@ const MI_OPTION_PURGE_DELAY: i32 = 15;
 #[cfg(windows)]
 const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
 
+#[cfg(any(windows, test))]
+const HIGH_RAM_BYTES: u64 = 24 << 30;
+
+#[cfg(windows)]
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[cfg(windows)]
+const _: () = assert!(size_of::<MemoryStatusEx>() == 64);
+
 #[cfg(windows)]
 unsafe extern "C" {
     // Exported by the mimalloc library the `mimalloc` crate links (without
@@ -65,15 +85,50 @@ unsafe extern "C" {
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
 }
 
-/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
-/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
-/// environment variable marks its option initialised and still wins.
+#[cfg(windows)]
+fn total_physical_ram_bytes() -> Option<u64> {
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut mem = MemoryStatusEx {
+        dw_length: size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: valid initialized MEMORYSTATUSEX with dw_length == 64.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ull_total_phys > 0).then_some(mem.ull_total_phys)
+}
+
+/// Returns `(purge_delay_ms, page_commit_on_demand)` for mimalloc v3.
+/// Hosts with `> 24 GiB` RAM keep pages committed with a 5 s purge delay to
+/// avoid 200 ms `MEM_DECOMMIT` TLB shootdowns across many threads; `<= 24 GiB`
+/// (or unknown) keeps the DarlingLucia / MiniXS low-spec commit preset.
+#[cfg(any(windows, test))]
+fn allocator_tuning(total_phys_bytes: Option<u64>) -> (std::ffi::c_long, std::ffi::c_long) {
+    if total_phys_bytes.is_some_and(|bytes| bytes > HIGH_RAM_BYTES) {
+        (5000, 0)
+    } else {
+        (200, 1)
+    }
+}
+
+/// Sets mimalloc's defaults (RAM-aware: low-spec preset on `<= 24 GiB`,
+/// low-shootdown preset on `> 24 GiB`). Defaults only: a `MIMALLOC_PURGE_DELAY`
+/// / `MIMALLOC_PAGE_COMMIT_ON_DEMAND` environment variable marks its option
+/// initialised and still wins.
 #[cfg(windows)]
 fn tune_allocator() {
+    let (purge_delay, commit_on_demand) = allocator_tuning(total_physical_ram_bytes());
     // SAFETY: writes mimalloc's option table for valid v3 option ids only.
     unsafe {
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
-        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, purge_delay);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, commit_on_demand);
     }
 }
 
@@ -611,5 +666,15 @@ mod tests {
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");
         assert!(text.contains("nv-profile"), "{text}");
+    }
+
+    #[test]
+    fn allocator_tuning_keeps_low_spec_preset_at_or_below_24_gib_and_relaxes_above() {
+        assert_eq!(super::allocator_tuning(None), (200, 1));
+        assert_eq!(super::allocator_tuning(Some(16 << 30)), (200, 1));
+        assert_eq!(super::allocator_tuning(Some(24 << 30)), (200, 1));
+        assert_eq!(super::allocator_tuning(Some((24 << 30) + 1)), (5000, 0));
+        assert_eq!(super::allocator_tuning(Some(31 << 30)), (5000, 0));
+        assert_eq!(super::allocator_tuning(Some(63 << 30)), (5000, 0));
     }
 }
