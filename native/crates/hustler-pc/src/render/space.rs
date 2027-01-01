@@ -115,8 +115,9 @@ const SECOND: [u64; 8] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20, 9
 const MIN_SECOND: u64 = 72 << 20;
 const SECOND_FLOOR: u64 = 64 << 20;
 
-/// Whether the processor writes the card's memory in place: where the card can (with Resizable BAR on in the computer's firmware), unless the
-/// player turned it off (`LARP_RESIZABLE_BAR=off`). Else the card reads what the processor writes over the bus.
+/// Whether the processor writes the card's memory in place: where the card can (with Resizable BAR on in the computer's firmware) and a probe
+/// `GPU_UPLOAD` heap stays in local VRAM rather than spilling to shared system memory, unless overridden via `LARP_RESIZABLE_BAR=off|force`.
+/// Else the card reads what the processor writes over the bus (`Twins` in dedicated VRAM).
 pub(crate) fn in_place(device: &ID3D12Device) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -124,14 +125,260 @@ pub(crate) fn in_place(device: &ID3D12Device) -> bool {
         // SAFETY: a plain query into our own structure.
         let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32) };
         let can = asked.is_ok() && o16.GPUUploadHeapSupported.as_bool();
-        let wanted = !std::env::var("LARP_RESIZABLE_BAR").is_ok_and(|v| turned_off(&v));
-        tracing::info!(can, wanted, "PC renderer: Resizable BAR is {}", if can && wanted { "used" } else { "not used" });
-        can && wanted
+        let mode = rebar_mode(std::env::var("LARP_RESIZABLE_BAR").ok().as_deref());
+        let (use_rebar, reason) = match mode {
+            RebarMode::Off => (false, "disabled by LARP_RESIZABLE_BAR"),
+            RebarMode::Force => (can, if can { "forced on" } else { "driver reports no GPU_UPLOAD support" }),
+            RebarMode::Auto if !can => (false, "driver reports no GPU_UPLOAD support"),
+            RebarMode::Auto => match probe_gpu_upload_local(device) {
+                ProbeOutcome::BypassedUmaOrSoftware => (true, "UMA or software adapter"),
+                ProbeOutcome::Local => (true, "probe stayed in local VRAM"),
+                ProbeOutcome::SpilledOrFailed => {
+                    tracing::warn!(
+                        "PC renderer: Resizable BAR GPU_UPLOAD probe failed or spilled to shared system memory; \
+                         using Twins in dedicated VRAM (set LARP_RESIZABLE_BAR=force to override)"
+                    );
+                    (false, "probe spilled or failed")
+                }
+                ProbeOutcome::Inconclusive => {
+                    tracing::warn!(
+                        "PC renderer: Resizable BAR GPU_UPLOAD probe reported zero memory deltas; \
+                         keeping GPU_UPLOAD enabled (set LARP_RESIZABLE_BAR=off to disable)"
+                    );
+                    (true, "probe inconclusive")
+                }
+                ProbeOutcome::SkippedPressure => (true, "probe skipped due to tight local headroom"),
+                ProbeOutcome::SkippedQueryError => (true, "probe skipped due to DXGI query error"),
+            },
+        };
+        tracing::info!(can, mode = ?mode, reason, "PC renderer: Resizable BAR is {}", if use_rebar { "used" } else { "not used" });
+        use_rebar
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebarMode {
+    Auto,
+    Off,
+    Force,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    BypassedUmaOrSoftware,
+    Local,
+    SpilledOrFailed,
+    Inconclusive,
+    SkippedPressure,
+    SkippedQueryError,
+}
+
+fn rebar_mode(value: Option<&str>) -> RebarMode {
+    let Some(v) = value else { return RebarMode::Auto };
+    let lower = v.trim().to_ascii_lowercase();
+    if turned_off(&lower) {
+        RebarMode::Off
+    } else if matches!(lower.as_str(), "force" | "forced") {
+        RebarMode::Force
+    } else {
+        RebarMode::Auto
+    }
 }
 
 fn turned_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")
+}
+
+/// UMA APUs/iGPUs and WARP software adapters share physical RAM with no PCIe BAR1 aperture,
+/// so running the discrete BAR1 spill probe there can falsely force Twins and double RAM use.
+fn should_bypass_bar1_probe(is_uma: bool, is_software: bool) -> bool {
+    is_uma || is_software
+}
+
+/// Classifies a mapped and touched temporary `GPU_UPLOAD` probe heap by DXGI usage deltas.
+/// Zero deltas on both segments are treated as `Inconclusive` (lazy accounting) rather than
+/// a confirmed spill.
+fn classify_gpu_upload_probe(probe_bytes: u64, create_and_map_ok: bool, local_delta: u64, nonlocal_delta: u64) -> ProbeOutcome {
+    if !create_and_map_ok || probe_bytes == 0 {
+        return ProbeOutcome::SpilledOrFailed;
+    }
+    if nonlocal_delta > probe_bytes / 4 {
+        return ProbeOutcome::SpilledOrFailed;
+    }
+    if local_delta >= probe_bytes / 2 {
+        return ProbeOutcome::Local;
+    }
+    if local_delta == 0 && nonlocal_delta == 0 {
+        return ProbeOutcome::Inconclusive;
+    }
+    ProbeOutcome::SpilledOrFailed
+}
+
+/// Choose probe size strictly larger than a 256 MiB non-ReBAR aperture even on 4 GiB dGPUs.
+fn gpu_upload_probe_size(system_budget: u64) -> u64 {
+    if system_budget >= 4 << 30 { 512 << 20 } else { 320 << 20 }
+}
+
+/// Admits the probe only if `effective_budget` (after `LARP_CARD_BUDGET_MB`) leaves at least
+/// twice the probe size free. Sizing stays based on raw `system_budget`.
+fn gpu_upload_probe_admitted(system_budget: u64, effective_budget: u64, local_used: u64) -> Option<u64> {
+    let probe = gpu_upload_probe_size(system_budget);
+    let free = effective_budget.saturating_sub(local_used);
+    (free >= probe.saturating_mul(2)).then_some(probe)
+}
+
+fn probe_gpu_upload_local(device: &ID3D12Device) -> ProbeOutcome {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
+    };
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: plain feature query into our own structure.
+    let is_uma = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32) }.is_ok()
+        && arch.UMA.as_bool();
+    let query = |adapter: &IDXGIAdapter3, seg| -> Result<DXGI_QUERY_VIDEO_MEMORY_INFO, String> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain DXGI memory info query on the device's own adapter.
+        unsafe { adapter.QueryVideoMemoryInfo(0, seg, &mut info) }.map_err(|e| e.to_string())?;
+        Ok(info)
+    };
+    // SAFETY: plain DXGI lookup matching `device`'s LUID.
+    let adapter: IDXGIAdapter3 = match unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid(device.GetAdapterLuid()))
+    } {
+        Ok(a) => a,
+        Err(e) => {
+            if should_bypass_bar1_probe(is_uma, false) {
+                tracing::info!("PC renderer: GPU_UPLOAD residency probe bypassed (UMA adapter)");
+                return ProbeOutcome::BypassedUmaOrSoftware;
+            }
+            tracing::debug!(error = %e, "PC renderer: GPU_UPLOAD residency probe skipped (adapter lookup failed)");
+            return ProbeOutcome::SkippedQueryError;
+        }
+    };
+    // SAFETY: plain adapter description query.
+    let is_software = unsafe { adapter.GetDesc1() }
+        .is_ok_and(|d| (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0);
+    if should_bypass_bar1_probe(is_uma, is_software) {
+        tracing::info!(is_uma, is_software, "PC renderer: GPU_UPLOAD residency probe bypassed (UMA or software adapter)");
+        return ProbeOutcome::BypassedUmaOrSoftware;
+    }
+    let (before_local, before_nonlocal) = match (
+        query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL),
+        query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL),
+    ) {
+        (Ok(l), Ok(nl)) => (l, nl),
+        (l, nl) => {
+            tracing::debug!(local_ok = l.is_ok(), nonlocal_ok = nl.is_ok(), "PC renderer: GPU_UPLOAD residency probe skipped (DXGI query failed)");
+            return ProbeOutcome::SkippedQueryError;
+        }
+    };
+    let system_budget = before_local.Budget;
+    let effective_budget = card::local_budget(system_budget);
+    let Some(probe_bytes) = gpu_upload_probe_admitted(system_budget, effective_budget, before_local.CurrentUsage) else {
+        tracing::info!(
+            system_budget_mb = system_budget >> 20,
+            effective_budget_mb = effective_budget >> 20,
+            used_mb = before_local.CurrentUsage >> 20,
+            "PC renderer: GPU_UPLOAD residency probe skipped (insufficient effective local headroom)"
+        );
+        return ProbeOutcome::SkippedPressure;
+    };
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: probe_bytes,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+    };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        Width: probe_bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: temporary probe heap, dropped before returning.
+    let created_heap = unsafe { device.CreateHeap(&heap_desc, &mut heap) };
+    let (create_and_map_ok, local_delta, nonlocal_delta) = match (created_heap, heap) {
+        (Ok(()), Some(heap)) => {
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: placed buffer matches `heap`'s size and flags; dropped before `heap`.
+            let created_res = unsafe { device.CreatePlacedResource(&heap, 0, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) };
+            match (created_res, res) {
+                (Ok(()), Some(res)) => {
+                    let read_none = D3D12_RANGE { Begin: 0, End: 0 };
+                    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    // SAFETY: temporary buffer mapped strictly on this thread, touched, then unmapped.
+                    let mapped = unsafe { res.Map(0, Some(&read_none), Some(&mut ptr)) };
+                    if mapped.is_ok() && !ptr.is_null() {
+                        const STRIDE: u64 = 4 << 20;
+                        let base = ptr.cast::<u8>();
+                        let mut off = 0u64;
+                        while off < probe_bytes {
+                            // SAFETY: `off < probe_bytes` within mapped buffer.
+                            unsafe { std::ptr::write_volatile(base.add(off as usize), 0x5A) };
+                            off = off.saturating_add(STRIDE);
+                        }
+                        if probe_bytes > 0 {
+                            // SAFETY: last byte is inside the mapped buffer.
+                            unsafe { std::ptr::write_volatile(base.add((probe_bytes - 1) as usize), 0xA5) };
+                        }
+                        let after_local = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+                        let after_nonlocal = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+                        // SAFETY: balanced with `Map` above while `res` is still alive.
+                        unsafe { res.Unmap(0, None) };
+                        drop(res);
+                        drop(heap);
+                        match (after_local, after_nonlocal) {
+                            (Ok(al), Ok(anl)) => (
+                                true,
+                                al.CurrentUsage.saturating_sub(before_local.CurrentUsage),
+                                anl.CurrentUsage.saturating_sub(before_nonlocal.CurrentUsage),
+                            ),
+                            _ => {
+                                tracing::debug!("PC renderer: GPU_UPLOAD residency probe skipped (post-map DXGI query failed)");
+                                return ProbeOutcome::SkippedQueryError;
+                            }
+                        }
+                    } else {
+                        tracing::warn!(hresult = ?mapped.err(), probe_mb = probe_bytes >> 20, "PC renderer: GPU_UPLOAD probe Map failed");
+                        drop(res);
+                        drop(heap);
+                        (false, 0, 0)
+                    }
+                }
+                (res_status, _) => {
+                    tracing::warn!(hresult = ?res_status.err(), probe_mb = probe_bytes >> 20, "PC renderer: GPU_UPLOAD probe CreatePlacedResource failed");
+                    drop(heap);
+                    (false, 0, 0)
+                }
+            }
+        }
+        (heap_status, _) => {
+            tracing::warn!(hresult = ?heap_status.err(), probe_mb = probe_bytes >> 20, "PC renderer: GPU_UPLOAD probe CreateHeap failed");
+            (false, 0, 0)
+        }
+    };
+    let outcome = classify_gpu_upload_probe(probe_bytes, create_and_map_ok, local_delta, nonlocal_delta);
+    tracing::info!(
+        system_budget_mb = system_budget >> 20,
+        effective_budget_mb = effective_budget >> 20,
+        used_mb = before_local.CurrentUsage >> 20,
+        probe_mb = probe_bytes >> 20,
+        create_and_map_ok,
+        local_delta_mb = local_delta >> 20,
+        nonlocal_delta_mb = nonlocal_delta >> 20,
+        outcome = ?outcome,
+        "PC renderer: GPU_UPLOAD residency probe"
+    );
+    outcome
 }
 
 /// Memory of the card that the processor writes in place, or ordinary memory it writes combined where it cannot.
@@ -2558,6 +2805,49 @@ mod tests {
     fn the_player_can_turn_writing_in_place_off() {
         assert!(["off", "0", " OFF ", "false", "no"].into_iter().all(turned_off));
         assert!(["on", "1", "auto", ""].into_iter().all(|v| !turned_off(v)));
+    }
+
+    #[test]
+    fn rebar_mode_and_probe_decision_handle_capped_or_spilled_upload_heaps() {
+        assert_eq!(rebar_mode(None), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("auto")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("on")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("off")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some(" 0 ")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("false")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("no")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("force")), RebarMode::Force);
+        assert_eq!(rebar_mode(Some(" FORCED ")), RebarMode::Force);
+
+        let mb = 1u64 << 20;
+        // Bypass UMA / software adapters (no PCIe BAR1 aperture).
+        assert!(!should_bypass_bar1_probe(false, false));
+        assert!(should_bypass_bar1_probe(true, false));
+        assert!(should_bypass_bar1_probe(false, true));
+        assert!(should_bypass_bar1_probe(true, true));
+
+        // Sizing uses raw system budget (> 256 MiB even on 4 GiB dGPUs); admission uses effective cap.
+        assert_eq!(gpu_upload_probe_size(15_280 * mb), 512 * mb);
+        assert_eq!(gpu_upload_probe_size(3_400 * mb), 320 * mb);
+        assert_eq!(gpu_upload_probe_admitted(15_280 * mb, 15_280 * mb, 500 * mb), Some(512 * mb));
+        assert_eq!(gpu_upload_probe_admitted(15_280 * mb, 15_280 * mb, 14_500 * mb), None);
+        assert_eq!(gpu_upload_probe_admitted(3_400 * mb, 3_400 * mb, 500 * mb), Some(320 * mb));
+        assert_eq!(gpu_upload_probe_admitted(3_400 * mb, 3_400 * mb, 3_000 * mb), None);
+        // 7168 MiB raw / 6144 MiB used admits 512 MiB without a cap, skips with a 6656 MiB cap.
+        assert_eq!(gpu_upload_probe_admitted(7_168 * mb, 7_168 * mb, 6_144 * mb), Some(512 * mb));
+        assert_eq!(gpu_upload_probe_admitted(7_168 * mb, 6_656 * mb, 6_144 * mb), None);
+
+        // Decision: real ReBAR stays in LOCAL; capped/610.47-style spill hits NON_LOCAL or fails CreateHeap/Map;
+        // zero deltas on both segments are Inconclusive (lazy accounting) rather than a confirmed spill.
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 512 * mb, 0), ProbeOutcome::Local);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 480 * mb, 32 * mb), ProbeOutcome::Local);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, false, 512 * mb, 0), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 0, 512 * mb), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 300 * mb, 212 * mb), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 128 * mb, 0), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 0, 0), ProbeOutcome::Inconclusive);
+        assert_eq!(classify_gpu_upload_probe(0, true, 0, 0), ProbeOutcome::SpilledOrFailed);
     }
 
     /// Run the tests with `LARP_RESIZABLE_BAR=off` as well: then this says that they had the other memory.
