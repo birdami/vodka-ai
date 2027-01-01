@@ -162,7 +162,11 @@ pub fn card() -> Result<(), String> {
     card::make().map_err(|e| format!("PC renderer: {e}"))
 }
 
-/// Skip the discovery list. Only programs actually drawn with are mandatory.
+/// Looks for programs the game has drawn with that the pack lacks. The discovery list does not count.
+/// A start only warns about them: the session that met them went on without them ([`met`]), and refusing here would lock the player out until they
+/// prepare again by hand. The next preparation takes them in.
+/// A new pack (`validated`) has to have them all, but for those its maker names in its log because it cannot make them. One that has lost any
+/// other is not published.
 pub(crate) fn check_drawn(places: &Places, validated: Option<&pack::Pack>) -> Result<(), String> {
     let Some(folder) = start::folder(places) else { return Ok(()) };
     let path = folder.join(required::FILE);
@@ -179,7 +183,18 @@ pub(crate) fn check_drawn(places: &Places, validated: Option<&pack::Pack>) -> Re
             &opened
         }
     };
-    required::check(&bytes, |hash, stage| pack.has(hash, stage))
+    let log = validated.map(|_| std::fs::read(places.programs.with_extension("pack.log")).unwrap_or_default());
+    let log = log.as_deref().map(String::from_utf8_lossy);
+    for (stage, hash) in required::missing(&bytes, |hash, stage| pack.has(hash, stage))? {
+        match &log {
+            None => tracing::warn!("PC renderer: the pack has no {stage:?} program {hash:016x}: its draws are left out until the shaders are prepared again"),
+            Some(log) if required::explained(log, stage, hash) => {
+                tracing::warn!("PC renderer: the new pack has no {stage:?} program {hash:016x}, render.pack.log says why: its draws are left out");
+            }
+            Some(_) => return Err(format!("The new pack has lost the {stage:?} program {hash:016x}, which the game has drawn with. Keeping the last complete pack.")),
+        }
+    }
+    Ok(())
 }
 
 /// Wants pictures of everything this renderer draws into, at the end of the next frame: files whose names begin with `path`.
