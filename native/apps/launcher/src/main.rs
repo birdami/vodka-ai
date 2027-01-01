@@ -45,6 +45,7 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod benchmark;
+mod reuse;
 #[cfg(windows)]
 mod family;
 #[path = "../../../game_options.rs"]
@@ -570,13 +571,22 @@ fn isolated(key: &OsStr) -> bool {
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
+    run_step(cmd, false).map(|_| ())
+}
+
+// Only packtool's normal rejection can request a clean retry. A worker
+// stopped by the player can also make shadermaker exit 1.
+fn run_step(cmd: &mut Command, retry: bool) -> Result<bool> {
     let status = cmd
         .status()
         .map_err(|err| format!("Cannot start {:?}: {err}", cmd.get_program()))?;
+    if retry && status.code() == Some(1) {
+        return Ok(false);
+    }
     if !status.success() {
         return Err(format!("{:?} exited with {status}", cmd.get_program()).into());
     }
-    Ok(())
+    Ok(true)
 }
 
 // Windows can reuse a PID. Never truncate evidence from an earlier session.
@@ -717,10 +727,11 @@ fn lock(root: &Path) -> Result<File> {
 }
 
 fn output_hash(dir: &Path) -> Result<String> {
-    digest(
-        &["larp.exe", "hustler_game.dll", "render.pack"].map(|f| dir.join(f)),
-        b"vodka-native-v1",
-    )
+    output_with_pack(dir, &dir.join("render.pack"))
+}
+
+fn output_with_pack(dir: &Path, pack: &Path) -> Result<String> {
+    digest(&[dir.join("larp.exe"), dir.join("hustler_game.dll"), pack.to_owned()], b"vodka-native-v1")
 }
 
 // Each preparation writes a new generation. This file is the only publication point.
@@ -1559,18 +1570,10 @@ impl Session {
                 .arg(package))
             .map_err(|e| format!("{e}. Install the pinned SDK files or use prepare --fetch."))?;
         }
-        let pack = dir.join("render.pack");
-        run(self
-            .tool("shadermaker.exe")
-            .env("VODKA_NATIVE_ADAPTER", adapter)
-            .arg("make")
-            .arg(&self.game)
-            .arg(&pack)
-            .arg("--cache")
-            .arg(self.root.join("cache")))?;
+        let source = reuse::Source::new(self)?;
+        source.prepare(self, &dir, adapter)?;
         // created.bin includes speculative pipelines with no usable plain shader.
         // The native validator checks actual drawn.bin dependencies.
-        run(self.tool("packtool.exe").arg("check").arg(&pack))?;
         run(self
             .runtime(&dir, true)
             .env("VODKA_NATIVE_ADAPTER", adapter))?;
@@ -1578,7 +1581,11 @@ impl Session {
         if key != new_key || adapter != new_adapter {
             return Err("Inputs changed during preparation. Retry prepare.".into());
         }
-        publish(&self.root, &id, key, &output_hash(&dir)?, self.nvidia)?;
+        let output = output_hash(&dir)?;
+        if let Err(why) = source.record(&dir, key, &output) {
+            eprintln!("Native: could not record shader reuse information: {why}");
+        }
+        publish(&self.root, &id, key, &output, self.nvidia)?;
         // This only frees disk space, so nothing of it can fail the preparation.
         let removed = remove_older(&self.root, &id);
         if removed > 0 {

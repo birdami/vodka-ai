@@ -26,6 +26,10 @@ For packages built with `python package.py` from a clean checkout, the first run
 
 Run native preparation again after replacing the runtime DLL. To report a problem, include the build label and whether diagnostics were enabled. Keep full logs private.
 
+**Reusing shaders after an update.** Native still prepares a new program, stages the selected runtimes and checks the result on your graphics card. When only the runtime, program builder, pack checker or optional packages change, it can copy the last verified shader pack and skip translating unchanged programs. The first preparation after upgrading from an older format builds the pack once. Changing the title files, shader maker or adapter settings can require another full translation.
+
+If the list of mesh and pixel pairs changes, Native can rebuild just the joined shaders. The launcher keeps the previous generation intact until the new one passes validation. Keep free space for both. Shader reuse is separate from collecting pipelines and warming the driver cache. See [how preparation decides what to reuse](docs/PC_RENDER.md#incremental-preparation).
+
 ## Test package
 
 `test-package` has two command files for a standalone test folder: the programs and notices from `dist/native` with `1 Prepare.cmd` and `2 Play.cmd` beside them. They ask for the game folder once, say what is downloaded before it happens and start `vodka-native.exe` with the options below.
