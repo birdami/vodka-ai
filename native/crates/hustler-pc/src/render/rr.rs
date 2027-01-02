@@ -9,6 +9,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+use super::card;
 use super::layouts::{self, Bound};
 use super::recorder::Renderer;
 use super::textures::{Tex, Textures};
@@ -414,7 +415,10 @@ impl Outputs {
             // SAFETY: the descriptors live for the call and the resource starts at home.
             unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture) }
                 .map_err(err("RR guide texture"))?;
-            texture.ok_or_else(|| "missing RR guide texture".to_owned())
+            let texture: ID3D12Resource = texture.ok_or("missing RR guide texture")?;
+            // Written and read in every frame, like the title's own textures that are drawn to.
+            card::priority(device, &texture, D3D12_RESIDENCY_PRIORITY_HIGH);
+            Ok::<_, String>(texture)
         };
         let guides = Arc::new(Guides { size, raw: None, resources: [make()?, make()?, make()?, make()?] });
         self.current = Some(guides.clone());

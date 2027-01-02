@@ -55,6 +55,11 @@ pub(in crate::render) fn passes() -> Option<&'static rr::raw::Passes> {
     READY.get()?.as_ref().ok().map(|r| &r.passes)
 }
 
+/// What the log says now and then of the copies raw reflections take; nothing: none were taken.
+pub(in crate::render) fn line() -> Option<String> {
+    passes()?.line()
+}
+
 pub(in crate::render) fn sibling(hash: u64) -> Option<&'static Made> {
     READY
         .get()?

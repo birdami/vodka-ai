@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{Guides, Pipeline, Request};
+use crate::render::card;
 use crate::render::dlss::raw::{Frame, Ticket};
 use crate::render::layouts;
 use crate::render::textures::{Tex, Textures};
@@ -42,11 +43,12 @@ pub(in crate::render) fn empty_guides(device: &ID3D12Device, size: Size) -> Arc<
     super::Outputs::default().get(device, size).expect("base guides")
 }
 
-// The pool belongs to one set of passes and therefore to one device.
-// Limit retained allocation bytes as well as object count. Never limit live work.
-const IDLE_PER_KEY: usize = 2;
-const IDLE_TOTAL: usize = 16;
-const IDLE_BYTES: u64 = 64 * 1024 * 1024;
+// The pool belongs to one set of passes and therefore to one device. What comes
+// back was in use a moment ago, so all of it stays: that takes no more memory
+// than the frames already had. A limit below what one frame copies, about
+// 220 MiB at 3440x1440, makes every frame create most of its copies anew.
+// A resource goes once this many frames did without it.
+const IDLE_FRAMES: u64 = 120;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Key {
@@ -82,7 +84,12 @@ struct Item<T> {
 struct Idle<T> {
     size: Option<Size>,
     epoch: u64,
-    items: Vec<Item<T>>,
+    frame: u64,
+    /// In the order they came back, each with the frame it did so in.
+    items: Vec<(u64, Item<T>)>,
+    /// For the log: how many were used again and how many made since it last asked.
+    reused: u64,
+    made: u64,
 }
 
 struct RawPool<T>(Mutex<Idle<T>>);
@@ -92,7 +99,10 @@ impl<T> RawPool<T> {
         Arc::new(Self(Mutex::new(Idle {
             size: None,
             epoch: 0,
+            frame: 0,
             items: Vec::new(),
+            reused: 0,
+            made: 0,
         })))
     }
 
@@ -110,6 +120,33 @@ impl<T> RawPool<T> {
         }
     }
 
+    /// A frame is over. What was idle the longest goes if the last frames did
+    /// without it, one resource at a time, so that no frame waits for many.
+    fn age(&self) {
+        let cold = {
+            let mut idle = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            idle.frame += 1;
+            let cold = idle.items.first().is_some_and(|(since, _)| idle.frame - since >= IDLE_FRAMES);
+            cold.then(|| idle.items.remove(0))
+        };
+        // Release the driver's reference outside the lock.
+        drop(cold);
+    }
+
+    /// What the log says of the pool now and then. Nothing: no frame asked it for anything.
+    fn line(&self) -> Option<String> {
+        let mut idle = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (reused, made) = (std::mem::take(&mut idle.reused), std::mem::take(&mut idle.made));
+        let bytes = idle.items.iter().map(|(_, i)| i.bytes).sum::<u64>();
+        (reused + made > 0).then(|| {
+            format!(
+                "raw reflections: {reused} copies and buffers used again and {made} made since the last line; {} idle with {} MiB",
+                idle.items.len(),
+                bytes >> 20
+            )
+        })
+    }
+
     fn checkout(
         self: &Arc<Self>,
         key: Key,
@@ -122,8 +159,11 @@ impl<T> RawPool<T> {
                 Key::Texture(size, ..) => idle.size == Some(size),
                 Key::Buffer(..) => idle.size.is_some(),
             };
-            let hit = idle.items.iter().rposition(|i| i.key == key);
-            (active.then_some(idle.epoch), hit.map(|i| idle.items.remove(i)))
+            // The one that came back last: what more there is than the frames
+            // need stays in front and grows old.
+            let hit = idle.items.iter().rposition(|(_, i)| i.key == key);
+            *(if hit.is_some() { &mut idle.reused } else { &mut idle.made }) += 1;
+            (active.then_some(idle.epoch), hit.map(|i| idle.items.remove(i).1))
         };
         // Never call the driver under the lock. A concurrent resize invalidates
         // the return even when the next view has the original dimensions.
@@ -202,25 +242,11 @@ impl<T> Drop for Scratch<T> {
             return;
         }
         let Some(item) = self.item.take() else { return };
-        let mut retired = Vec::new();
         let mut idle = self.pool.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.epoch != epoch
-            || item.bytes > IDLE_BYTES
-            || idle.items.iter().filter(|i| i.key == item.key).count() >= IDLE_PER_KEY
-        {
-            return;
+        if idle.epoch == epoch {
+            let now = idle.frame;
+            idle.items.push((now, item));
         }
-        // Entries are ordered by return time. Make room for the current
-        // working set without releasing driver references under the lock.
-        let mut bytes = idle.items.iter().map(|i| i.bytes).sum::<u64>();
-        while idle.items.len() >= IDLE_TOTAL || item.bytes > IDLE_BYTES - bytes {
-            let oldest = idle.items.remove(0);
-            bytes -= oldest.bytes;
-            retired.push(oldest);
-        }
-        idle.items.push(item);
-        drop(idle);
-        drop(retired);
     }
 }
 
@@ -354,11 +380,68 @@ mod pool_tests {
     const MIB: u64 = 1024 * 1024;
 
     fn idle_ids(pool: &RawPool<usize>) -> Vec<usize> {
-        pool.0.lock().unwrap().items.iter().map(|i| i.value).collect()
+        pool.0.lock().unwrap().items.iter().map(|(_, i)| i.value).collect()
+    }
+
+    // What a view with water and glass copies, in bytes of a pixel, and the two guides.
+    const COPIES: [(DXGI_FORMAT, u64, bool); 12] = [
+        (DXGI_FORMAT_R32_UINT, 4, false),
+        (DXGI_FORMAT_R16G16_FLOAT, 4, false),
+        (DXGI_FORMAT_R32_UINT, 4, false),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, 4, false),
+        (DXGI_FORMAT_R32_FLOAT, 4, false),
+        (DXGI_FORMAT_R16G16_FLOAT, 4, false),
+        (DXGI_FORMAT_R32_UINT, 4, false),
+        (DXGI_FORMAT_R32G32_UINT, 8, false),
+        (DXGI_FORMAT_R16G16_FLOAT, 4, false),
+        (DXGI_FORMAT_R32_UINT, 4, false),
+        (DXGI_FORMAT_R8_UNORM, 1, true),
+        (DXGI_FORMAT_R16_FLOAT, 2, true),
+    ];
+
+    #[test]
+    fn a_steady_view_makes_nothing_anew_at_any_size() {
+        for size in [[640, 360], [1920, 1080], [3440, 1440], [3840, 2160]] {
+            let pool = RawPool::new();
+            pool.resize(|| Some(size));
+            let pixels = u64::from(size[0]) * u64::from(size[1]);
+            let keys = COPIES.map(|(format, bytes, writable)| (Key::Texture(size, format, writable), pixels * bytes));
+            // Each of six indirect dispatches has a predicate and its readback.
+            let words = [(84, D3D12_HEAP_TYPE_DEFAULT), (4, D3D12_HEAP_TYPE_DEFAULT), (4, D3D12_HEAP_TYPE_READBACK)]
+                .into_iter()
+                .chain([(8, D3D12_HEAP_TYPE_DEFAULT), (8, D3D12_HEAP_TYPE_READBACK)].repeat(6))
+                .map(|(bytes, kind)| (Key::Buffer(bytes, kind), 65536));
+            let wanted: Vec<_> = keys.into_iter().chain(words).collect();
+            let frame: u64 = wanted.iter().map(|(_, bytes)| bytes).sum();
+            let (mut made, mut most) = (0, 0);
+            let mut flights = std::collections::VecDeque::new();
+            for _ in 0..3 * IDLE_FRAMES {
+                // The card has three frames at a time. The oldest is over.
+                if flights.len() == 3 {
+                    let (flight, copies): (Flight, Vec<Scratch<usize>>) = flights.pop_front().unwrap();
+                    flight.complete();
+                    drop(copies);
+                }
+                let flight = Flight::default();
+                let take = |&(key, bytes): &(Key, u64)| {
+                    pool.checkout(key, &flight.ticket, || {
+                        made += 1;
+                        Ok((made, bytes))
+                    }).unwrap()
+                };
+                let copies: Vec<_> = wanted.iter().map(take).collect();
+                flights.push_back((flight, copies));
+                pool.age();
+                let idle = pool.0.lock().unwrap().items.iter().map(|(_, i)| i.bytes).sum::<u64>();
+                most = most.max(idle + frame * flights.len() as u64);
+            }
+            assert_eq!(made, 3 * wanted.len(), "{size:?}");
+            assert_eq!(most, 3 * frame, "{size:?}: the pool holds no more than the frames did");
+        }
     }
 
     #[test]
-    fn a_new_key_displaces_cold_resources_and_then_reuses_its_allocation() {
+    fn a_new_key_is_made_once_and_cold_resources_leave() {
         let pool = pool();
         let work = Flight::default();
         let old = || pool.checkout(TEXTURE, &work.ticket, || Ok((1, 32 * MIB))).unwrap();
@@ -369,19 +452,20 @@ mod pool_tests {
 
         let next = Key::Texture(SIZE, DXGI_FORMAT_R8_UNORM, true);
         let mut created = 0;
-        for _ in 0..120 {
-            let frame = Flight::default();
-            let item = pool.checkout(next, &frame.ticket, || {
+        for frame in 1..=IDLE_FRAMES + 1 {
+            let flight = Flight::default();
+            let item = pool.checkout(next, &flight.ticket, || {
                 created += 1;
                 Ok((2, 8 * MIB))
             }).unwrap();
-            frame.complete();
+            flight.complete();
             drop(item);
+            pool.age();
+            let cold = (IDLE_FRAMES + 1 - frame).min(2);
+            assert_eq!(count(&pool) as u64, cold + 1, "after frame {frame}");
         }
         assert_eq!(created, 1);
-        assert_eq!(idle_ids(&pool), [1, 2]);
-        let idle = pool.0.lock().unwrap();
-        assert_eq!(idle.items.iter().map(|i| i.bytes).sum::<u64>(), 40 * MIB);
+        assert_eq!(idle_ids(&pool), [2]);
     }
 
     #[test]
@@ -393,79 +477,130 @@ mod pool_tests {
             pool.checkout(key, &work.ticket, || Ok((id, 1))).unwrap()
         };
         work.complete();
-        for id in 1..=IDLE_TOTAL {
+        for id in 1..=4 {
             drop(get(id));
         }
         drop(get(1));
-        drop(get(IDLE_TOTAL + 1));
-        let expected: Vec<_> = (3..=IDLE_TOTAL).chain([1, IDLE_TOTAL + 1]).collect();
-        assert_eq!(idle_ids(&pool), expected);
+        assert_eq!(idle_ids(&pool), [2, 3, 4, 1]);
+        for _ in 1..IDLE_FRAMES {
+            pool.age();
+        }
+        drop(get(3));
+        assert_eq!(idle_ids(&pool), [2, 4, 1, 3]);
+        for left in [&[4, 1, 3][..], &[1, 3], &[3], &[3]] {
+            pool.age();
+            assert_eq!(idle_ids(&pool), left);
+        }
     }
 
     #[test]
-    fn an_over_budget_working_set_stays_bounded_without_touching_live_items() {
+    fn a_cycle_of_any_size_is_made_once_without_touching_live_items() {
         let pool = pool();
         let work = Flight::default();
-        let get = |id, bytes| {
+        let mut made = 0;
+        let mut get = |id, bytes| {
             let key = Key::Buffer(id, D3D12_HEAP_TYPE_READBACK);
-            pool.checkout(key, &work.ticket, || Ok((id as usize, bytes))).unwrap()
+            pool.checkout(key, &work.ticket, || {
+                made += 1;
+                Ok((id as usize, bytes))
+            }).unwrap()
         };
         let held = get(4, MIB);
         work.complete();
-        // A full cycle is 65 MiB. Two of the three fit at any time.
-        for _ in 0..5 {
-            drop(get(1, 32 * MIB));
-            drop(get(2, 32 * MIB));
-            assert_eq!(idle_ids(&pool), [1, 2]);
-            drop(get(3, MIB));
-            assert_eq!(idle_ids(&pool), [2, 3]);
+        for _ in 0..2 * IDLE_FRAMES {
+            for (id, bytes) in [(1, 32 * MIB), (2, 32 * MIB), (3, MIB), (5, 512 * MIB)] {
+                drop(get(id, bytes));
+            }
+            pool.age();
+            assert_eq!(idle_ids(&pool), [1, 2, 3, 5]);
         }
         assert_eq!(*held, 4);
         drop(held);
-        assert_eq!(idle_ids(&pool), [2, 3, 4]);
-        drop(get(5, IDLE_BYTES));
-        assert_eq!(idle_ids(&pool), [5]);
+        assert_eq!(idle_ids(&pool), [1, 2, 3, 5, 4]);
+        assert_eq!(made, 5);
     }
 
     #[test]
-    fn ineligible_returns_cannot_displace_an_idle_entry() {
+    fn late_and_unfinished_returns_are_not_kept() {
         let pool = pool();
         let work = Flight::default();
-        let get = |key, id, bytes| pool.checkout(key, &work.ticket, || Ok((id, bytes))).unwrap();
-        let late = get(TEXTURE, 1, IDLE_BYTES);
+        let get = |key, id| pool.checkout(key, &work.ticket, || Ok((id, MIB))).unwrap();
+        let late = get(TEXTURE, 1);
         pool.resize(|| None);
         pool.resize(|| Some(SIZE));
-        let oversized = get(TEXTURE, 2, IDLE_BYTES + 1);
-        let pending = get(TEXTURE, 3, IDLE_BYTES);
+        let other = get(Key::Texture([641, 360], DXGI_FORMAT_R16_FLOAT, false), 2);
+        let pending = get(TEXTURE, 3);
         let reader = Flight::default();
         pending.read_by(&reader.ticket);
-        let excess = get(BUFFER, 4, 32 * MIB);
-        let pair = [get(BUFFER, 5, 32 * MIB), get(BUFFER, 6, 32 * MIB)];
+        let pair = [get(BUFFER, 4), get(BUFFER, 5)];
         work.complete();
         drop(pair);
         drop(late);
-        drop(oversized);
+        drop(other);
         drop(pending);
-        drop(excess);
-        assert_eq!(idle_ids(&pool), [5, 6]);
+        assert_eq!(idle_ids(&pool), [4, 5]);
+    }
+
+    #[test]
+    fn the_log_counts_what_was_used_again_and_what_was_made() {
+        let pool = pool();
+        assert_eq!(pool.line(), None);
+        let work = Flight::default();
+        let get = |key| pool.checkout(key, &work.ticket, || Ok((1, 20 * MIB))).unwrap();
+        let pair = [get(TEXTURE), get(TEXTURE)];
+        work.complete();
+        drop(pair);
+        for _ in 0..3 {
+            drop(get(TEXTURE));
+        }
+        let said = pool.line().unwrap();
+        assert!(said.contains("3 copies and buffers used again and 2 made") && said.contains("2 idle with 40 MiB"), "{said}");
+        assert_eq!(pool.line(), None);
+    }
+
+    /// Checks that the pool is not locked while a resource is released.
+    struct Probe {
+        pool: std::sync::Weak<RawPool<Probe>>,
+        drops: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            if let Some(pool) = self.pool.upgrade() {
+                assert!(pool.0.try_lock().is_ok());
+            }
+            self.drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn cold_resources_leave_one_a_frame_and_outside_the_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let pool = RawPool::new();
+        pool.resize(|| Some(SIZE));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let work = Flight::default();
+        let get = || {
+            let probe = || Ok((Probe { pool: Arc::downgrade(&pool), drops: drops.clone() }, MIB));
+            pool.checkout(TEXTURE, &work.ticket, probe).unwrap()
+        };
+        let all: Vec<_> = (0..5).map(|_| get()).collect();
+        work.complete();
+        drop(all);
+        for _ in 1..IDLE_FRAMES {
+            pool.age();
+        }
+        assert_eq!(drops.load(Relaxed), 0);
+        for gone in 1..=7 {
+            pool.age();
+            assert_eq!(drops.load(Relaxed), gone.min(5));
+        }
     }
 
     #[test]
     fn oom_releases_idle_resources_outside_the_lock_before_one_retry() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-        struct Probe {
-            pool: std::sync::Weak<RawPool<Probe>>,
-            drops: Arc<AtomicUsize>,
-        }
-        impl Drop for Probe {
-            fn drop(&mut self) {
-                if let Some(pool) = self.pool.upgrade() {
-                    assert!(pool.0.try_lock().is_ok());
-                }
-                self.drops.fetch_add(1, Relaxed);
-            }
-        }
 
         let pool = RawPool::new();
         pool.resize(|| Some(SIZE));
@@ -474,12 +609,10 @@ mod pool_tests {
         let work = Flight::default();
         let old = || pool.checkout(TEXTURE, &work.ticket, || Ok((probe(), 32 * MIB))).unwrap();
         let live = old();
-        let pair = [old(), old()];
-        let replaced = old();
+        let idle = [old(), old(), old()];
         work.complete();
-        drop(replaced);
-        drop(pair);
-        assert_eq!(drops.load(Relaxed), 1);
+        drop(idle);
+        assert_eq!(drops.load(Relaxed), 0);
 
         let mut calls = 0;
         let result = pool.checkout(BUFFER, &work.ticket, || {
@@ -489,13 +622,13 @@ mod pool_tests {
             }
             assert!(pool.0.try_lock().unwrap().items.is_empty());
             assert_eq!(drops.load(Relaxed), 3);
-            Ok((probe(), IDLE_BYTES))
+            Ok((probe(), 64 * MIB))
         }).unwrap();
         assert_eq!(calls, 2);
         drop(result);
-        assert_eq!(pool.0.lock().unwrap().items.len(), 1);
         drop(live);
-        assert_eq!(drops.load(Relaxed), 4);
+        assert_eq!(pool.0.lock().unwrap().items.len(), 2);
+        assert_eq!(drops.load(Relaxed), 3);
     }
 
     #[test]
@@ -594,28 +727,6 @@ mod pool_tests {
             assert_eq!(count(&pool), 0);
         }
     }
-
-    #[test]
-    fn idle_limits_never_block_allocation_or_retain_overflow() {
-        let pool = pool();
-        let work = Flight::default();
-        let get = |key, bytes| pool.checkout(key, &work.ticket, || Ok((1, bytes))).unwrap();
-        let many: Vec<_> = (0..IDLE_PER_KEY + 1).map(|_| get(BUFFER, 1)).collect();
-        work.complete();
-        drop(many);
-        assert_eq!(count(&pool), IDLE_PER_KEY);
-        for n in 1..=IDLE_TOTAL + 1 {
-            drop(get(Key::Buffer(n as u64, D3D12_HEAP_TYPE_READBACK), 1));
-        }
-        assert_eq!(count(&pool), IDLE_TOTAL);
-        pool.resize(|| Some([321, 180]));
-        drop(get(BUFFER, IDLE_BYTES + 1));
-        assert_eq!(count(&pool), 0);
-        drop(get(BUFFER, IDLE_BYTES));
-        drop(get(Key::Buffer(4, D3D12_HEAP_TYPE_READBACK), 1));
-        assert_eq!(count(&pool), 1);
-        assert!(pool.checkout(TEXTURE, &work.ticket, || Err(AllocationError::Other)).is_err());
-    }
 }
 
 pub(in crate::render) struct Passes {
@@ -635,6 +746,10 @@ pub(in crate::render) struct Passes {
 impl Passes {
     pub fn resize(&self, current: impl FnOnce() -> Option<Size>) {
         self.pool.resize(current);
+    }
+
+    pub fn line(&self) -> Option<String> {
+        self.pool.line()
     }
 
     fn scratch(&self, key: Key, producer: &Arc<Ticket>) -> Result<Scratch> {
@@ -858,6 +973,10 @@ fn allocate(
     }
     .map_err(|error| AllocationError::from(error.code()))?;
     let resource = resource.ok_or(AllocationError::Other)?;
+    if matches!(key, Key::Texture(..)) {
+        // Every frame writes and reads these, like the textures they are copies of.
+        card::priority(device, &resource, D3D12_RESIDENCY_PRIORITY_HIGH);
+    }
     // SAFETY: query the allocation of this exact, newly created resource.
     let info = unsafe { device.GetResourceAllocationInfo(0, &[resource.GetDesc()]) };
     Ok((resource, info.SizeInBytes))
@@ -1044,6 +1163,7 @@ impl State {
         // the size callback. Do this before the disarmed fast path.
         if let Some(passes) = crate::render::dlss::raw::passes() {
             passes.resize(|| crate::render::dlss::raw::size().filter(|_| crate::settings::raw_running()));
+            passes.pool.age();
         }
         if !crate::settings::raw_armed() {
             return;

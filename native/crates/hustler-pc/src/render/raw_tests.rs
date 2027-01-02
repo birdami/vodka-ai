@@ -42,6 +42,45 @@ fn raw_trace_samples_the_graphics_clock_at_execution() {
     }
 }
 
+#[test]
+fn a_steady_view_copies_into_the_same_textures_and_they_stay_on_the_card() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(gpu) = Gpu::get() else { return };
+    let device = &gpu.device;
+    let textures = Textures::new(device).unwrap();
+    let passes = Passes::new(device).expect("raw PSOs");
+    let size = [96, 64];
+    passes.resize(|| Some(size));
+    // The distance, owners, water, its depth and the glass layer, and the distance once more.
+    let surfaces = [34, 42, 28, 41, 17, 34].map(|format| {
+        let shape = shape(size, format, TARGET);
+        let id = api::plain(shape, 0);
+        Surface::checked(id, textures.of(id, &shape).unwrap(), None, false).unwrap()
+    });
+    crate::render::card::PRIORITIES.take();
+    let mut kept = Vec::new();
+    for _ in 0..4 {
+        let flight = dlss::raw::Flight::default();
+        let mut copies = Vec::new();
+        gpu.run(|list| copies.extend(surfaces.iter().map(|s| s.snapshot(&passes, list, &flight.ticket).unwrap())));
+        flight.complete();
+        let mut now: Vec<ID3D12Resource> = copies.iter().map(|copy| ID3D12Resource::clone(&copy.resource)).collect();
+        now.sort_by_key(|r| windows::core::Interface::as_raw(r) as usize);
+        // Keep the references: a new texture could otherwise get the address of an old one.
+        if kept.is_empty() {
+            kept = now;
+        } else {
+            assert_eq!(kept, now);
+        }
+    }
+    assert_eq!(crate::render::card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_HIGH; 6]);
+    let said = passes.line().unwrap();
+    assert!(said.contains("18 copies and buffers used again and 6 made"), "{said}");
+    for surface in surfaces {
+        assert_eq!(crate::render::objects::tests::call!(surface.object, 0x10), 0);
+    }
+}
+
 fn mismatch(result: &ID3D12Resource) -> u32 {
     let mut data = std::ptr::null_mut();
     let read = D3D12_RANGE { Begin: 0, End: 4 };
@@ -135,6 +174,7 @@ fn an_in_place_indirect_cull_can_be_resolved_before_the_fence() {
     );
     let bytes: Vec<_> = [0u32, 1, 1, 1, 1, 1].into_iter().flat_map(u32::to_le_bytes).collect();
     gpu.write_buffer(&args, 0, &bytes);
+    crate::render::card::PRIORITIES.take();
     let mut previous = None;
     for (offset, expected) in [(0, 3), (12, 9)] {
         let state = raw::State::default();
@@ -189,6 +229,8 @@ fn an_in_place_indirect_cull_can_be_resolved_before_the_fence() {
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
+    // One copy served both rounds.
+    assert_eq!(crate::render::card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_HIGH]);
     for surface in [source, after] {
         assert_eq!(crate::render::objects::tests::call!(surface.object, 0x10), 0);
     }
@@ -209,7 +251,9 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
     let (number, heap) = views.acquire().unwrap();
     let first = Views::ring_slot(views.block(number).unwrap(), 0);
     let size = [643, 361];
+    crate::render::card::PRIORITIES.take();
     let base = raw::empty_guides(device, size);
+    assert_eq!(crate::render::card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_HIGH; 4]);
     let passes = Passes::new(device).expect("raw PSOs");
     passes.resize(|| Some(size));
     let targets = [34, 42, 28, 41, 17, 61, 61, 40].map(|format| {
