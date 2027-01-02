@@ -359,7 +359,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'streamBudget',
     label: 'Stream Budget',
-    description: "Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.",
+    description: "Texture streaming budget in MB (minimum 512). Leave blank to use the automatic limit for this GPU. A manual value can be lower or higher; a higher value keeps more texture detail and uses more VRAM.",
     control: 'integer',
     min: 512,
     placeholder: 'Default',

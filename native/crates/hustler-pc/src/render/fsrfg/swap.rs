@@ -349,6 +349,7 @@ pub(in crate::render) mod faults {
 
     pub(in crate::render) static PAUSE: AtomicBool = AtomicBool::new(false);
     pub(in crate::render) static WAIT: AtomicBool = AtomicBool::new(false);
+    pub(in crate::render) static WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static FAULTY: OnceLock<Api> = OnceLock::new();
 
     unsafe extern "C" fn configure(handle: *mut *mut c_void, header: *const Header) -> u32 {
@@ -363,8 +364,11 @@ pub(in crate::render) mod faults {
 
     unsafe extern "C" fn dispatch(handle: *mut *mut c_void, header: *const Header) -> u32 {
         // SAFETY: a live description.
-        if unsafe { (*header).kind } == WAIT_FOR_PRESENTS && WAIT.load(Relaxed) {
-            return 3;
+        if unsafe { (*header).kind } == WAIT_FOR_PRESENTS {
+            WAITS.fetch_add(1, Relaxed);
+            if WAIT.load(Relaxed) {
+                return 3;
+            }
         }
         // SAFETY: the caller's.
         unsafe { (API.get().unwrap().as_ref().unwrap().dispatch)(handle, header) }

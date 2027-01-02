@@ -707,7 +707,7 @@ impl State {
         unsafe {
             if kind == 0 {
                 if let Some(slot) = self.place(record) {
-                    self.r.views.record(slot, record as u64);
+                    self.r.views.published(slot, record as u64);
                 }
             } else {
                 let heap = self.base + place::SAMPLERS;

@@ -582,18 +582,20 @@ pub fn status() -> String {
     if !asked() {
         return String::new();
     }
-    match PAUSE.load(Relaxed) {
-        MEMORY => {
-            return format!(
-                "Paused for GPU memory. Waiting for {} stable frames.",
-                RECOVERY_FRAMES.load(Relaxed)
-            );
-        }
-        DIRECT => return DIRECT_PAUSE.into(),
-        _ => {}
+    let pause = PAUSE.load(Relaxed);
+    if pause == DIRECT {
+        return DIRECT_PAUSE.into();
     }
+    // Recovery survives an upscaler change, but present cannot count
+    // stable frames while the title handles upscaling itself.
     if !crate::dlss::on() {
         return "Enable DLSS, FSR or XeSS upscaling to use Neural Rendering.".into();
+    }
+    if pause == MEMORY {
+        return format!(
+            "Paused for GPU memory. Waiting for {} stable frames.",
+            RECOVERY_FRAMES.load(Relaxed)
+        );
     }
     let applied = f32::from_bits(ACTIVE_SCALE.load(Acquire));
     if applied == 0.0 {
@@ -2677,6 +2679,89 @@ mod tests {
             budget,
             used,
         })
+    }
+
+    #[test]
+    fn memory_pause_needs_an_external_upscaler_to_recover() {
+        check_pause_in_child(false);
+    }
+
+    #[test]
+    #[ignore = "requires an NVIDIA D3D12 adapter"]
+    fn memory_pause_with_windows_budget() {
+        check_pause_in_child(true);
+    }
+
+    fn check_pause_in_child(hardware: bool) {
+        use crate::dlss;
+        // The requested feature, pause reason and latched upscaler are process-wide.
+        const CHILD: &str = "LARP_TEST_NR_PAUSE_STATUS";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            if hardware {
+                command.arg("--ignored");
+            }
+            let output = command
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let memory = if hardware {
+            windows_budget()
+        } else {
+            Figures { system: 8 << 30, budget: 8 << 30, used: 4 << 30 }
+        };
+        // Cap only our test process, one byte below its own measured usage.
+        assert!(memory.used > 1 && !memory.over_budget());
+        crate::cardmem::ask(Some(memory.used - 1));
+        let capped = Figures { budget: crate::cardmem::effective_budget(memory.system), ..memory };
+        let size = [2560, 1440];
+        let mut presenter = Presenter::default();
+        assert!(!presenter.memory_blocked(0, 0, 0, Some(memory), size, size));
+        assert!(presenter.memory_blocked(1, 0, 0, Some(capped), size, size));
+        ask(Some(true));
+        let selected = dlss::request_for(crate::console::Console::SeriesX, dlss::DLSS, dlss::DEFAULT, None);
+        dlss::TAKEN.store(selected, Relaxed);
+        pause(MEMORY);
+        let warning = status();
+        assert!(warning.starts_with("Paused for GPU memory"));
+        dlss::ask_upscaler(Some(dlss::OWN));
+        assert_eq!(status(), warning);
+        dlss::resetting();
+        assert!(!dlss::on() && asked());
+        assert!(status().starts_with("Enable DLSS, FSR or XeSS"));
+        dlss::TAKEN.store(selected, Relaxed);
+        assert_eq!(status(), warning);
+        dlss::resetting();
+        pause(DIRECT);
+        assert_eq!(status(), DIRECT_PAUSE);
+        ask(Some(false));
+        assert!(status().is_empty());
+    }
+
+    fn windows_budget() -> Figures {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::*;
+        // SAFETY: query the device's own adapter without initializing the host or its profiles.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let card = (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(|card| {
+                let desc = card.GetDesc1().unwrap();
+                desc.VendorId == 0x10de && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+            }).expect("NVIDIA hardware adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&card, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).unwrap();
+            assert!(info.Budget > 0);
+            Figures { system: info.Budget, budget: info.Budget, used: info.CurrentUsage }
+        }
     }
 
     #[test]

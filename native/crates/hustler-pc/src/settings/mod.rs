@@ -1957,40 +1957,41 @@ mod tests {
     }
 
     #[test]
-    fn reflection_quality_waits_for_restart_across_other_settings_changes() {
-        let key = "reflection_quality";
-        let def = setting(key);
-        assert!(matches!(def.when, When::Start(_)));
-        let ultra = def.choice_index("ultra").unwrap();
-        assert_eq!(def.choices[ultra].value, 3.0);
-        let mut bytes = vec![0u8; BLOCK_SIZE];
-        let block = Block(bytes.as_mut_ptr());
-        for original in [None, Some(0), Some(1), Some(2), Some(3)] {
-            let mut s = State {
-                last_view: None, buttons: Default::default(), path: PathBuf::new(), unread: None,
-                opts: opts(""), output: None, changed: Vec::new(),
-            };
-            let quality = opt(&mut s.opts, key);
-            quality.pick = original;
-            quality.started = original;
-            let expected = original.map_or(1.0, |i| def.choices[i].value);
-            let startup = hdr_refresh::Refresh::new();
-            // SAFETY: private settings block with the title's field layout.
-            unsafe {
-                block.takes(def.target, 1.0);
-                apply_for_display(&mut s, block, &startup, false, Some(120));
-                assert_eq!(block.has(def.target), Some(expected));
-                for next in [Some(0), Some(1), Some(2), Some(3), None] {
-                    let quality = opt(&mut s.opts, key);
-                    quality.pick = next;
-                    assert_eq!(quality.launch_choice(false), original);
-                    assert_eq!(quality.launch_choice(true), Some(ultra));
-                    assert_eq!(quality.pick, next);
-                    s.changed.push("motion_blur");
-                    change_for_display(&mut s, block, false, Some(120));
+    fn start_only_quality_waits_for_restart_across_other_settings_changes() {
+        for key in ["reflection_quality", "rt_local_shadows"] {
+            let def = setting(key);
+            assert!(matches!(def.when, When::Start(_)));
+            let ultra = def.choice_index("ultra").unwrap();
+            assert_eq!(def.choices[ultra].value, 3.0);
+            let mut bytes = vec![0u8; BLOCK_SIZE];
+            let block = Block(bytes.as_mut_ptr());
+            for original in [None, Some(0), Some(1), Some(2), Some(3)] {
+                let mut s = State {
+                    last_view: None, buttons: Default::default(), path: PathBuf::new(), unread: None,
+                    opts: opts(""), output: None, changed: Vec::new(),
+                };
+                let quality = opt(&mut s.opts, key);
+                quality.pick = original;
+                quality.started = original;
+                let expected = original.map_or(1.0, |i| def.choices[i].value);
+                let startup = hdr_refresh::Refresh::new();
+                // SAFETY: private settings block with the title's field layout.
+                unsafe {
+                    block.takes(def.target, 1.0);
                     apply_for_display(&mut s, block, &startup, false, Some(120));
                     assert_eq!(block.has(def.target), Some(expected));
-                    assert_eq!(opt(&mut s.opts, key).pick, next);
+                    for next in [Some(0), Some(1), Some(2), Some(3), None] {
+                        let quality = opt(&mut s.opts, key);
+                        quality.pick = next;
+                        assert_eq!(quality.launch_choice(false), original);
+                        assert_eq!(quality.launch_choice(true), if key == "reflection_quality" { Some(ultra) } else { original });
+                        assert_eq!(quality.pick, next);
+                        s.changed.push("motion_blur");
+                        change_for_display(&mut s, block, false, Some(120));
+                        apply_for_display(&mut s, block, &startup, false, Some(120));
+                        assert_eq!(block.has(def.target), Some(expected));
+                        assert_eq!(opt(&mut s.opts, key).pick, next);
+                    }
                 }
             }
         }

@@ -351,7 +351,11 @@ pub(super) fn looks() -> bool {
 /// AMD numbers cache files by concurrent process. Let the compiler open
 /// the primary cache before the game creates its own D3D12 device.
 pub(crate) fn before_the_card(places: &Places) {
-    if !looks() || folder(places).is_none() {
+    if !looks() {
+        return;
+    }
+    let Some(dir) = folder(places) else { return };
+    if super::start::reset_cache_once(&dir).is_err() {
         return;
     }
     let Some((head, card, rx_9000)) = card::amd_before_device() else { return };
@@ -360,15 +364,20 @@ pub(crate) fn before_the_card(places: &Places) {
 }
 
 pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
+    if let Some(dir) = folder(places)
+        && super::start::reset_cache_once(&dir).is_err()
+    {
+        return;
+    }
     // SAFETY: querying the live device. A changed adapter must get its own preparation.
     if PREPARED.get() == Some(&unsafe { device.GetAdapterLuid() }) {
         return;
     }
     let Ok(head) = compiled::card(device) else { return };
-    compiled_for(&head, places, card::is_amd(), false, card::is_rx_9000());
+    compiled_for(&head, places, card::is_amd(), false, card::is_rx_9000() || card::is_nvidia());
 }
 
-fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: bool) {
+fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, by_hand_default: bool) {
     let Some(folder) = folder(places) else { return };
     if !looks() || collect::only_collects() {
         return;
@@ -383,13 +392,13 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
     }
     let shadows = crate::settings::smooth_shadows();
     let mut ready = Ready::new(&folder, &program, head, &files).with_shadows(shadows);
-    ready.of = super::by_hand::warmup_key(ready.of, rx_9000);
+    ready.of = super::by_hand::warmup_key(ready.of, amd, by_hand_default);
     if std::env::var("VODKA_NATIVE_WARMUP_LEARNED").as_deref() == Ok("1") {
         // The existing worker already processes this list, including quad variants.
         ready = ready.with_learned(&own_list(places));
     }
     if let Some(place) = ready.is().filter(|p| amd == p.is_amd() && !(amd && collect::just_collected())) {
-        if !amd {
+        if windows_cache(&place) {
             reads_ahead(place);
         }
         return;
@@ -437,6 +446,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
     };
     let mut other = Command::new(&program);
     other.env(COMPILES, "1");
+    other.env_remove("LARP_PC_RENDER_RESET_CACHE");
     other.env("LARP_SHADOW_SMOOTHING", if shadows { "on" } else { "off" });
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
@@ -450,7 +460,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
                 tracing::warn!("PC renderer: {}: {why}; the next start looks again", folder.display());
             }
             // (Compiling has written many times what Windows keeps in memory: what came first is on the drive alone by now.)
-            if let Some(place) = place.filter(|_| !amd) {
+            if let Some(place) = place.filter(windows_cache) {
                 reads_ahead(place);
             }
         }
@@ -472,6 +482,12 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool, rx_9000: b
     }
     // (It goes when the game's own window is there.)
     waiting::begins();
+}
+
+// A ready marker can cover our own blobs without identifying a Windows cache.
+// Joining an empty name would search the D3DSCache root instead.
+fn windows_cache(place: &Place) -> bool {
+    !place.name.is_empty() && !place.is_amd()
 }
 
 /// Has Windows keep the finished programs in memory if there is room, beside everything else: a draw that wants one waits for the drive otherwise.

@@ -262,11 +262,14 @@ pub(crate) fn prepare(list: &HostList, asked: &Asked<'_>, predicated: bool) -> R
 
     barriers::flush(list);
     list.mark_work();
-    sources(
-        [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING], [ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE],
-        // Behind another gate of this list, or the one that had the slot before.
-        Buffer::whole([used[0], SYNC_COMPUTE_SHADING], [used[1], ACCESS_UNORDERED_ACCESS], &pass.found),
-    );
+    let mut before = smallvec::SmallVec::<[Buffer; 3]>::new();
+    // Behind another gate of this list, or the one that had the slot before.
+    before.push(Buffer::whole([used[0], SYNC_COMPUTE_SHADING], [used[1], ACCESS_UNORDERED_ACCESS], &pass.found));
+    before.push(barriers::clamp_before_buffer(list.compute, asked.args.0));
+    if asked.args.0 != count.0 {
+        before.push(barriers::clamp_before_buffer(list.compute, count.0));
+    }
+    barriers::record_buffers(list, &before);
     // SAFETY: an open list, a root signature and pipeline of ours, ranges checked above, and
     // buffers that live for good or are kept below.
     unsafe {

@@ -217,21 +217,40 @@ fn programs(job: &Job, keep: Keep) -> Result<BTreeMap<u64, Vec<u8>>> {
     Ok(all)
 }
 
+/// The list of what the game has drawn with, if there is one.
+fn drawn(job: &Job) -> Result<Vec<u8>> {
+    let Some(root) = &job.cache else { return Ok(Vec::new()) };
+    let path = root.join("pipelines/pc").join(required::FILE);
+    match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read.map_err(at(&path)),
+    }
+}
+
 /// Speculative pipeline creation is useful for discovery only. A failed join
 /// is fatal for a known pair or an actual draw with that pixel variant.
 fn requirements(job: &Job) -> Result<candidates::Required> {
-    let history = match &job.cache {
-        None => Vec::new(),
-        Some(root) => {
-            let path = root.join("pipelines/pc").join(required::FILE);
-            match std::fs::read(&path) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(at(&path)(e)),
-            }
-        }
-    };
-    candidates::required(PAIRS, &history)
+    candidates::required(PAIRS, &drawn(job)?)
+}
+
+/// Lines for the log about programs that were drawn with and are not in `all`: from another version of the game, or a mod that is gone. The check
+/// of the finished pack wants every other one in it.
+fn not_found(drawn: &[u8], all: &BTreeMap<u64, Vec<u8>>) -> Result<String> {
+    let missing = required::missing(drawn, |hash, _| all.contains_key(&hash))?;
+    Ok(missing.iter().map(|(_, hash)| format!("{hash:016x}: its code is not in the game's files\n")).collect())
+}
+
+#[test]
+fn a_drawn_program_without_code_is_explained_in_the_log() {
+    let mut words = vec![2, 7];
+    words.extend(33u64.to_le_bytes());
+    words.push(1);
+    words.extend(42u64.to_le_bytes());
+    words.push(0);
+    let drawn = [&required::TAG[..], &required::record(&words, 1)].concat();
+    let log = not_found(&drawn, &BTreeMap::from([(33, Vec::new())])).unwrap();
+    assert!(required::explained(&log, desc::Stage::Quad, 42) && !required::explained(&log, desc::Stage::Mesh, 33));
+    assert_eq!(not_found(&[], &BTreeMap::new()).unwrap(), "");
 }
 
 fn pairs(job: &Job, all: &BTreeMap<u64, Vec<u8>>, required: &candidates::Required) -> Pairs {
@@ -267,36 +286,84 @@ fn put(file: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     std::fs::rename(&new, file).map_err(at(file))
 }
 
+// A relink can remove obsolete pairs. If publication is interrupted, the
+// old note must never identify a new pack that no longer has those pairs.
+fn publish_pack(job: &Job, note: &str, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    let path = job.note();
+    put(&job.pack, |new| {
+        write(new)?;
+        if let Err(e) = std::fs::remove_file(&path) && e.kind() != std::io::ErrorKind::NotFound {
+            return Err(at(&path)(e));
+        }
+        Ok(())
+    })?;
+    put(&path, |new| std::fs::write(new, note).map_err(at(new)))
+}
+
+// A draw can make a previously speculative link mandatory, even if the set
+// of mesh/pixel pairs stays the same. Only the joined halves depend on it.
+fn pack_note(programs: impl Iterator<Item = u64>, settings: &str, required: &candidates::Required, pairs: &str) -> String {
+    let mut ordinary = blake3::Hasher::new();
+    for hash in programs {
+        ordinary.update(&hash.to_le_bytes());
+    }
+    let mut draws = blake3::Hasher::new();
+    for &(mesh, pixel, quad) in required {
+        draws.update(&mesh.to_le_bytes()).update(&pixel.to_le_bytes()).update(&[u8::from(quad)]);
+    }
+    format!("vodka-native-v3 {} {settings}\nrequired {}\n{pairs}", ordinary.finalize().to_hex(), draws.finalize().to_hex())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reuse {
+    None,
+    Ordinary,
+    Whole,
+}
+
+fn reuse(made: bool, known: &str, note: &str) -> Reuse {
+    if !made {
+        Reuse::None
+    } else if known == note {
+        Reuse::Whole
+    } else if known.lines().next() == note.lines().next() {
+        Reuse::Ordinary
+    } else {
+        Reuse::None
+    }
+}
+
 fn make(job: &Job) -> Result<()> {
     println!("Looking for the graphics programs in your copy of the game...");
     let all = programs(job, Keep::Hashes)?;
     let required = requirements(job)?;
     let pairs = pairs(job, &all, &required);
+    let not_found = not_found(&drawn(job)?, &all)?;
     println!("  {} programs found.", all.len());
     // The same programs, made in the same way by the same translator, give the same pack.
     let settings = asked_settings(job)?;
-    let mut digest = blake3::Hasher::new();
-    all.keys().for_each(|hash| {
-        digest.update(&hash.to_le_bytes());
-    });
-    for &(mesh, pixel, quad) in &required {
-        digest.update(&mesh.to_le_bytes()).update(&pixel.to_le_bytes()).update(&[u8::from(quad)]);
-    }
-    let of = format!("vodka-native-v2 {} {settings}", &digest.finalize().to_hex()[..16]);
     let with = pairs.iter().map(|(mesh, pixel)| format!("{mesh:016x} {pixel:016x}\n")).collect::<String>();
-    let note = format!("{of}\n{with}");
+    let note = pack_note(all.keys().copied(), &settings, &required, &with);
     let (known, made) = (text_of(&job.note()), job.pack.exists());
-    if made && known == note {
+    let keep = reuse(made, &known, &note);
+    if keep == Reuse::Whole {
         println!("  The pack is there already and nothing is new.");
         return Ok(());
     }
-    let same = made && known.lines().next() == Some(&of[..]);
+    if keep == Reuse::Ordinary {
+        println!("  Reusing ordinary programs and rebuilding joined shader pairs.");
+    }
+    let of = note.lines().next().expect("the program identity");
     let work = job.work.join(&blake3::hash(of.as_bytes()).to_hex()[..16]);
     std::fs::create_dir_all(&work).map_err(at(&work))?;
     std::fs::write(work.join("pairs"), &with).map_err(at(&work))?;
-    // The joined halves depend on the pairs, all else on `of`; a pack that has all else is only added to.
-    let _ = std::fs::remove_file(work.join("halves.pack"));
-    let wanted: Vec<String> = if same { Vec::new() } else { (0..all.len().div_ceil(PART)).map(part_name).collect() };
+    // Always relink from the current required and speculative pairs, even
+    // on resuming a job whose ordinary programs are already complete.
+    let halves = work.join("halves.pack");
+    if let Err(e) = std::fs::remove_file(&halves) && e.kind() != std::io::ErrorKind::NotFound {
+        return Err(at(&halves)(e));
+    }
+    let wanted: Vec<String> = if keep == Reuse::Ordinary { Vec::new() } else { (0..all.len().div_ceil(PART)).map(part_name).collect() };
     std::fs::write(work.join("parts"), wanted.join("\n")).map_err(at(&work))?;
     for name in &wanted {
         let _ = std::fs::remove_file(work.join(format!("{name}.trying")));
@@ -319,16 +386,19 @@ fn make(job: &Job) -> Result<()> {
         }
     }
     println!("Putting the pack together...");
-    let mut files = vec![work.join("halves.pack")];
-    files.extend(wanted.iter().map(|name| work.join(format!("{name}.pack"))));
-    if same {
-        files.push(job.pack.clone());
-    }
     let mut count = 0;
-    put(&job.pack, |new| packmake::join(new, &files).map(|n| count = n))?;
-    std::fs::write(job.note(), note).map_err(at(&job.note()))?;
+    publish_pack(job, &note, |new| {
+        count = if keep == Reuse::Ordinary {
+            packmake::replace_halves(new, &halves, &job.pack)?
+        } else {
+            let mut files = vec![halves];
+            files.extend(wanted.iter().map(|name| work.join(format!("{name}.pack"))));
+            packmake::join(new, &files)?
+        };
+        Ok(())
+    })?;
     let log = job.pack.with_extension("pack.log");
-    let _ = append(&log, &text_of(&work.join("log.txt")));
+    let _ = append(&log, &(text_of(&work.join("log.txt")) + &not_found));
     let _ = std::fs::remove_dir_all(&work);
     // (Only if nothing else is in it.)
     let _ = std::fs::remove_dir(&job.work);
@@ -492,4 +562,63 @@ fn work(job: &Job) -> Result<()> {
     }
     println!();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_relink_never_pairs_a_new_pack_with_an_old_note() {
+        let dir = std::env::temp_dir().join(format!("native-pack-publication-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let job = Job::of(&["game".into(), dir.join("render.pack").display().to_string()]).unwrap();
+        let write = |path: &Path| std::fs::write(path, b"new pack").map_err(at(path));
+        std::fs::write(&job.pack, b"old pack").unwrap();
+        std::fs::write(job.note(), "old note").unwrap();
+        assert!(publish_pack(&job, "new note", |_| Err("failed join".into())).is_err());
+        assert_eq!(text_of(&job.note()), "old note");
+        assert_eq!(text_of(&job.pack), "old pack");
+        let blocked = job.note().with_extension("new");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(publish_pack(&job, "new note", write).is_err());
+        assert!(!job.note().exists());
+        assert_eq!(text_of(&job.pack), "new pack");
+        std::fs::remove_dir(blocked).unwrap();
+        publish_pack(&job, "new note", write).unwrap();
+        assert_eq!(text_of(&job.note()), "new note");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_link_inputs_change_when_a_pair_is_discovered_or_drawn() {
+        let settings = "0000000000000123 sources deadbeef wave32 true";
+        let pair = "0000000000000001 0000000000000002\n";
+        let note = |required: candidates::Required, pairs| pack_note([1, 2].into_iter(), settings, &required, pairs);
+        let empty = note(BTreeSet::new(), "");
+        let discovered = note(BTreeSet::new(), pair);
+        let drawn = note(BTreeSet::from([(1, 2, false)]), pair);
+        let quad = note(BTreeSet::from([(1, 2, true)]), pair);
+        for (before, after) in [(&empty, &discovered), (&discovered, &drawn), (&drawn, &quad), (&quad, &empty)] {
+            assert_eq!(reuse(true, before, after), Reuse::Ordinary);
+        }
+        assert_eq!(reuse(true, &drawn, &drawn), Reuse::Whole);
+        assert_eq!(reuse(false, &drawn, &drawn), Reuse::None);
+    }
+
+    #[test]
+    fn ordinary_programs_require_the_same_program_set_and_full_settings() {
+        let note = |hash, settings| pack_note([1, hash].into_iter(), settings, &BTreeSet::new(), "");
+        let original = note(2, "0000000000000123 sources deadbeef wave32 true");
+        for previous in [
+            String::new(),
+            original.replace("vodka-native-v3", "vodka-native-v2"),
+            note(3, "0000000000000123 sources deadbeef wave32 true"),
+            note(2, "0000000000000456 sources deadbeef wave32 true"),
+            note(2, "0000000000000123 sources deadbeef wave32 false"),
+        ] {
+            assert_eq!(reuse(true, &previous, &original), Reuse::None);
+        }
+    }
 }

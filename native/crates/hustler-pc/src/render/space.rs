@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Retire one completed in-place buffer heap between frames.
 // VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
 // VODKA Continued, 2026-12-26. Reuse the granule's block on native buffer registration.
 // VODKA Continued, 2026-12-27. Heaps tried for the arena and dropped are not counted any more, after Darner ee2db096 by dude-VIctory-lmao (GPL-3.0-or-later).
@@ -9,6 +10,7 @@
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1206, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1206 at d0f91604ddd00414ad240f88d6b1d25c5a5cac57 and 1778afb573cc374e8098aec8e16032d9e3d7ea4f
 // VODKA Continued, 2026-12-29. Keep cached short addresses in 16-bit granule slots.
+// VODKA Continued, 2026-12-31. Include fully idle mirrored heaps in the final unmap check.
 //! The title's address space on the card (`docs/PC_RENDER.md`, "Memory").
 //!
 //! The engine keeps one kind of address for the processor and the graphics chip, does arithmetic on it and stores it in views, tables and
@@ -51,10 +53,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, A
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
+use windows::Win32::Foundation::{E_OUTOFMEMORY, ERROR_COMMITMENT_LIMIT, ERROR_NOT_ENOUGH_MEMORY};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Memory::*;
-use windows::core::{HSTRING, Interface};
+use windows::core::{HRESULT, HSTRING, Interface};
 
 use super::cached::Cached;
 use super::card;
@@ -93,6 +96,8 @@ fn spare() -> usize {
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
 const TRIED: u64 = 3 << 30;
+/// Leave this much local memory free while trying speculative arena heaps.
+const ARENA_RESERVE: u64 = 64 << 20;
 /// The first of them has a size that divides by this.
 const ROUND: u64 = 512 << 10;
 /// Frames after which no list reads what was let go any more.
@@ -113,8 +118,9 @@ const SECOND: [u64; 8] = [1 << 30, 768 << 20, 512 << 20, 256 << 20, 128 << 20, 9
 const MIN_SECOND: u64 = 72 << 20;
 const SECOND_FLOOR: u64 = 64 << 20;
 
-/// Whether the processor writes the card's memory in place: where the card can (with Resizable BAR on in the computer's firmware), unless the
-/// player turned it off (`LARP_RESIZABLE_BAR=off`). Else the card reads what the processor writes over the bus.
+/// Whether the processor writes the card's memory in place: where the card can (with Resizable BAR on in the computer's firmware) and a probe
+/// `GPU_UPLOAD` heap stays in local VRAM rather than spilling to shared system memory, unless overridden via `LARP_RESIZABLE_BAR=off|force`.
+/// Else the card reads what the processor writes over the bus (`Twins` in dedicated VRAM).
 pub(crate) fn in_place(device: &ID3D12Device) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -122,14 +128,260 @@ pub(crate) fn in_place(device: &ID3D12Device) -> bool {
         // SAFETY: a plain query into our own structure.
         let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, (&raw mut o16).cast(), size_of_val(&o16) as u32) };
         let can = asked.is_ok() && o16.GPUUploadHeapSupported.as_bool();
-        let wanted = !std::env::var("LARP_RESIZABLE_BAR").is_ok_and(|v| turned_off(&v));
-        tracing::info!(can, wanted, "PC renderer: Resizable BAR is {}", if can && wanted { "used" } else { "not used" });
-        can && wanted
+        let mode = rebar_mode(std::env::var("LARP_RESIZABLE_BAR").ok().as_deref());
+        let (use_rebar, reason) = match mode {
+            RebarMode::Off => (false, "disabled by LARP_RESIZABLE_BAR"),
+            RebarMode::Force => (can, if can { "forced on" } else { "driver reports no GPU_UPLOAD support" }),
+            RebarMode::Auto if !can => (false, "driver reports no GPU_UPLOAD support"),
+            RebarMode::Auto => match probe_gpu_upload_local(device) {
+                ProbeOutcome::BypassedUmaOrSoftware => (true, "UMA or software adapter"),
+                ProbeOutcome::Local => (true, "probe stayed in local VRAM"),
+                ProbeOutcome::SpilledOrFailed => {
+                    tracing::warn!(
+                        "PC renderer: Resizable BAR GPU_UPLOAD probe failed or spilled to shared system memory; \
+                         using Twins in dedicated VRAM (set LARP_RESIZABLE_BAR=force to override)"
+                    );
+                    (false, "probe spilled or failed")
+                }
+                ProbeOutcome::Inconclusive => {
+                    tracing::warn!(
+                        "PC renderer: Resizable BAR GPU_UPLOAD probe reported zero memory deltas; \
+                         keeping GPU_UPLOAD enabled (set LARP_RESIZABLE_BAR=off to disable)"
+                    );
+                    (true, "probe inconclusive")
+                }
+                ProbeOutcome::SkippedPressure => (true, "probe skipped due to tight local headroom"),
+                ProbeOutcome::SkippedQueryError => (true, "probe skipped due to DXGI query error"),
+            },
+        };
+        tracing::info!(can, mode = ?mode, reason, "PC renderer: Resizable BAR is {}", if use_rebar { "used" } else { "not used" });
+        use_rebar
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebarMode {
+    Auto,
+    Off,
+    Force,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeOutcome {
+    BypassedUmaOrSoftware,
+    Local,
+    SpilledOrFailed,
+    Inconclusive,
+    SkippedPressure,
+    SkippedQueryError,
+}
+
+fn rebar_mode(value: Option<&str>) -> RebarMode {
+    let Some(v) = value else { return RebarMode::Auto };
+    let lower = v.trim().to_ascii_lowercase();
+    if turned_off(&lower) {
+        RebarMode::Off
+    } else if matches!(lower.as_str(), "force" | "forced") {
+        RebarMode::Force
+    } else {
+        RebarMode::Auto
+    }
 }
 
 fn turned_off(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no")
+}
+
+/// UMA APUs/iGPUs and WARP software adapters share physical RAM with no PCIe BAR1 aperture,
+/// so running the discrete BAR1 spill probe there can falsely force Twins and double RAM use.
+fn should_bypass_bar1_probe(is_uma: bool, is_software: bool) -> bool {
+    is_uma || is_software
+}
+
+/// Classifies a mapped and touched temporary `GPU_UPLOAD` probe heap by DXGI usage deltas.
+/// Zero deltas on both segments are treated as `Inconclusive` (lazy accounting) rather than
+/// a confirmed spill.
+fn classify_gpu_upload_probe(probe_bytes: u64, create_and_map_ok: bool, local_delta: u64, nonlocal_delta: u64) -> ProbeOutcome {
+    if !create_and_map_ok || probe_bytes == 0 {
+        return ProbeOutcome::SpilledOrFailed;
+    }
+    if nonlocal_delta > probe_bytes / 4 {
+        return ProbeOutcome::SpilledOrFailed;
+    }
+    if local_delta >= probe_bytes / 2 {
+        return ProbeOutcome::Local;
+    }
+    if local_delta == 0 && nonlocal_delta == 0 {
+        return ProbeOutcome::Inconclusive;
+    }
+    ProbeOutcome::SpilledOrFailed
+}
+
+/// Choose probe size strictly larger than a 256 MiB non-ReBAR aperture even on 4 GiB dGPUs.
+fn gpu_upload_probe_size(system_budget: u64) -> u64 {
+    if system_budget >= 4 << 30 { 512 << 20 } else { 320 << 20 }
+}
+
+/// Admits the probe only if `effective_budget` (after `LARP_CARD_BUDGET_MB`) leaves at least
+/// twice the probe size free. Sizing stays based on raw `system_budget`.
+fn gpu_upload_probe_admitted(system_budget: u64, effective_budget: u64, local_used: u64) -> Option<u64> {
+    let probe = gpu_upload_probe_size(system_budget);
+    let free = effective_budget.saturating_sub(local_used);
+    (free >= probe.saturating_mul(2)).then_some(probe)
+}
+
+fn probe_gpu_upload_local(device: &ID3D12Device) -> ProbeOutcome {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
+    };
+    let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+    // SAFETY: plain feature query into our own structure.
+    let is_uma = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32) }.is_ok()
+        && arch.UMA.as_bool();
+    let query = |adapter: &IDXGIAdapter3, seg| -> Result<DXGI_QUERY_VIDEO_MEMORY_INFO, String> {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: plain DXGI memory info query on the device's own adapter.
+        unsafe { adapter.QueryVideoMemoryInfo(0, seg, &mut info) }.map_err(|e| e.to_string())?;
+        Ok(info)
+    };
+    // SAFETY: plain DXGI lookup matching `device`'s LUID.
+    let adapter: IDXGIAdapter3 = match unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid(device.GetAdapterLuid()))
+    } {
+        Ok(a) => a,
+        Err(e) => {
+            if should_bypass_bar1_probe(is_uma, false) {
+                tracing::info!("PC renderer: GPU_UPLOAD residency probe bypassed (UMA adapter)");
+                return ProbeOutcome::BypassedUmaOrSoftware;
+            }
+            tracing::debug!(error = %e, "PC renderer: GPU_UPLOAD residency probe skipped (adapter lookup failed)");
+            return ProbeOutcome::SkippedQueryError;
+        }
+    };
+    // SAFETY: plain adapter description query.
+    let is_software = unsafe { adapter.GetDesc1() }
+        .is_ok_and(|d| (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0);
+    if should_bypass_bar1_probe(is_uma, is_software) {
+        tracing::info!(is_uma, is_software, "PC renderer: GPU_UPLOAD residency probe bypassed (UMA or software adapter)");
+        return ProbeOutcome::BypassedUmaOrSoftware;
+    }
+    let (before_local, before_nonlocal) = match (
+        query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL),
+        query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL),
+    ) {
+        (Ok(l), Ok(nl)) => (l, nl),
+        (l, nl) => {
+            tracing::debug!(local_ok = l.is_ok(), nonlocal_ok = nl.is_ok(), "PC renderer: GPU_UPLOAD residency probe skipped (DXGI query failed)");
+            return ProbeOutcome::SkippedQueryError;
+        }
+    };
+    let system_budget = before_local.Budget;
+    let effective_budget = card::pretended(system_budget);
+    let Some(probe_bytes) = gpu_upload_probe_admitted(system_budget, effective_budget, before_local.CurrentUsage) else {
+        tracing::info!(
+            system_budget_mb = system_budget >> 20,
+            effective_budget_mb = effective_budget >> 20,
+            used_mb = before_local.CurrentUsage >> 20,
+            "PC renderer: GPU_UPLOAD residency probe skipped (insufficient effective local headroom)"
+        );
+        return ProbeOutcome::SkippedPressure;
+    };
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: probe_bytes,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() },
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
+    };
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        Width: probe_bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: temporary probe heap, dropped before returning.
+    let created_heap = unsafe { device.CreateHeap(&heap_desc, &mut heap) };
+    let (create_and_map_ok, local_delta, nonlocal_delta) = match (created_heap, heap) {
+        (Ok(()), Some(heap)) => {
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: placed buffer matches `heap`'s size and flags; dropped before `heap`.
+            let created_res = unsafe { device.CreatePlacedResource(&heap, 0, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res) };
+            match (created_res, res) {
+                (Ok(()), Some(res)) => {
+                    let read_none = D3D12_RANGE { Begin: 0, End: 0 };
+                    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    // SAFETY: temporary buffer mapped strictly on this thread, touched, then unmapped.
+                    let mapped = unsafe { res.Map(0, Some(&read_none), Some(&mut ptr)) };
+                    if mapped.is_ok() && !ptr.is_null() {
+                        const STRIDE: u64 = 4 << 20;
+                        let base = ptr.cast::<u8>();
+                        let mut off = 0u64;
+                        while off < probe_bytes {
+                            // SAFETY: `off < probe_bytes` within mapped buffer.
+                            unsafe { std::ptr::write_volatile(base.add(off as usize), 0x5A) };
+                            off = off.saturating_add(STRIDE);
+                        }
+                        if probe_bytes > 0 {
+                            // SAFETY: last byte is inside the mapped buffer.
+                            unsafe { std::ptr::write_volatile(base.add((probe_bytes - 1) as usize), 0xA5) };
+                        }
+                        let after_local = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+                        let after_nonlocal = query(&adapter, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+                        // SAFETY: balanced with `Map` above while `res` is still alive.
+                        unsafe { res.Unmap(0, None) };
+                        drop(res);
+                        drop(heap);
+                        match (after_local, after_nonlocal) {
+                            (Ok(al), Ok(anl)) => (
+                                true,
+                                al.CurrentUsage.saturating_sub(before_local.CurrentUsage),
+                                anl.CurrentUsage.saturating_sub(before_nonlocal.CurrentUsage),
+                            ),
+                            _ => {
+                                tracing::debug!("PC renderer: GPU_UPLOAD residency probe skipped (post-map DXGI query failed)");
+                                return ProbeOutcome::SkippedQueryError;
+                            }
+                        }
+                    } else {
+                        tracing::warn!(hresult = ?mapped.err(), probe_mb = probe_bytes >> 20, "PC renderer: GPU_UPLOAD probe Map failed");
+                        drop(res);
+                        drop(heap);
+                        (false, 0, 0)
+                    }
+                }
+                (res_status, _) => {
+                    tracing::warn!(hresult = ?res_status.err(), probe_mb = probe_bytes >> 20, "PC renderer: GPU_UPLOAD probe CreatePlacedResource failed");
+                    drop(heap);
+                    (false, 0, 0)
+                }
+            }
+        }
+        (heap_status, _) => {
+            tracing::warn!(hresult = ?heap_status.err(), probe_mb = probe_bytes >> 20, "PC renderer: GPU_UPLOAD probe CreateHeap failed");
+            (false, 0, 0)
+        }
+    };
+    let outcome = classify_gpu_upload_probe(probe_bytes, create_and_map_ok, local_delta, nonlocal_delta);
+    tracing::info!(
+        system_budget_mb = system_budget >> 20,
+        effective_budget_mb = effective_budget >> 20,
+        used_mb = before_local.CurrentUsage >> 20,
+        probe_mb = probe_bytes >> 20,
+        create_and_map_ok,
+        local_delta_mb = local_delta >> 20,
+        nonlocal_delta_mb = nonlocal_delta >> 20,
+        outcome = ?outcome,
+        "PC renderer: GPU_UPLOAD residency probe"
+    );
+    outcome
 }
 
 /// Memory of the card that the processor writes in place, or ordinary memory it writes combined where it cannot.
@@ -281,7 +533,25 @@ impl FreeTiles {
 }
 
 /// A granule of a window: its step, how many granules the window begins earlier, and the number in it.
-type Place = (u32, u8, u32);
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Place(u64);
+
+impl Place {
+    fn new(step: u32, earlier: u8, granule: u32) -> Place {
+        // window_from has already checked the step. Keep every bit of the granule.
+        const _: () = assert!(SPAN / STEP <= 1 << 24);
+        debug_assert!(u64::from(step) < SPAN / STEP);
+        Place((u64::from(step) << 40) | (u64::from(earlier) << 32) | u64::from(granule))
+    }
+
+    fn window(self) -> (u32, u8) {
+        ((self.0 >> 40) as u32, (self.0 >> 32) as u8)
+    }
+
+    fn granule(self) -> u32 {
+        self.0 as u32
+    }
+}
 
 /// Contiguous CPU-only ordinary memory allocated at `a.cpu + card` via `VirtualAlloc`.
 struct VirtualMem(*mut std::ffi::c_void);
@@ -432,6 +702,8 @@ struct Backing {
     empty: VecDeque<(u64, u32, Instant)>,
     /// Heaps nothing leads to any more once the queue has come so far.
     gone: VecDeque<(u64, Heap)>,
+    /// Number removed from the front. Distinguishes successive heaps with the same ticket.
+    first: u64,
     /// What each place in the windows shows that was ever mapped: heap and tile.
     shown: Map<Place, (u32, u32)>,
     /// Tiles with nothing in them, grouped by heap occupancy.
@@ -590,6 +862,8 @@ pub(crate) struct Space {
     mapper: Arc<Mapper>,
     /// Somebody is in [`Space::work`], and is to look at the books.
     worker: AtomicBool,
+    /// Hint only. Check the detached queue under the backing lock.
+    retiring: AtomicBool,
     called: Condvar,
     /// Where the stretch of second addresses begins (0: there is none).
     second_from: u64,
@@ -837,6 +1111,45 @@ fn find_contiguous_pair<T>(cards: &[T], owns: &[T], card: usize, cpu: impl Fn(&T
     None
 }
 
+fn arena_attempts(card: u64, own: u64, local_room: Option<u64>) -> u64 {
+    if card == 0 {
+        return 0;
+    }
+    let existing = 64.min(TRIED / (card + own));
+    local_room.map_or(existing, |room| existing.min(room.saturating_sub(own).saturating_sub(ARENA_RESERVE) / card))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ArenaHeap {
+    Upload,
+    Ordinary,
+    Copy,
+}
+
+#[derive(Debug)]
+struct HeapError {
+    message: String,
+    code: Option<HRESULT>,
+}
+
+impl HeapError {
+    fn other(message: impl Into<String>) -> Self {
+        Self { message: message.into(), code: None }
+    }
+
+    fn at(what: &'static str) -> impl FnOnce(windows::core::Error) -> Self {
+        move |e| Self { code: Some(e.code()), message: err(what)(e) }
+    }
+
+    fn memory_code(code: HRESULT) -> bool {
+        [E_OUTOFMEMORY, ERROR_NOT_ENOUGH_MEMORY.to_hresult(), ERROR_COMMITMENT_LIMIT.to_hresult()].contains(&code)
+    }
+
+    fn pressure(&self) -> bool {
+        self.code.is_some_and(Self::memory_code)
+    }
+}
+
 /// Holds candidate heaps during [`Space::in_a_row`] / [`Space::in_a_row_virtual`] so unmatched heaps
 /// always release their `counts.heaps` accounting even on an allocation error.
 struct TriedHeaps<'a, H = Heap> {
@@ -872,6 +1185,7 @@ impl Space {
                 vacant: BTreeSet::new(),
                 empty: VecDeque::new(),
                 gone: VecDeque::new(),
+                first: 0,
                 shown: Map::default(),
                 free: FreeTiles::new(),
                 places: Map::default(),
@@ -882,6 +1196,7 @@ impl Space {
             }),
             mapper: Mapper::new(device)?,
             worker: AtomicBool::new(false),
+            retiring: AtomicBool::new(false),
             called: Condvar::new(),
             frame: AtomicU64::new(0),
             arena: OnceLock::new(),
@@ -1057,7 +1372,7 @@ impl Space {
                 // (Nobody waits for a lock when everything has stopped.)
                 let books = self.backing.try_lock().ok();
                 let held = books.as_ref().map_or("?".into(), |b| b.held.get(&g).copied().unwrap_or(0).to_string());
-                let shows = books.as_ref().is_some_and(|b| b.shown.contains_key(&(step as u32, earlier as u8, ((va - w.va) / GRANULE) as u32)));
+                let shows = books.as_ref().is_some_and(|b| b.shown.contains_key(&Place::new(step as u32, earlier as u8, ((va - w.va) / GRANULE) as u32)));
                 return Some(format!(
                     "the title's {address:#x} in the window of {:#x} that begins {earlier} granules early: {}, held by {held}, {} there{}",
                     step * STEP,
@@ -1649,6 +1964,53 @@ impl Space {
         Ok(true)
     }
 
+    /// One completed unmap can miss the memory worker's last check before a pause.
+    pub(super) fn retire_unmapped(&self, idle: impl FnOnce() -> bool) {
+        if !self.retiring.load(Relaxed) || !self.worker.load(Acquire) {
+            return;
+        }
+        let (first, ticket) = {
+            let Ok(b) = self.backing.try_lock() else { return };
+            let Some((ticket, heap)) = b.gone.front() else { return };
+            if b.free.len() < LOW || *ticket == 0 || !heap.on_card || heap.twin.is_some() != self.mapper.twins.is_some() {
+                return;
+            }
+            (b.first, *ticket)
+        };
+        if self.mapper.completed_unmaps().is_none_or(|done| done < ticket) || !idle() {
+            return;
+        }
+        // SAFETY: the device belongs to this space.
+        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+            return;
+        }
+        let Ok(mut b) = self.backing.try_lock() else { return };
+        // More than one heap can have the same ticket. Defer if the worker got there first.
+        if b.first != first || b.free.len() < LOW {
+            return;
+        }
+        let pair = if let Some(twins) = &self.mapper.twins {
+            let Some((_, heap)) = b.gone.front_mut() else { return };
+            if !heap.twin.as_ref().is_some_and(|m| Arc::ptr_eq(m, &self.mapper)) {
+                return;
+            }
+            let Some(pair) = twins.take_idle(heap.cpu, heap.bytes as usize, &heap._whole) else { return };
+            // The registration is already gone. Heap::drop must not unregister a later use of the address.
+            heap.twin = None;
+            Some(pair)
+        } else {
+            None
+        };
+        let Some((_, heap)) = b.gone.pop_front() else { return };
+        b.first = b.first.wrapping_add(1);
+        self.retiring.store(!b.gone.is_empty(), Relaxed);
+        drop(b);
+        self.counts.heaps.fetch_sub(HEAP, Relaxed);
+        self.counts.heaps_gone.fetch_add(1, Relaxed);
+        drop(pair);
+        drop(heap);
+    }
+
     /// Heaps nothing leads to any more, out of the books.
     fn past(&self, b: &mut Backing) -> Vec<Heap> {
         if b.gone.is_empty() {
@@ -1656,6 +2018,10 @@ impl Space {
         }
         let done = self.mapper.done();
         let count = b.gone.iter().take_while(|(sent, _)| *sent <= done).count();
+        if count != 0 {
+            b.first = b.first.wrapping_add(count as u64);
+            self.retiring.store(count != b.gone.len(), Relaxed);
+        }
         b.gone.drain(..count).map(|(_, h)| h).collect()
     }
 
@@ -1705,6 +2071,7 @@ impl Space {
         if !going.is_empty() {
             let after = self.mapper.sent();
             b.gone.extend(going.into_iter().map(|h| (after, h)));
+            self.retiring.store(true, Relaxed);
         }
     }
 
@@ -1720,10 +2087,10 @@ impl Space {
         }
         b.vacant.insert(n);
         places.sort_unstable();
-        for of_window in places.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let (step, earlier, _) = of_window[0];
+        for of_window in places.chunk_by(|a, b| a.window() == b.window()) {
+            let (step, earlier) = of_window[0].window();
             let Ok(window) = self.window_from(step.into(), earlier.into()) else { continue };
-            let rows: Vec<Row> = of_window.chunk_by(|a, b| a.2 + 1 == b.2).map(|r| Row { to: r[0].2, from: 0, tiles: r.len() as u32 }).collect();
+            let rows: Vec<Row> = of_window.chunk_by(|a, b| a.granule() + 1 == b.granule()).map(|r| Row { to: r[0].granule(), from: 0, tiles: r.len() as u32 }).collect();
             self.mapper.map(&window.resource, None, &rows);
         }
         Some(heap)
@@ -1829,7 +2196,7 @@ impl Space {
         }
         for r in &runs {
             for i in 0..r.tiles {
-                let (place, tile) = ((r.window as u32, r.earlier as u8, r.to + i), (r.heap, r.from + i));
+                let (place, tile) = (Place::new(r.window as u32, r.earlier as u8, r.to + i), (r.heap, r.from + i));
                 b.shown.insert(place, tile);
                 if let Some(shows) = b.heaps[r.heap as usize].shows.get_mut(tile.1 as usize) {
                     if shows.len() > 4 {
@@ -1848,8 +2215,17 @@ impl Space {
     /// of the card. The rest it reads too (lists of things placed in the world, for one, some thousands a frame): that is ordinary memory for
     /// the processor and other memory for the card, which gets there what the engine is done with ([`Self::written_back`]).
     pub(crate) fn arena(&self, address: u64, len: u64, named: u64, read: u64) -> Result<usize, String> {
-        if address % GRANULE != 0 || !Self::holds(address, len) || address / STEP != (address + len - 1) / STEP {
-            return Err(format!("an arena of {len} bytes at {address:#x} does not begin on a granule of one window"));
+        let local_room = self.mapper.twins.is_none().then(card::memory_used).flatten().map(|[used, budget]| budget.saturating_sub(used));
+        self.arena_with_heaps(address, len, named, read, local_room, |bytes, kind| self.arena_heap(bytes, kind))
+    }
+
+    fn arena_with_heaps(
+        &self, address: u64, len: u64, named: u64, read: u64, local_room: Option<u64>, allocate: impl Fn(u64, ArenaHeap) -> Result<Heap, HeapError>,
+    ) -> Result<usize, String> {
+        if address % GRANULE != 0 || len == 0 || len > STEP || !Self::holds(address, len) {
+            return Err(format!(
+                "an arena of {len} bytes at {address:#x} does not fit an aligned window"
+            ));
         }
         let tiles = len.div_ceil(GRANULE);
         let mut b = self.lock();
@@ -1857,33 +2233,67 @@ impl Space {
         if (from..to).any(|g| b.places.contains_key(&g)) || self.arena.get().is_some() {
             return Err("something lies in the arena already".into());
         }
-        // When ReBAR is active (`twins.is_none()`), place the CPU-only ordinary tail directly at
-        // `a.cpu + exact_card * GRANULE` via `VirtualAlloc` (64 KiB granularity, so `over == 0`
-        // even when `read` is not a multiple of `ROUND`). This avoids WDDM BAR1-vs-L0 VA pool
-        // segregation and saves the D3D12 L0 heap for the ordinary tail. If `VirtualAlloc` fails
-        // or `twins.is_some()`, fall back to the `ROUND`-aligned two-heap `in_a_row` path.
+        let window = from / PER;
+        let window_start = window * PER;
+        let seam = window_start + PER;
+        if to > seam {
+            self.window(window)?;
+            self.window(window + 1)?;
+        }
+        // ReBAR can use VirtualAlloc for the ordinary tail at tile granularity. If we
+        // cannot find space there, the paired search rounds the prefix down to ROUND.
+        let rebar = self.mapper.twins.is_none();
         let exact_card = if read >= len { tiles } else { read / GRANULE };
         let exact_own = tiles - exact_card;
-        let ((card, own, over), heaps, virtual_ordinary) =
-            if exact_card != 0 && exact_own != 0 && self.mapper.twins.is_none() {
-                if let Some((card_heap, mem)) = self.in_a_row_virtual(exact_card * GRANULE, exact_own * GRANULE)? {
-                    ((exact_card, exact_own, 0), vec![(exact_card * GRANULE, card_heap)], Some(mem))
-                } else {
-                    let round_card = read / ROUND * (ROUND / GRANULE);
-                    let round_own = tiles - round_card;
-                    let round_over = read / GRANULE - round_card;
-                    ((round_card, round_own, round_over), self.in_a_row(round_card * GRANULE, round_own * GRANULE)?, None)
+        let (virtual_pair, try_paired) = if rebar && exact_card != 0 && exact_own != 0 {
+            let (card, own) = (exact_card * GRANULE, exact_own * GRANULE);
+            match self.in_a_row_virtual(card, own, arena_attempts(card, own, local_room), &allocate) {
+                Ok(pair) => (pair, true),
+                Err(why) if why.pressure() => {
+                    tracing::warn!("PC renderer: frame arena upload search is out of memory: {}", why.message);
+                    (None, false)
                 }
-            } else {
-                let round_card = if read >= len { tiles } else { read / ROUND * (ROUND / GRANULE) };
-                let round_own = tiles - round_card;
-                let round_over = if read >= len { 0 } else { read / GRANULE - round_card };
-                ((round_card, round_own, round_over), self.in_a_row(round_card * GRANULE, round_own * GRANULE)?, None)
-            };
+                Err(why) => return Err(why.message),
+            }
+        } else {
+            (None, true)
+        };
+        let ((card, own, over), mut heaps, mut virtual_ordinary) = if let Some((heap, mem)) = virtual_pair {
+            ((exact_card, exact_own, 0), vec![(exact_card * GRANULE, heap)], Some(mem))
+        } else {
+            let card = if read >= len { tiles } else { read / ROUND * (ROUND / GRANULE) };
+            let own = tiles - card;
+            let over = exact_card - card;
+            let own_bytes = own * GRANULE;
+            if let Some(room) = local_room
+                && own_bytes > room
+            {
+                return Err(format!("the frame arena needs {own_bytes} bytes for its GPU copy, with {room} bytes left in the local budget"));
+            }
+            let attempts = if try_paired { arena_attempts(card * GRANULE, own_bytes, local_room) } else { 0 };
+            let heaps = self.in_a_row(card * GRANULE, own_bytes, attempts, &allocate).map_err(|why| why.message)?;
+            ((card, own, over), heaps, None)
+        };
+        let mut copy = (own != 0).then(|| allocate(own * GRANULE, ArenaHeap::Copy)).transpose();
+        if rebar && heaps[0].1.on_card && copy.as_ref().is_err_and(HeapError::pressure) {
+            // The driver can run out of local memory after the budget sample. Give back
+            // the selected upload heap before retrying the copy with ordinary backing.
+            self.discard_arena_heaps(heaps);
+            drop(virtual_ordinary.take());
+            let bytes = tiles * GRANULE;
+            heaps = vec![(bytes, allocate(bytes, ArenaHeap::Ordinary).map_err(|why| why.message)?)];
+            copy = allocate(own * GRANULE, ArenaHeap::Copy).map(Some);
+        }
+        let copy = match copy {
+            Ok(copy) => copy,
+            Err(why) => {
+                self.discard_arena_heaps(heaps);
+                return Err(why.message);
+            }
+        };
         let cpu = heaps[0].1.cpu;
-        let on_card = if heaps.len() == 2 || virtual_ordinary.is_some() || own == 0 { card * GRANULE } else { 0 };
+        let on_card = if (heaps.len() == 2 || virtual_ordinary.is_some() || own == 0) && (!rebar || heaps[0].1.on_card) { card * GRANULE } else { 0 };
         let (at, bytes) = (cpu + (card * GRANULE) as usize, (own * GRANULE) as usize);
-        let copy = (own != 0).then(|| if self.mapper.twins.is_some() { self.on_card(own * GRANULE, D3D12_HEAP_FLAG_NONE) } else { self.heap(own * GRANULE) }).transpose()?;
         // SAFETY: two mappings that stay (below), on 64 KiB each; new D3D12 heaps and `VirtualAlloc` memory are zeroed.
         let cached = copy.as_ref().map(|c| unsafe {
             match &self.mapper.twins {
@@ -1906,13 +2316,39 @@ impl Space {
         // (From which heap, for which tile on, from which of the heap's on, how many.)
         let parts = [(first, 0, 0, card), (ordinary, card, before, over), (second, card + over, over, own - over)];
         for (heap, tile, at, count) in parts.into_iter().filter(|(.., count)| *count != 0) {
-            runs.push(Run { window: address / STEP, earlier: 0, to: (address % STEP / GRANULE + tile) as u32, heap, from: at as u32, tiles: count as u32 });
+            let first_tile = from + tile;
+            runs.push(Run {
+                window,
+                earlier: 0,
+                to: (first_tile - window_start) as u32,
+                heap,
+                from: at as u32,
+                tiles: count as u32,
+            });
+            // A view starting before the seam uses the first window's second
+            // half. A view starting after it uses the next window's first half.
+            let next_start = first_tile.max(seam);
+            let end = first_tile + count;
+            if next_start < end {
+                runs.push(Run {
+                    window: window + 1,
+                    earlier: 0,
+                    to: (next_start - seam) as u32,
+                    heap,
+                    from: (at + next_start - first_tile) as u32,
+                    tiles: (end - next_start) as u32,
+                });
+            }
             for t in 0..count {
                 b.places.insert(from + tile + t, (heap, (at + t) as u32));
                 runs.extend(self.seen_earlier(from + tile + t).map(|(window, earlier, to)| Run { window, earlier, to, heap, from: (at + t) as u32, tiles: 1 }));
             }
         }
         self.map(&mut b, runs)?;
+        self.counts.over_seams.fetch_add(to.saturating_sub(seam), Relaxed);
+        for g in seam..to {
+            self.set_also_before(g, true);
+        }
         for (tile, g) in (from..to).enumerate() {
             *b.held.entry(g).or_default() += 1;
             self.set_granule(g, cpu + tile * GRANULE as usize);
@@ -1921,6 +2357,13 @@ impl Space {
         let short = self.short(address, named).unwrap_or(0);
         let _ = self.arena.set(Arena { cpu: cpu as u64, address, len, named, short, on_card, cached, _ordinary: virtual_ordinary });
         Ok(cpu)
+    }
+
+    fn discard_arena_heaps(&self, heaps: Vec<(u64, Heap)>) {
+        // These heaps have left TriedHeaps and have yet to enter Backing.
+        let bytes = heaps.iter().map(|(_, heap)| heap.bytes).sum();
+        drop(heaps);
+        self.counts.heaps.fetch_sub(bytes, Relaxed);
     }
 
     /// Memory of ours the processor writes in place, with an address below [`SHORT`] too: what is written there the programs can name.
@@ -1941,7 +2384,7 @@ impl Space {
             if let Some(second) = &mut self.lock().second {
                 second.free.give(at, count as u32);
             }
-        })?;
+        }).map_err(|why| why.message)?;
         let (resource, cpu) = (h._whole.clone(), h.cpu);
         let mut b = self.lock();
         let n = b.heaps.len() as u32;
@@ -1987,10 +2430,11 @@ impl Space {
         if address + len <= SHORT {
             return Some(address);
         }
-        if let Some(b) = self.arena.get()
-            && address.wrapping_sub(b.address) < b.named
-        {
-            return (b.short != 0).then(|| b.short + (address - b.address));
+        if let Some(b) = self.arena.get() {
+            let offset = address.wrapping_sub(b.address);
+            if b.short != 0 && offset < b.named && len <= b.named - offset {
+                return Some(b.short + offset);
+            }
         }
         let found = self.second(address, len);
         if found.is_none() {
@@ -2044,73 +2488,77 @@ impl Space {
     /// Allocates a `card`-byte upload heap and places `own` bytes of zero-initialized CPU-only
     /// ordinary memory immediately behind it at `a.cpu + card` via `VirtualAlloc`. Unmatched card
     /// heaps are held until return so cached WDDM slots are stepped past into free VA space.
-    fn in_a_row_virtual(&self, card: u64, own: u64) -> Result<Option<(Heap, VirtualMem)>, String> {
-        if card == 0 || own == 0 {
-            return Ok(None);
-        }
+    fn in_a_row_virtual(
+        &self, card: u64, own: u64, attempts: u64, allocate: &impl Fn(u64, ArenaHeap) -> Result<Heap, HeapError>,
+    ) -> Result<Option<(Heap, VirtualMem)>, HeapError> {
         let mut tried = TriedHeaps { cards: Vec::new(), owns: Vec::new(), card, own: 0, total: &self.counts.heaps };
-        let card_usize = usize::try_from(card).map_err(|_| "arena card size overflows usize".to_owned())?;
-        let own_usize = usize::try_from(own).map_err(|_| "arena ordinary size overflows usize".to_owned())?;
-        for attempt in 0..64u64 {
-            if (attempt + 1).saturating_mul(card.saturating_add(own)) > TRIED {
-                break;
-            }
-            let a = match self.heap(card) {
-                Ok(a) => a,
-                Err(_) if !tried.cards.is_empty() => break,
-                Err(why) => return Err(why),
-            };
-            if let Some(next) = a.cpu.checked_add(card_usize) {
+        let card_usize = usize::try_from(card).map_err(|_| HeapError::other("arena card size overflows usize"))?;
+        let own_usize = usize::try_from(own).map_err(|_| HeapError::other("arena ordinary size overflows usize"))?;
+        for _ in 0..attempts {
+            let a = allocate(card, ArenaHeap::Upload)?;
+            // Hold the heap before the reservation so either error path rolls it back.
+            let cpu = a.cpu;
+            tried.cards.push(a);
+            if let Some(next) = cpu.checked_add(card_usize) {
                 // SAFETY: reserving and committing fresh zeroed ordinary memory at exact address `next`.
                 let ptr = unsafe { VirtualAlloc(Some(next as *const _), own_usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-                if !ptr.is_null() {
+                if ptr.is_null() {
+                    let error = windows::core::Error::from_thread();
+                    if HeapError::memory_code(error.code()) {
+                        return Err(HeapError::at("the arena's ordinary tail")(error));
+                    }
+                } else {
                     if ptr as usize == next {
                         // Fault physical pages once at startup so the first frames avoid minor page faults.
                         for off in (0..own_usize).step_by(4096) {
                             // SAFETY: `ptr` is freshly committed `PAGE_READWRITE` memory of `own_usize` bytes.
                             unsafe { ptr.cast::<u8>().add(off).write_volatile(0) };
                         }
-                        return Ok(Some((a, VirtualMem(ptr))));
+                        return Ok(Some((tried.cards.pop().expect("the matching heap"), VirtualMem(ptr))));
                     }
                     // SAFETY: unexpected address; release immediately.
                     let _ = unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
                 }
             }
-            tried.cards.push(a);
         }
         Ok(None)
     }
 
     /// Memory of the card and ordinary memory behind it, in one piece for the processor. (Heaps made one after the other are mapped so unless
     /// something else is mapped in between.) Else ordinary memory for all of it: slower for the card, and right.
-    fn in_a_row(&self, card: u64, own: u64) -> Result<Vec<(u64, Heap)>, String> {
-        let ordinary = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
+    fn in_a_row(
+        &self, card: u64, own: u64, attempts: u64, allocate: &impl Fn(u64, ArenaHeap) -> Result<Heap, HeapError>,
+    ) -> Result<Vec<(u64, Heap)>, HeapError> {
+        let rebar = self.mapper.twins.is_none();
+        let candidate = |bytes, kind| match allocate(bytes, kind) {
+            Ok(heap) => Ok(Some(heap)),
+            Err(why) if rebar && why.pressure() => {
+                tracing::warn!("PC renderer: frame arena heap search is out of memory: {}", why.message);
+                Ok(None)
+            }
+            Err(why) => Err(why),
         };
         if own == 0 {
-            return Ok(vec![(card, self.heap(card)?)]);
-        }
-        if card != 0 {
+            if (!rebar || attempts != 0) && let Some(heap) = candidate(card, ArenaHeap::Upload)? {
+                return Ok(vec![(card, heap)]);
+            }
+        } else if card != 0 && attempts != 0 {
             // Keep unmatched heaps alive until the end so they fill VA holes, and match any
             // `(card, own)` pair across iterations (handling both bottom-up and top-down VA maps).
             let mut tried = TriedHeaps { cards: Vec::new(), owns: Vec::new(), card, own, total: &self.counts.heaps };
             let card_usize = card as usize;
             let mut found = None;
-            for attempt in 0..64u64 {
-                if (attempt + 1) * (card + own) > TRIED {
-                    break;
-                }
-                tried.cards.push(self.heap(card)?);
+            for _ in 0..attempts {
+                let Some(heap) = candidate(card, ArenaHeap::Upload)? else { break };
+                tried.cards.push(heap);
                 if let Some((ci, oi)) = find_contiguous_pair(&tried.cards, &tried.owns, card_usize, |h| h.cpu) {
                     let a = tried.cards.swap_remove(ci);
                     let b = tried.owns.swap_remove(oi);
                     found = Some(vec![(card, a), (own, b)]);
                     break;
                 }
-                tried.owns.push(self.heap_of(own, ordinary, D3D12_HEAP_FLAG_NONE)?);
+                let Some(heap) = candidate(own, ArenaHeap::Ordinary)? else { break };
+                tried.owns.push(heap);
                 if let Some((ci, oi)) = find_contiguous_pair(&tried.cards, &tried.owns, card_usize, |h| h.cpu) {
                     let a = tried.cards.swap_remove(ci);
                     let b = tried.owns.swap_remove(oi);
@@ -2122,9 +2570,27 @@ impl Space {
             if let Some(found) = found {
                 return Ok(found);
             }
-            tracing::warn!("PC renderer: no two heaps of {} and {} KiB lie in a row: the frames' data stays in ordinary memory, which is slower", card >> 10, own >> 10);
         }
-        Ok(vec![(card + own, self.heap_of(card + own, ordinary, D3D12_HEAP_FLAG_NONE)?)])
+        if card != 0 {
+            tracing::warn!("PC renderer: the frame arena's {} KiB prefix stays in ordinary memory", card >> 10);
+        }
+        Ok(vec![(card + own, allocate(card + own, ArenaHeap::Ordinary)?)])
+    }
+
+    fn arena_heap(&self, bytes: u64, kind: ArenaHeap) -> Result<Heap, HeapError> {
+        let properties = match kind {
+            ArenaHeap::Copy if self.mapper.twins.is_some() => {
+                return self.on_card(bytes, D3D12_HEAP_FLAG_NONE).map_err(HeapError::other);
+            }
+            ArenaHeap::Ordinary => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+            ArenaHeap::Upload | ArenaHeap::Copy => upload(&self.device),
+        };
+        self.heap_in(bytes, properties, D3D12_HEAP_FLAG_NONE, &self.counts.buffers)
     }
 
     /// A heap whose granules are dealt out: written in place, or on the card alone with a twin the processor writes.
@@ -2194,12 +2660,12 @@ impl Space {
     }
 
     fn heap_of(&self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS) -> Result<Heap, String> {
-        self.heap_in(bytes, properties, flags, &self.counts.buffers)
+        self.heap_in(bytes, properties, flags, &self.counts.buffers).map_err(|why| why.message)
     }
 
     fn heap_in(
         &self, bytes: u64, properties: D3D12_HEAP_PROPERTIES, flags: D3D12_HEAP_FLAGS, pool: &card::local::Counter,
-    ) -> Result<Heap, String> {
+    ) -> Result<Heap, HeapError> {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: bytes,
             Properties: properties,
@@ -2209,18 +2675,18 @@ impl Space {
         let (mut heap, mut whole): (Option<ID3D12Heap>, Option<ID3D12Resource>) = (None, None);
         // SAFETY: plain creations; the whole heap as one buffer gives the processor's address of it, mapped for good.
         unsafe {
-            self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
-            let heap = heap.ok_or("no heap")?;
+            self.device.CreateHeap(&desc, &mut heap).map_err(HeapError::at("a heap"))?;
+            let heap = heap.ok_or_else(|| HeapError::other("no heap"))?;
             let on_card = properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0;
             if on_card {
                 card::stays(&self.device, &heap, false);
             }
             self.device
                 .CreatePlacedResource(&heap, 0, &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COMMON, None, &mut whole)
-                .map_err(err("a heap's buffer"))?;
-            let whole = whole.ok_or("no buffer over the heap")?;
+                .map_err(HeapError::at("a heap's buffer"))?;
+            let whole = whole.ok_or_else(|| HeapError::other("no buffer over the heap"))?;
             let mut cpu = std::ptr::null_mut();
-            whole.Map(0, None, Some(&mut cpu)).map_err(err("a heap's mapping"))?;
+            whole.Map(0, None, Some(&mut cpu)).map_err(HeapError::at("a heap's mapping"))?;
             let now = self.counts.heaps.fetch_add(bytes, Relaxed) + bytes;
             self.counts.heaps_most.fetch_max(now, Relaxed);
             let local = (properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0).then(|| pool.allocate(bytes));
@@ -2414,6 +2880,29 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     #[test]
+    fn places_keep_window_order_and_every_bit_of_the_granule() {
+        let mut keys = Vec::new();
+        for step in [0, 1, (SPAN / STEP - 1) as u32] {
+            for shift in [0, 1, 2] {
+                for granule in [0, 1, 32767, 32768, 65535, 65536, u32::MAX] {
+                    let key = Place::new(step, shift, granule);
+                    assert_eq!(key.window(), (step, shift));
+                    assert_eq!(key.granule(), granule);
+                    keys.push(key);
+                }
+            }
+        }
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut map = Map::default();
+        for (i, &key) in keys.iter().enumerate() {
+            assert_eq!(map.insert(key, i), None);
+        }
+        for (i, &key) in keys.iter().enumerate() {
+            assert_eq!(map.remove(&key), Some(i));
+        }
+    }
+
+    #[test]
     fn a_partial_direct_write_counts_only_the_completed_granules() {
         let total = AtomicU64::new(0);
         let write = |parts: &[Option<u64>]| {
@@ -2457,6 +2946,49 @@ mod tests {
     fn the_player_can_turn_writing_in_place_off() {
         assert!(["off", "0", " OFF ", "false", "no"].into_iter().all(turned_off));
         assert!(["on", "1", "auto", ""].into_iter().all(|v| !turned_off(v)));
+    }
+
+    #[test]
+    fn rebar_mode_and_probe_decision_handle_capped_or_spilled_upload_heaps() {
+        assert_eq!(rebar_mode(None), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("auto")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("on")), RebarMode::Auto);
+        assert_eq!(rebar_mode(Some("off")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some(" 0 ")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("false")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("no")), RebarMode::Off);
+        assert_eq!(rebar_mode(Some("force")), RebarMode::Force);
+        assert_eq!(rebar_mode(Some(" FORCED ")), RebarMode::Force);
+
+        let mb = 1u64 << 20;
+        // Bypass UMA / software adapters (no PCIe BAR1 aperture).
+        assert!(!should_bypass_bar1_probe(false, false));
+        assert!(should_bypass_bar1_probe(true, false));
+        assert!(should_bypass_bar1_probe(false, true));
+        assert!(should_bypass_bar1_probe(true, true));
+
+        // Sizing uses raw system budget (> 256 MiB even on 4 GiB dGPUs); admission uses effective cap.
+        assert_eq!(gpu_upload_probe_size(15_280 * mb), 512 * mb);
+        assert_eq!(gpu_upload_probe_size(3_400 * mb), 320 * mb);
+        assert_eq!(gpu_upload_probe_admitted(15_280 * mb, 15_280 * mb, 500 * mb), Some(512 * mb));
+        assert_eq!(gpu_upload_probe_admitted(15_280 * mb, 15_280 * mb, 14_500 * mb), None);
+        assert_eq!(gpu_upload_probe_admitted(3_400 * mb, 3_400 * mb, 500 * mb), Some(320 * mb));
+        assert_eq!(gpu_upload_probe_admitted(3_400 * mb, 3_400 * mb, 3_000 * mb), None);
+        // 7168 MiB raw / 6144 MiB used admits 512 MiB without a cap, skips with a 6656 MiB cap.
+        assert_eq!(gpu_upload_probe_admitted(7_168 * mb, 7_168 * mb, 6_144 * mb), Some(512 * mb));
+        assert_eq!(gpu_upload_probe_admitted(7_168 * mb, 6_656 * mb, 6_144 * mb), None);
+
+        // Decision: real ReBAR stays in LOCAL; capped/610.47-style spill hits NON_LOCAL or fails CreateHeap/Map;
+        // zero deltas on both segments are Inconclusive (lazy accounting) rather than a confirmed spill.
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 512 * mb, 0), ProbeOutcome::Local);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 480 * mb, 32 * mb), ProbeOutcome::Local);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, false, 512 * mb, 0), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 0, 512 * mb), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 300 * mb, 212 * mb), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 128 * mb, 0), ProbeOutcome::SpilledOrFailed);
+        assert_eq!(classify_gpu_upload_probe(512 * mb, true, 0, 0), ProbeOutcome::Inconclusive);
+        assert_eq!(classify_gpu_upload_probe(0, true, 0, 0), ProbeOutcome::SpilledOrFailed);
     }
 
     /// Run the tests with `LARP_RESIZABLE_BAR=off` as well: then this says that they had the other memory.
@@ -2930,6 +3462,10 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         space.frame();
         assert_eq!(now(), [2 * low, 1, 0]);
+        space.retire_unmapped(|| false);
+        assert_eq!(now(), [2 * low, 1, 0]);
+        space.retire_unmapped(|| true);
+        assert_eq!(now(), [2 * low, 1, 1]);
         work();
         assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE as u64]);
         assert_eq!(c.heaps.load(Relaxed), SPARE as u64 * HEAP);
@@ -2988,6 +3524,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let space = Space::new(&gpu.device).expect("the space");
         let (card, own) = (124u64 << 20, 104u64 << 20);
+        let allocate = |bytes, kind| space.arena_heap(bytes, kind);
         let local_before = space.counts.buffers.bytes();
         // Verify `in_a_row_virtual` succeeds deterministically across 12 consecutive rounds
         // (including both round 124 MiB and odd 124 MiB + 64..448 KiB real-game sizes, stepping
@@ -2996,7 +3533,8 @@ mod tests {
             for (round, extra) in [0, GRANULE, 7 * GRANULE, 0, GRANULE, 0, 7 * GRANULE, 0, GRANULE, 0, 7 * GRANULE, 0].into_iter().enumerate() {
                 let c_sz = card + extra;
                 let before = space.counts.heaps.load(Relaxed);
-                let (a, mem) = space.in_a_row_virtual(c_sz, own).expect("in_a_row_virtual").expect("contiguous virtual tail");
+                let (a, mem) = space.in_a_row_virtual(c_sz, own, arena_attempts(c_sz, own, None), &allocate)
+                    .expect("in_a_row_virtual").expect("contiguous virtual tail");
                 assert_eq!(space.counts.heaps.load(Relaxed), before + c_sz, "virtual round {round} heap accounting");
                 assert_eq!(mem.0 as usize, a.cpu + c_sz as usize, "virtual round {round} exact contiguity");
                 assert_eq!(a.on_card, in_place(&gpu.device), "virtual round {round} on_card matches in_place");
@@ -3008,7 +3546,7 @@ mod tests {
         }
         for round in 0..4 {
             let before = space.counts.heaps.load(Relaxed);
-            let heaps = space.in_a_row(card, own).expect("in_a_row");
+            let heaps = space.in_a_row(card, own, arena_attempts(card, own, None), &allocate).expect("in_a_row");
             assert_eq!(space.counts.heaps.load(Relaxed), before + card + own, "round {round} heap accounting");
             match heaps.as_slice() {
                 [(c_len, c), (o_len, o)] => {
@@ -3026,6 +3564,284 @@ mod tests {
             assert_eq!(space.counts.buffers.bytes(), local_before, "round {round} local allocation leaked");
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_frame_arena_search_reserves_local_room_for_its_copy() {
+        let card = 128 << 20;
+        let own = (3649 - 2048) * GRANULE;
+        assert_eq!(arena_attempts(card, own, None), 13);
+        assert_eq!(arena_attempts(card, own, Some(16 << 30)), 13);
+        assert_eq!(arena_attempts(card, own, Some(384 << 20)), 1);
+        let first = card + own + ARENA_RESERVE;
+        assert_eq!(arena_attempts(card, own, Some(first - 1)), 0);
+        assert_eq!(arena_attempts(card, own, Some(first)), 1);
+        assert_eq!(arena_attempts(card, own, Some(0)), 0);
+        assert_eq!(arena_attempts(0, own, Some(384 << 20)), 0);
+        assert_eq!(arena_attempts(GRANULE, GRANULE, None), 64);
+    }
+
+    #[test]
+    fn the_rebar_frame_arena_uses_ordinary_memory_under_pressure() {
+        use std::cell::Cell;
+
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let seam = 4 * STEP;
+        let address = seam - 2834 * GRANULE;
+        let len = 3649 * GRANULE;
+        let read = 128 << 20;
+        for (room, expected_uploads) in [(200 << 20, 0), (384 << 20, 1)] {
+            let space = Space::new(&gpu.device).expect("the space");
+            if space.mapper.twins.is_some() {
+                return;
+            }
+            let uploads = Cell::new(0);
+            let cpu = space.arena_with_heaps(address, len, 216 << 17, read, Some(room), |bytes, kind| {
+                if kind == ArenaHeap::Upload {
+                    uploads.set(uploads.get() + 1);
+                    return Err(HeapError::at("injected upload failure")(E_OUTOFMEMORY.into()));
+                }
+                space.arena_heap(bytes, kind)
+            }).expect("the ordinary backing and GPU copy fit");
+            assert_eq!(uploads.get(), expected_uploads);
+            assert_eq!(space.arena.get().unwrap().on_card, 0);
+            assert_eq!(space.counts.buffers.bytes(), len - read);
+            let bytes = bytes_of(13, 64);
+            let at = cpu + (seam - address) as usize - 32;
+            // SAFETY: this test owns both tiles around the seam.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+            assert!(unsafe { space.written_back(at, bytes.len()) });
+            let (window, offset) = space.place(seam - 32).expect("the cross-window backing");
+            assert_eq!(gpu.read_buffer(window, offset, 64), bytes);
+        }
+        let space = Space::new(&gpu.device).expect("the space");
+        let failure = space.arena_with_heaps(address, len, 216 << 17, read, Some(len - read - 1), |_, _| {
+            panic!("the required GPU copy exceeds the budget");
+        });
+        assert!(failure.unwrap_err().contains("GPU copy"));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified budget and upload-pressure fallback on the ReBAR arena");
+    }
+
+    #[test]
+    fn the_paired_rebar_search_releases_candidates_and_keeps_device_errors() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        if space.mapper.twins.is_some() {
+            return;
+        }
+        let (card, own) = (4 << 20, 8 << 20);
+        for code in [E_OUTOFMEMORY, DXGI_ERROR_DEVICE_REMOVED] {
+            let result = space.in_a_row(card, own, 1, &|bytes, kind| {
+                if (kind, bytes) == (ArenaHeap::Ordinary, own) {
+                    assert_eq!(space.counts.heaps.load(Relaxed), card);
+                    return Err(HeapError::at("injected pair failure")(code.into()));
+                }
+                if kind == ArenaHeap::Ordinary {
+                    assert_eq!(space.counts.heaps.load(Relaxed), 0);
+                    assert_eq!(space.counts.buffers.bytes(), 0);
+                    assert_eq!(code, E_OUTOFMEMORY);
+                }
+                space.arena_heap(bytes, kind)
+            });
+            match result {
+                Ok(heaps) => {
+                    assert_eq!(code, E_OUTOFMEMORY);
+                    assert_eq!(heaps.len(), 1);
+                    assert!(!heaps[0].1.on_card);
+                    space.discard_arena_heaps(heaps);
+                }
+                Err(why) => assert_eq!(why.code, Some(DXGI_ERROR_DEVICE_REMOVED)),
+            }
+            assert_eq!(space.counts.heaps.load(Relaxed), 0);
+            assert_eq!(space.counts.buffers.bytes(), 0);
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified pair allocation failure releases candidates and preserves device loss");
+    }
+
+    #[test]
+    fn a_rebar_copy_under_pressure_is_retried_after_releasing_the_upload_heap() {
+        use std::cell::Cell;
+
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        if space.mapper.twins.is_some() {
+            return;
+        }
+        let (len, read) = (16 << 20, 8 << 20);
+        let copies = Cell::new(0);
+        let address = 4 * STEP - (9 << 20);
+        space.arena_with_heaps(address, len, GRANULE, read, Some(384 << 20), |bytes, kind| {
+            if kind == ArenaHeap::Copy {
+                copies.set(copies.get() + 1);
+                if copies.get() == 1 {
+                    assert_eq!(space.counts.buffers.bytes(), read);
+                    return Err(HeapError::at("injected copy pressure")(E_OUTOFMEMORY.into()));
+                }
+                assert_eq!(space.counts.buffers.bytes(), 0);
+            }
+            space.arena_heap(bytes, kind)
+        }).expect("the arena fell back and retried its copy");
+        assert_eq!(copies.get(), 2);
+        assert_eq!(space.arena.get().unwrap().on_card, 0);
+        assert_eq!(space.counts.heaps.load(Relaxed), len + (len - read));
+        assert_eq!(space.counts.buffers.bytes(), len - read);
+        assert!(space.backed_in_window(address, len));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified one GPU copy retry after releasing the ReBAR prefix");
+    }
+
+    #[test]
+    fn a_failed_frame_arena_copy_does_not_leave_heap_charges() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let _other = space.heap(GRANULE).expect("an unrelated heap");
+        let before = space.counts.heaps.load(Relaxed);
+        let local = space.counts.buffers.bytes();
+        let address = 4 * STEP - (8 << 20);
+        let (len, named, read) = (16 << 20, 1 << 20, 8 << 20);
+        let failure = space.arena_with_heaps(address, len, named, read, None, |bytes, kind| {
+            if kind == ArenaHeap::Copy {
+                assert_eq!(bytes, len - read);
+                assert!(space.counts.heaps.load(Relaxed) > before);
+                return Err(HeapError::other("injected copy heap failure"));
+            }
+            space.arena_heap(bytes, kind)
+        });
+        assert_eq!(failure, Err("injected copy heap failure".into()));
+        assert_eq!(space.counts.heaps.load(Relaxed), before);
+        assert_eq!(space.counts.buffers.bytes(), local);
+        assert!(space.arena.get().is_none());
+        assert!(!space.backed_in_window(address, len));
+
+        assert!(space.arena(address, len, named, read).is_ok());
+        assert!(space.backed_in_window(address, len));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified heap accounting and retry after an injected copy heap failure");
+    }
+
+    #[test]
+    fn the_frame_arena_is_visible_on_both_sides_of_an_address_seam() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        // Recreate the 228 MiB startup allocation at an arbitrary 2 GiB seam.
+        // The seam lands in the part of the arena that the CPU also reads.
+        let seam = 4 * STEP;
+        let address = seam - 2834 * GRANULE;
+        let len = 3649 * GRANULE;
+        let cpu = space
+            .arena(address, len, 216 << 17, 128 << 20)
+            .expect("the frame arena");
+        assert!(space.backed_in_window(address, len));
+        assert_eq!(space.counts.over_seams.load(Relaxed), 3649 - 2834);
+        assert!(space.known_bytes(seam + 16, 16).is_some());
+
+        let bytes = bytes_of(7, 96);
+        let write_at = cpu + (seam - address) as usize - 32;
+        // SAFETY: this test owns the arena, including both tiles.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), write_at as *mut u8, bytes.len()) };
+        assert!(unsafe { space.written_back(write_at, bytes.len()) });
+        let (first, start) = space.place(seam - 32).expect("the first window");
+        let (next, offset) = space.place(seam).expect("the following window");
+        assert_eq!(gpu.read_buffer(first, start, 96), bytes);
+        assert_eq!(gpu.read_buffer(next, offset, 64), bytes[32..]);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified GPU readback through both address windows");
+    }
+
+    #[test]
+    fn the_ordinary_frame_arena_overlap_crosses_an_address_seam() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        if space.mapper.twins.is_none() {
+            return;
+        }
+        let seam = 4 * STEP;
+        let address = seam - ROUND - GRANULE;
+        let len = 2 * ROUND;
+        // The rounded prefix ends a tile before the window seam. The ordinary overlap
+        // continues two tiles into the next window, before the GPU copy begins.
+        let read = ROUND + 3 * GRANULE + 16;
+        let cpu = space.arena(address, len, GRANULE, read).expect("the frame arena");
+        assert_eq!(space.counts.over_seams.load(Relaxed), 7);
+        assert!(space.backed_in_window(address, len));
+        let bytes = bytes_of(11, 64);
+        let at = cpu + (seam - address) as usize - 32;
+        // SAFETY: this test owns both tiles around the seam.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let (first, offset) = space.place(seam - 32).expect("the first window");
+        let (second, next) = space.place(seam).expect("the following window");
+        assert_eq!(gpu.read_buffer(first, offset, 64), bytes);
+        assert_eq!(gpu.read_buffer(second, next, 32), bytes[32..]);
+
+        let tail = seam + 2 * GRANULE;
+        let at = cpu + (tail - address) as usize - 32;
+        // SAFETY: this test owns the ordinary tile and the adjoining CPU-readable tail.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+        let (window, offset) = space.place(tail - 32).expect("the ordinary overlap and copied tail");
+        assert_eq!(gpu.read_buffer(window, offset, 32), bytes[..32]);
+        assert_eq!(gpu.read_buffer(window, offset + 32, 32), vec![0; 32]);
+        // SAFETY: as above.
+        assert!(unsafe { space.written_back(at, bytes.len()) });
+        assert_eq!(gpu.read_buffer(window, offset, 64), bytes);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified non-ReBAR overlap on both sides of the window seam and the copied tail");
+    }
+
+    #[test]
+    fn a_frame_arena_short_address_covers_the_whole_view() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let space = Space::new(&gpu.device).expect("the space");
+        let seam = 4 * STEP;
+        let named = 216 << 17;
+        let address = seam - named;
+        let cpu = space.arena(address, 3649 * GRANULE, named, 128 << 20).expect("the frame arena");
+        let arena = space.arena.get().expect("the published arena");
+        assert_ne!(arena.short, 0);
+
+        let at = seam - 16;
+        let bytes = bytes_of(7, 32);
+        let write_at = cpu + (at - address) as usize;
+        // SAFETY: this test owns both tiles around the seam.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), write_at as *mut u8, bytes.len()) };
+        // Both tiles are in the write-in-place prefix.
+        assert!(!unsafe { space.written_back(write_at, bytes.len()) });
+        let fast = arena.short + named - 16;
+        assert_eq!(space.known_bytes(at, 16), Some((space.va(at), fast)));
+        let (window, offset) = space.place(fast).expect("the prefix alias");
+        assert_eq!(gpu.read_buffer(window, offset, 16), bytes[..16]);
+
+        // Leave just one free tile, so a new alias cannot cover both tiles of the view.
+        let (slot, slots) = {
+            let mut backing = space.lock();
+            let second = backing.second.as_mut().expect("short addresses");
+            let slots = second.granules - second.free.tail - 1;
+            (second.free.take(slots).expect("the temporary reservation"), slots)
+        };
+        let no_second = space.counts.no_second.load(Relaxed);
+        assert_eq!(space.known_bytes(at, 32), Some((space.va(at), 0)));
+        assert_eq!(space.counts.no_second.load(Relaxed), no_second + 1);
+        let (window, offset) = space.place(at).expect("the wide view");
+        assert_eq!(gpu.read_buffer(window, offset, 32), bytes);
+
+        space.lock().second.as_mut().unwrap().free.give(slot, slots);
+        let (va, short) = space.known_bytes(at, 32).expect("a view across the named prefix");
+        assert_eq!(va, space.va(at));
+        assert!(short != 0 && short != fast);
+        let (window, offset) = space.place(short).expect("the full short alias");
+        assert_eq!(gpu.read_buffer(window, offset, 32), bytes);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+        println!("verified prefix, wide-only fallback and full short alias with GPU readback");
     }
 
     #[test]

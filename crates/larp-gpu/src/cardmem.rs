@@ -297,7 +297,7 @@ fn refresh_look(l: &mut Look) {
     }
     // Only published slabs may be absorbed by this sample. Reservations
     // still in CreateHeap remain charged across a frame boundary.
-    l.slabs = crate::ownedslab::stats().1;
+    l.slabs = crate::ownedslab::stats().1 + crate::directslab::published();
     l.record(frame, fresh_figures());
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
@@ -620,6 +620,34 @@ fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> 
     if next_budget.is_some_and(|next| next > budget) { space } else { refused }
 }
 
+/// Give WDDM more ordinary eviction candidates before reaching the budget.
+/// A large allocation can trigger relief, but only frame ticks count toward
+/// recovery. Unknown samples cannot establish consecutive safe frames.
+#[derive(Default)]
+pub(crate) struct AliasPressure {
+    pub(crate) demoted: bool,
+    safe_frames: u8,
+}
+
+impl AliasPressure {
+    pub(crate) fn observe(&mut self, card: Option<Figures>, tick: bool) {
+        let card = pressure_figures(card);
+        if card.is_some_and(|f| u128::from(f.used) * 100 >= u128::from(f.budget) * 94) {
+            self.demoted = true;
+            self.safe_frames = 0;
+        } else if self.demoted && tick {
+            if card.is_some_and(|f| u128::from(f.used) * 100 <= u128::from(f.budget) * 86 && f.used <= f.target()) {
+                self.safe_frames += 1;
+                if self.safe_frames == 3 {
+                    *self = Self::default();
+                }
+            } else {
+                self.safe_frames = 0;
+            }
+        }
+    }
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -631,6 +659,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     let sample = look();
     let card = sample.figures;
+    // LOOK is released. Alias heaps need relief even without a streaming pager.
+    crate::residency::alias_pressure(card, true);
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -847,11 +877,22 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Price both texture and DEFAULT copy heap growth since the DXGI sample.
-/// Published and in-flight slab capacity are counted once in reserved().
+// Serialize the admission check and reservation across DEFAULT, GPU_UPLOAD
+// and committed copies. No pool lock or driver allocation is taken inside.
+pub(crate) fn copy_admission() -> std::sync::MutexGuard<'static, ()> {
+    static ADMISSION: Mutex<()> = Mutex::new(());
+    ADMISSION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn reserved_slabs() -> u64 {
+    crate::ownedslab::reserved() + crate::directslab::reserved()
+}
+
+/// Price texture and local copy heap growth since the DXGI sample.
+/// Published and in-flight capacity are counted once in reserved_slabs().
 pub(crate) fn may_grow(bytes: u64) -> bool {
     may_grow_after(look(), bytes, || {
-        (crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved())
+        (crate::texheap::bytes().map(|[heaps, _]| heaps), reserved_slabs())
     })
 }
 
@@ -881,8 +922,19 @@ fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, slabs: u64, byte
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
+    let _admission = copy_admission();
+    place(bytes)
+}
+
+/// Check the growth target and the separate placement cap in one admission.
+/// Only place charges the sample, and only after both limits allow the copy.
+pub(crate) fn may_commit_copy(bytes: u64) -> bool {
+    let _admission = copy_admission();
+    may_grow(bytes) && place(bytes)
+}
+
+fn place(bytes: u64) -> bool {
+    let mut look = locked_look();
     let Some(f) = look.figures else { return true };
     if bytes > look.room(f) {
         return false;
@@ -925,7 +977,7 @@ impl Look {
     }
 
     fn room(&self, f: Figures) -> u64 {
-        self.room_under(f, Self::copy_cap(f), crate::ownedslab::reserved())
+        self.room_under(f, Self::copy_cap(f), reserved_slabs())
     }
 
     fn room_under(&self, f: Figures, cap: u64, reserved: u64) -> u64 {
@@ -957,7 +1009,7 @@ pub(crate) fn copy_admission_mb() -> Option<[u64; 3]> {
     let look = *LOOK.try_lock().ok()?;
     let f = pressure_figures(look.figures)?;
     let cap = Look::copy_cap(f);
-    let room = look.room_under(f, cap, crate::ownedslab::reserved());
+    let room = look.room_under(f, cap, reserved_slabs());
     Some([f.used >> 20, cap >> 20, room >> 20])
 }
 
@@ -1202,6 +1254,40 @@ mod tests {
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
     const EIGHT_GB_BUDGET: u64 = 71 * GIB / 10;
+
+    #[test]
+    fn alias_priority_requires_three_safe_frames_after_critical_pressure() {
+        let mut p = AliasPressure::default();
+        let card = |percent: u64| Some(Figures { system: 32 * GIB, budget: 10_000 << 20, used: percent * (100 << 20) });
+        p.observe(card(93), true);
+        assert!(!p.demoted);
+        p.observe(card(94), true);
+        assert!(p.demoted);
+        for percent in 87..=93 {
+            p.observe(card(percent), true);
+            assert!(p.demoted);
+        }
+        for interruption in [card(87), None, Some(Figures { budget: 0, system: 0, used: 0 })] {
+            p.observe(card(85), true);
+            p.observe(card(86), true);
+            p.observe(interruption, true);
+            assert!(p.demoted);
+        }
+        for _ in 0..4 {
+            p.observe(card(80), false);
+        }
+        for expected in [true, true, false] {
+            p.observe(card(86), true);
+            assert_eq!(p.demoted, expected);
+        }
+        p.observe(card(101), false);
+        assert!(p.demoted);
+        // On a smaller budget the reserved margin can put target below 86%.
+        for _ in 0..4 {
+            p.observe(Some(Figures { budget: GIB, system: GIB, used: 880 << 20 }), true);
+        }
+        assert!(p.demoted);
+    }
 
     #[test]
     fn zero_budget_skips_pressure_sampling_but_keeps_refusals() {

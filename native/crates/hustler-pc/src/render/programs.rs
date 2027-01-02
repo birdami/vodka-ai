@@ -1,13 +1,14 @@
+// VODKA Continued, 2026-12-31. Release the empty startup queue after its producer finishes.
 // VODKA Continued, 2026-12-27. Expose pipeline counts to the F9 worker.
 // VODKA Continued, 2026-12-27. Share processed and pending pipeline counts with the progress bar.
 // VODKA Continued, 2026-12-27. Sample advisor backlog without traversing the signature cache.
 // VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
+// VODKA Continued, 2026-12-31. Take ownership of the learned list after startup history is released.
 //! The pipelines of the engine's pipeline objects ([`super::pipelines`] has them by description).
 //!
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
 //! ([`super::device::program`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -149,6 +150,7 @@ impl Programs {
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
         before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        self.pipelines.startup_queued();
     }
 
     /// The engine created an object with these words during play: its pipeline is made at once, before a draw waits for it.
@@ -164,9 +166,11 @@ impl Programs {
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
-    pub(crate) fn keep(&self, list: &Path) -> usize {
-        let all = created::pipelines(list).unwrap_or_default();
-        all.iter().filter(|of| self.pipelines.keep(of, false) == Ok(true)).count()
+    pub(crate) fn keep(&self, list: Vec<u8>) -> usize {
+        let Ok(batches) = created::batches(list) else { return 0 };
+        batches
+            .map(|batch| batch.iter().filter(|of| self.pipelines.keep(of, false) == Ok(true)).count())
+            .sum()
     }
 
     /// A turn of the pipelines is over ([`Pipelines::turn`]). Now and then it is written down what was drawn with lately.

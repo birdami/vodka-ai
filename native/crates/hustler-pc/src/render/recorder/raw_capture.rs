@@ -21,6 +21,12 @@ const CULL_RAYS: Slot = (1, 72);
 const DRAWN: [Slot; 3] = [(1, 8), (1, 32), (1, 96)];
 const COMPUTED: [Slot; 3] = [(1, 16), (1, 32), (1, 88)];
 const OWNER: Slot = (1, 40);
+const SCALES: Slot = (0, 176);
+const BOUND_BESIDE_THE_SHADER: [Slot; 3] = [OWNER, (1, 120), (1, 136)];
+
+fn may_read(declared: bool, at: Slot) -> bool {
+    declared || BOUND_BESIDE_THE_SHADER.contains(&at)
+}
 
 fn packed_outputs<T: Clone>(outputs: [Option<T>; 2], layer: bool) -> Result<[T; 2], &'static str> {
     match outputs {
@@ -146,7 +152,7 @@ impl<'a> Capture<'a> {
                     .any(|v| (v.slot, v.entry) == (slot, entry))
             }
         });
-        if !used {
+        if !may_read(used, (slot, dwords)) {
             return None;
         }
         let table = self.roots.table_at(slot)?;
@@ -220,6 +226,16 @@ impl<'a> Capture<'a> {
         .then_some(address)
     }
 
+    fn structured(&mut self, (slot, dwords): Slot, len: u32) -> Option<u64> {
+        let table = self.roots.table_at(slot)?;
+        let record = unsafe { self.rec.cell(usize::from(self.compute), table, dwords / 8) }.record;
+        if record == 0 {
+            return None;
+        }
+        let (address, size) = unsafe { self.rec.r.views.bytes_shown(record) }?;
+        let space = &self.rec.r.space;
+        (address != 0 && address & 15 == 0 && size >= u64::from(len) && space.backed(address, u64::from(len))).then_some(address)
+    }
     fn constants<const N: usize>(&mut self, slot: Slot) -> Option<[u8; N]> {
         let address = self.buffer(slot, N.try_into().ok()?)?;
         let mut data = [0; N];
@@ -324,11 +340,12 @@ impl<'a> Capture<'a> {
         let size = self.size;
         // Inputs precede this command on the list. Only its output depends on
         // the indirect dispatch count, which is known after the queue fence.
-        let ticket = condition.unwrap_or(&self.list).clone();
+        let ran = condition.unwrap_or(&self.list).clone();
+        let ticket = self.list.clone();
         let r = self.rec.shared();
         match hash {
             OPAQUE => {
-                self.rec.open.as_mut().unwrap().raw().opaque.push((frame, ticket.clone()));
+                self.rec.open.as_mut().unwrap().raw().opaque.push((frame, ran));
                 let source = self
                     .surface(RAYS, true, size, &[42])
                     .ok_or("The opaque ray output is missing.")?;
@@ -360,7 +377,11 @@ impl<'a> Capture<'a> {
                         .take_rays(frame, size, condition)?
                         .ok_or("The raw resolve has no opaque prepass.")?;
                 if !rays.ordered(&self.list, self.rec.compute_queue) {
-                    return Err("The ray producer has not reached the resolve queue.");
+                    let recorded_beside = rays.data.culled.is_some() && !self.rec.compute_queue && rays.ticket.state() == 0;
+                    if !recorded_beside {
+                        return Err("The ray producer has not reached the resolve queue.");
+                    }
+                    self.rec.open.as_mut().unwrap().raw().after.push(rays.ticket.clone());
                 }
                 let rays = match rays.data.culled {
                     Some(frozen) => frozen,
@@ -379,9 +400,10 @@ impl<'a> Capture<'a> {
             }
             WATER_RESOLVE | ALPHA_RESOLVE => {
                 let water = hash == WATER_RESOLVE;
-                let owner = self
-                    .surface(OWNER, false, size, &[42])
-                    .ok_or("The reflection layer owners are missing.")?;
+                let Some(owner) = self.surface(OWNER, false, size, &[42]) else {
+                    self.resolve(None, water)?;
+                    return Ok(());
+                };
                 if water {
                     let owners = self.freeze(owner).map(|data| Produced { ticket, data });
                     r.rr.raw.note(frame, size, |seen| seen.owners.set(condition, owners));
@@ -415,14 +437,13 @@ impl<'a> Capture<'a> {
         )?;
         let source = if let Some(rays) = rays {
             reads.push(
-                self.surface((1, 96), false, size, &[26, 28, 29, 10, 2])
+                self.surface((1, 96), false, size, &[26, 28, 29, 87, 10, 2])
                     .ok_or("Missing reflection material.")?,
             );
-            reads.push(
-                self.surface((0, 688), false, [1, 1], &[2, 10, 16, 26, 34, 41, 54])
-                    .ok_or("Missing reflection exposure.")?,
-            );
-            let scales = self.buffer((0, 176), 8).ok_or("Missing energy scales.")?;
+            if let Some(exposure) = self.surface((0, 688), false, [1, 1], &[2, 10, 16, 26, 34, 41, 54]) {
+                reads.push(exposure);
+            }
+            let scales = self.structured(SCALES, 8).ok_or("Missing energy scales.")?;
             let frame = self
                 .buffer(FRAME, 0x194)
                 .ok_or("Missing reflection frame constants.")?;
@@ -444,6 +465,7 @@ impl<'a> Capture<'a> {
         {
             return Err("A reflection output aliases an input.");
         }
+        let first = self.rec.ring_slots(8).ok_or("No descriptors for reflection guides.")?;
         let list = self.rec.list();
         let count = if outputs[0].tex.id == outputs[1].tex.id { 1 } else { 2 };
         for input in reads.iter().chain(&outputs[..count]) {
@@ -451,7 +473,6 @@ impl<'a> Capture<'a> {
         }
         self.rec.tracker.memory();
         self.rec.tracker.emit(&list);
-        let first = self.rec.ring_slots(8);
         let result = passes.resolve(&self.rec.r.views, &list, first, size, &reads, &outputs, &source, &self.list);
         for input in reads.iter().chain(&outputs[..count]) {
             self.rec

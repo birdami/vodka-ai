@@ -16,7 +16,7 @@ import {
   settingValue,
   tx,
 } from '../render'
-import { playWhenDone, shadersReady } from '../preparation'
+import { noteNativeStart, playWhenDone, shadersReady } from '../preparation'
 import { currentFit, fitRange } from '../vram-fit'
 import { ShaderStats, preparesShaders } from '../shaderStats'
 import { state } from '../state'
@@ -39,6 +39,7 @@ function ingestLogMetrics(line: LogLine): void {
   const text = line.text
   if (state.process?.active && state.process.kind === 'play') {
     updateFrameMetrics(state.telemetry, text)
+    if (noteNativeStart(text)) updateFactsBar()
   }
   if (preparesShaders(state.process) && state.shaderStats.ingest(text)) updateShaderDrawer()
 }

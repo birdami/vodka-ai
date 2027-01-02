@@ -2,6 +2,11 @@
 //! originally Vilocity 85e8db98 (GPL-3.0-or-later). Only the startup
 //! call for this pool changes. All other pool sizes use the original lookup.
 
+#[path = "vehfree.rs"]
+mod vehfree;
+#[path = "vehlock.rs"]
+mod vehlock;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -62,6 +67,7 @@ pub(super) unsafe fn install(hash: &str, base: usize) {
     if hash != BUILD {
         return;
     }
+    vehfree::install(hash, base);
     LOOKUP.store(base + POOL_SIZE, Ordering::Release);
     // SAFETY: the mapped build and original call bytes identify the lookup.
     // The hook takes its four arguments and returns the same count type.

@@ -336,7 +336,7 @@ fn em(window: HWND) -> f32 {
 
 fn make(first_paint: impl FnOnce(HWND) -> bool) -> Option<HWND> {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (class, name) = (wide("hustler-waiting"), wide("Grand Theft Auto VI"));
+    let (class, name) = (wide("hustler-waiting"), wide("Vodka Continued"));
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
     unsafe {
         let module = GetModuleHandleW(null());

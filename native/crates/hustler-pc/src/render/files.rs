@@ -4,6 +4,7 @@
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/2680913f08802b6197baf8ebafe19e75e0bd5109
 // VODKA Continued, 2026-12-29. Reserve one change for a streamed whole range.
 // VODKA Continued, 2026-12-30. Keep only unfinished image slices and share the completed readback.
+// VODKA Continued, 2026-12-31. Bound upload storage for the last issued texture reads.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -98,8 +99,17 @@ pub(crate) struct FileTexture {
 }
 
 impl FileTexture {
+    pub(super) fn into_place(self) -> Arc<Made> {
+        self.there
+    }
+
     pub(crate) fn resource(&self) -> &ID3D12Resource {
         &self.there.resource
+    }
+
+    /// Each placement owns one resource. Moving a texture replaces the placement.
+    pub(super) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.there, &other.there) && self.words == other.words
     }
 }
 
@@ -252,8 +262,8 @@ impl Drop for Block {
 
 /// Where bytes of the game's files go that somebody wants at an address.
 pub(crate) enum Landing {
-    /// There.
-    There,
+    /// Directly at the address. The queue assigns the read number when it registers the range.
+    There(u64),
     /// Into what the bytes of a texture's levels are read into, from this one of them on.
     Texture(Arc<Buffer>, usize),
     /// Partly into that: nowhere.
@@ -306,7 +316,8 @@ pub(super) struct Name {
 /// A whole texture on the card.
 struct Stored {
     tex: Arc<Tex>,
-    key: Key,
+    // Files::layout keeps a distinct Arc for every supported key, even for identical geometry.
+    layout: Arc<Layout>,
     /// Handles that have it, or are about to. With none it is kept since then ([`Store::kept`]).
     users: u32,
     since: u64,
@@ -326,8 +337,8 @@ struct Store {
 }
 
 impl Store {
-    fn find(&mut self, name: Name, key: &Key, accept: impl FnOnce(&Tex) -> bool) -> Option<Arc<Tex>> {
-        let s = self.named.get_mut(&name).filter(|s| s.key == *key && accept(&s.tex))?;
+    fn find(&mut self, name: Name, layout: &Arc<Layout>, accept: impl FnOnce(&Tex) -> bool) -> Option<Arc<Tex>> {
+        let s = self.named.get_mut(&name).filter(|s| Arc::ptr_eq(&s.layout, layout) && accept(&s.tex))?;
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
@@ -337,7 +348,7 @@ impl Store {
     }
 
     /// A new one has this name from now on, and one that has it. `false`: another in use has the name already.
-    fn enter(&mut self, name: Name, key: Key, tex: &Arc<Tex>) -> bool {
+    fn enter(&mut self, name: Name, layout: Arc<Layout>, tex: &Arc<Tex>) -> bool {
         if let Some(s) = self.named.get(&name) {
             if s.users > 0 {
                 return false;
@@ -345,7 +356,7 @@ impl Store {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
         }
-        self.named.insert(name, Stored { tex: tex.clone(), key, users: 1, since: 0, bytes: 0 });
+        self.named.insert(name, Stored { tex: tex.clone(), layout, users: 1, since: 0, bytes: 0 });
         true
     }
 
@@ -432,6 +443,29 @@ struct Change {
     since: Option<Instant>,
 }
 
+// VODKA Continued, 2026-12-31. Build only the missing pieces, in level and slice order.
+fn missing_pieces(levels: std::ops::Range<u32>, slices: u32, done: &BTreeSet<(u32, u32)>) -> Vec<(u32, u32)> {
+    let count = levels.len() * slices as usize;
+    // A whole read can deliver later levels without completing the extension.
+    let received = if done.last().is_some_and(|&(level, _)| level >= levels.end) {
+        done.len() - done.range((levels.end, 0)..).count()
+    } else {
+        done.len()
+    };
+    let mut missing = Vec::with_capacity(count.saturating_sub(received));
+    let pieces = levels.flat_map(|level| (0..slices).map(move |slice| (level, slice)));
+    missing.extend(pieces.filter(|p| !done.contains(p)));
+    missing
+}
+
+fn push_upload<T>(uploads: &mut Vec<T>, upload: T, issued: bool, open: u32) {
+    // Once issued, each open read (including this one) can add one upload, and complete can add one blank.
+    if issued && (1..=2).contains(&open) && uploads.is_empty() {
+        uploads.reserve_exact(open as usize + 1);
+    }
+    uploads.push(upload);
+}
+
 /// What a loaded texture has beside the others: it came whole with its resource and never changes.
 struct Loading {
     /// The title's texture names the handle, and whether anybody has said so.
@@ -455,6 +489,8 @@ struct Plain {
     left: bool,
     /// No slot has shown it since this frame.
     alone: Option<u64>,
+    /// The frame in which a view publication last started a read of it (`u64::MAX`: none).
+    refreshed: u64,
 }
 
 /// A slot, its turn, and the words of its view (`None`: all of the texture).
@@ -734,6 +770,19 @@ struct Counts {
     alone: AtomicU64,
 }
 
+/// One allocation per supported key for the life of these books. Store::find relies on that identity.
+fn shared_layout(all: &mut HashMap<Key, Option<Arc<Layout>>>, key: &Key, unknown: impl FnOnce()) -> Option<Arc<Layout>> {
+    if let Some(l) = all.get(key) {
+        return l.clone();
+    }
+    let l = tiles::layout(key).map(Arc::new);
+    if l.is_none() {
+        unknown();
+    }
+    all.insert(*key, l.clone());
+    l
+}
+
 /// See the module.
 pub(crate) struct Files {
     card: Arc<Card>,
@@ -799,10 +848,16 @@ fn with_copy<R>(address: u64, bytes: usize, look: impl FnOnce(Option<(u64, &[u8]
     /// So much is kept for the next one.
     const KEEP: usize = 8 << 20;
     COPY.with_borrow_mut(|copy| {
+        // Skip the spare capacity when growth would put this copy over budget.
+        let cap = copy.capacity();
+        let discard = bytes > cap && (bytes > KEEP || cap > KEEP / 2);
+        if discard {
+            copy.reserve_exact(bytes - copy.len());
+        }
         copy.resize(bytes, 0);
         let done = copied(address, copy);
         let r = look(done.then(|| (sum(copy), &copy[..])));
-        if copy.capacity() > KEEP {
+        if discard || copy.capacity() > KEEP {
             *copy = Vec::new();
         }
         r
@@ -877,23 +932,16 @@ impl Files {
     }
 
     fn layout(&self, key: &Key) -> Option<Arc<Layout>> {
-        let mut all = lock(&self.layouts);
-        if let Some(l) = all.get(key) {
-            return l.clone();
-        }
-        let l = tiles::layout(key).map(Arc::new);
-        if l.is_none() {
+        shared_layout(&mut lock(&self.layouts), key, || {
             self.odd("a description nobody knows how it lies in memory", || format!("{key:x?}"));
-        }
-        all.insert(*key, l.clone());
-        l
+        })
     }
 
     // ---- What the engine wants.
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
-        let found = name.and_then(|n| store.find(n, &r.key, |_| true));
+        let found = name.zip(r.layout.as_ref()).and_then(|(n, l)| store.find(n, l, |_| true));
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
         let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::with_name(&self.card, &r.key, l, first, name)));
         r.changed += 1;
@@ -942,17 +990,14 @@ impl Files {
                 self.counts.refused.fetch_add(1, Relaxed);
                 return self.odd("levels that came to nothing", || format!("{handle:#x} from {} on, new {:?}, it has {before:?} of {mips}", c.first, c.new));
             }
-            let pieces = |levels: &mut dyn Iterator<Item = u32>| -> Vec<(u32, u32)> { levels.flat_map(|level| (0..slices).map(move |s| (level, s))).collect() };
-            let is_new = |level: &u32| (c.new.0..c.new.1).contains(level);
-            let mut missing: Vec<(u32, u32)> = pieces(&mut (c.new.0..c.new.1.min(mips))).into_iter().filter(|p| !c.done.contains(p)).collect();
-            let older = pieces(&mut (c.first..mips).filter(|level| !is_new(level)));
+            let mut missing = missing_pieces(c.new.0..c.new.1.min(mips), slices, &c.done);
+            let older = (c.first..mips).filter(|level| !(c.new.0..c.new.1).contains(level));
+            let count = older.clone().count() * slices as usize;
             whole = missing.is_empty();
-            if !older.is_empty()
-                && let Some(old) = &r.latest
-            {
+            if count != 0 && let Some(old) = &r.latest {
                 whole &= r.whole;
-                let mut parts = Vec::with_capacity(older.len());
-                for (level, slice) in older {
+                let mut parts = Vec::with_capacity(count);
+                for (level, slice) in older.flat_map(|level| (0..slices).map(move |slice| (level, slice))) {
                     match Card::common(old, &tex, level, slice) {
                         Some(p) => parts.push(p),
                         None => missing.push((level, slice)),
@@ -975,12 +1020,12 @@ impl Files {
             // Another handle may have sent the same whole texture while our reads were out.
             // Never discard our upload for one still waiting for memory. A hit keeps our turn
             // in the queue without copying into the shared texture again.
-            if let Some(shared) = name.and_then(|n| store.find(n, &r.key, |t| t.bytes() != 0)) {
+            if let Some(shared) = name.and_then(|n| store.find(n, &l, |t| t.bytes() != 0)) {
                 tex = shared;
                 uploads.clear();
                 kept = None;
             } else {
-                name = name.filter(|&n| store.enter(n, r.key, &tex));
+                name = name.filter(|&n| store.enter(n, l, &tex));
             }
         }
         if let (Some(n), Some(t)) = (name, &r.latest)
@@ -1002,7 +1047,7 @@ impl Files {
     /// Where bytes go that somebody wants there.
     pub(super) fn landing(&self, at: usize, bytes: usize) -> Landing {
         if self.reading.load(Relaxed) == 0 {
-            return Landing::There;
+            return Landing::There(0);
         }
         let end = at.saturating_add(bytes);
         let all = self.buffers.read().unwrap_or_else(|e| e.into_inner());
@@ -1010,7 +1055,7 @@ impl Files {
         let within = all.range(at..end).next().is_some_and(|(&a, _)| a > at);
         match around {
             Some((&a, b)) if end <= a + b.bytes => Landing::Texture(b.clone(), at - a),
-            None if !within => Landing::There,
+            None if !within => Landing::There(0),
             _ => {
                 self.odd("a request past the end of a buffer", || format!("{bytes} bytes at {at:#x}"));
                 Landing::Across
@@ -1082,7 +1127,7 @@ impl Files {
         }
         let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
         if let Some((upload, done)) = laid {
-            c.uploads.push(upload);
+            push_upload(&mut c.uploads, upload, c.issued, c.open);
             c.done.extend(done);
         }
         if new.1 > c.new.1 && (new.0..new.1).all(|level| (0..tiles::slices(&layout)).all(|s| c.done.contains(&(level, s)))) {
@@ -1126,7 +1171,7 @@ impl Files {
             Some(&handle) => handle,
             None => {
                 let mut r = Record::new(key, Some(layout), Kind::Whole);
-                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None });
+                r.own = Some(Plain { address, sum: None, seen: None, again: false, left: true, alone: None, refreshed: u64::MAX });
                 let handle = books.insert(r)?;
                 books.plain.insert((address, key), handle);
                 handle
@@ -1139,6 +1184,27 @@ impl Files {
             self.read_again(handle, r);
         }
         Some(handle)
+    }
+
+    /// A persistent view of memory was published anew over an address that already has a handle: read what lies there again once in
+    /// the frame, so a slot written with this view shows it rather than what was there before. Slots that show the handle already are
+    /// not made to wait (`WORTH` is not set on them), and reads are at most one a frame and never two on top of each other.
+    pub(crate) fn refresh_plain(&self, address: u64, desc: &[u32; 14]) {
+        let key = tiles::key(desc);
+        let frame = self.frame.load(Relaxed);
+        let mut books = self.books();
+        let Some(&handle) = books.plain.get(&(address, key)) else { return };
+        let Some(r) = books.get(handle) else { return };
+        if r.flying != 0 {
+            return;
+        }
+        let Some(p) = r.own.as_mut() else { return };
+        p.left = false;
+        if p.refreshed == frame {
+            return;
+        }
+        p.refreshed = frame;
+        self.read_again(handle, r);
     }
 
     /// The same if somebody asked for it before.

@@ -173,13 +173,19 @@ impl Kept {
     /// `pages` from `page` on are in use again. Whether all of them have memory.
     #[inline]
     fn take(&mut self, page: u32, pages: u32) -> bool {
+        self.consume(page, pages) == pages
+    }
+
+    /// Remove the range and count the pages that already have memory.
+    #[inline]
+    fn consume(&mut self, page: u32, pages: u32) -> u32 {
         if pages == 1 {
             let word = &mut self.is[(page / 64) as usize];
             let mask = 1 << (page % 64);
             let had = *word & mask != 0;
             *word &= !mask;
             self.pages -= u32::from(had);
-            return had;
+            return u32::from(had);
         }
         let mut had = 0;
         for (word, mask) in Self::masks(page, pages) {
@@ -187,7 +193,7 @@ impl Kept {
             self.is[word] &= !mask;
         }
         self.pages -= had;
-        had == pages
+        had
     }
 
     /// They came back. `gone` gets those that have waited the longest, once there are too many: what is no longer kept has no memory.
@@ -413,13 +419,23 @@ impl Pool {
 
     /// 2^`order` pages, `pages` of them with memory.
     fn take(&mut self, order: usize, pages: u32) -> Option<u32> {
+        self.take_with(order, pages, memory::commit)
+    }
+
+    fn take_with(&mut self, order: usize, pages: u32, commit: impl FnOnce(usize, usize) -> bool) -> Option<u32> {
         self.land();
         let page = if order < ORDERS { self.free.take(order) } else { None };
         let Some(page) = page else {
             self.counts.no_room += 1;
             return None;
         };
-        if !self.kept.take(page, pages) && !memory::commit(self.address(page), pages as usize * PAGE) {
+        let backed = self.kept.consume(page, pages);
+        if backed != pages && !commit(self.address(page), pages as usize * PAGE) {
+            // A partial hit removed the backed pages from Kept. The whole requested
+            // range is still ours, and decommitting its unbacked pages is harmless.
+            if backed != 0 {
+                memory::empty(self.address(page), pages as usize * PAGE);
+            }
             self.free.give(page, order);
             self.counts.no_room += 1;
             return None;
@@ -710,10 +726,11 @@ impl<'a> TextureShrink<'a> {
         samples.last = Some(now);
 
         let active = self.flag.load(Relaxed) != 0;
-        let reading = memory();
+        let reading = memory().filter(|&[_, budget]| budget != 0);
         let next = match reading {
             Some(usage) => should_shrink_textures(active, usage),
-            // Keep an active step-down through one missed sample, but don't rely on stale pressure indefinitely.
+            // Keep an active step-down through one missed or zero-budget sample,
+            // but don't rely on stale pressure indefinitely.
             None => active && !samples.missed_last,
         };
         samples.missed_last = reading.is_none();
@@ -730,8 +747,9 @@ impl<'a> TextureShrink<'a> {
 
 fn should_shrink_textures(active: bool, [used, budget]: [u64; 2]) -> bool {
     const RECOVERY: u64 = 512 << 20;
+    // A zero budget is missing or invalid and must not trigger a false shrink.
     // Small card budgets need a reachable recovery margin too.
-    used > budget || (active && budget - used < RECOVERY.min(budget / 8))
+    budget > 0 && (used > budget || (active && budget - used < RECOVERY.min(budget / 8)))
 }
 
 /// Let the engine choose texture dimensions for subsequent lists. The pool allocates every

@@ -4034,6 +4034,15 @@ pub fn unmapped(at: usize, len: usize) {
     let _ = release(at as u64, len as u64, UNMAPS);
 }
 
+/// The title is about to give back the memory a texture owned at `address`
+/// (`tex_release`, before `tex_release_parts`). It goes to a heap of the
+/// title's, not to the pager, so neither [`released`] nor [`unmapped`]
+/// follows: the entry kept its host texture on the card until another
+/// texture was placed at the very same address.
+pub fn owned_released(address: u64) {
+    let _ = release(address, 1, RELEASES);
+}
+
 /// The title is giving the view slot at `handle` back to its pool of
 /// single views (`crate::descriptor` `view_slot_freeing`, before the free):
 /// it is no texture's slot from here on. The pool gives out the slot freed
@@ -8166,6 +8175,32 @@ mod registry_tests {
             assert_eq!(reader.join().unwrap(), 0);
         });
         assert!(r.by_handle.contains_key(&slot) && filter.matches(&r.by_handle, &r.lingering));
+    }
+
+    /// No chunk is released and nothing is unmapped when a texture that owned
+    /// its memory goes. Its neighbours, and one placed inside what was its
+    /// range, are not its own.
+    #[test]
+    fn a_released_texture_that_owned_its_memory_lets_its_host_texture_go() {
+        let at = 0x7FFF_3000_0000u64;
+        let addresses = [at - 0x1_0000, at, at + 0x1000];
+        let [before, own, inside] = addresses.map(|address| {
+            let (_, insert) = ready_texture(address);
+            with_registry(|r| {
+                insert(r);
+                Arc::downgrade(&r.entries[&address].hosted)
+            })
+        });
+        let held = || [&before, &own, &inside].map(|hosted| hosted.upgrade().is_some());
+        assert_eq!(held(), [true; 3]);
+        owned_released(at);
+        assert_eq!(held(), [true, false, true]);
+        assert!(with_registry(|r| !r.entries.contains_key(&at)));
+        // Told twice (the pager's unmap, for memory that was its own after all).
+        owned_released(at);
+        assert_eq!(held(), [true, false, true]);
+        with_registry(|r| addresses.map(|address| r.remove_entry(address)));
+        assert_eq!(held(), [false; 3]);
     }
 
     #[test]

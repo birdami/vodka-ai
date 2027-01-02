@@ -71,6 +71,31 @@ test('unrelated, truncated and quoted output do not establish a mod outcome', ()
   assert.equal(summary.text(), 'Mods are off')
 })
 
+test('hosted native traces count loads, failures and handoffs without console output', () => {
+  const summary = new ModLoadSummary()
+  for (const line of [trace, warning, handoff]) {
+    assert.equal(summary.add(game(line.text.replace('vodka::mods:', 'hustler_pc::mods:'))), true)
+  }
+  assert.equal(summary.text(), 'Mods · Active 1 · Failed 1 → Logs · Plugins 1 → ViceHook')
+})
+
+const nativeOff = game('INFO hustler_pc::mods: native mods: off (LARP_NO_MODS=1)')
+const adapter = game('INFO hustler_pc::mods: mod loaded mod_name=xinput1_4 path=install/xinput1_4.dll')
+
+test('native mods off remains visible alongside independent adapter outcomes in either order', () => {
+  for (const disabled of [off, nativeOff, game('native mods: off (LARP_NO_MODS=1)')]) {
+    for (const order of [[disabled, adapter], [adapter, disabled]]) {
+      const summary = new ModLoadSummary()
+      assert.deepEqual(order.map(line => summary.add(line)), [true, true])
+      assert.equal(summary.add(nativeOff), false)
+      assert.equal(summary.text(), 'Mods are off · Active 1')
+      summary.add(warning)
+      summary.add(handoff)
+      assert.equal(summary.text(), 'Mods are off · Active 1 · Failed 1 → Logs · Plugins 1 → ViceHook')
+    }
+  }
+})
+
 function launcher() {
   const timers = new Map()
   const shown = []
@@ -103,6 +128,16 @@ function launcher() {
   }
   return { timers, shown, play, exit, settle }
 }
+
+test('hosted native Play settles the disabled notice and VISE in one toast', () => {
+  const { play, exit, shown, settle } = launcher()
+  play()
+  appendLogs([nativeOff], '10:00')
+  appendLogs([adapter], '10:01')
+  settle()
+  assert.deepEqual(shown.map(node => node.textContent), ['Mods are off · Active 1'])
+  exit()
+})
 
 test('closed Logs groups batches once per Play, keeps recovery notices and resets on exit', () => {
   const { play, exit, timers, shown, settle } = launcher()

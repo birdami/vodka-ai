@@ -393,11 +393,26 @@ fn make_ready() -> Option<Ready> {
             );
         }
     }
-    let dwords = COUNTS_DWORDS;
-    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
+    let bytes = u64::from(COUNTS_DWORDS) * 4;
+    let place = counts_place(cfg!(feature = "diagnostics"), std::env::var("LARP_RT_COUNTS").ok().as_deref());
+    tracing::info!(
+        ?place,
+        "host ray tracing: the counts buffer's memory (LARP_RT_COUNTS=host keeps it in system memory)"
+    );
+    let (counts, data) = match place {
+        CountsPlace::Card => (host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)?, std::ptr::null_mut::<u8>()),
+        CountsPlace::Host => {
+            let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
+            // SAFETY: the mapping of a buffer of that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            (counts, data)
+        }
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = data;
+    #[cfg(feature = "diagnostics")]
+    debug_assert!(!data.is_null(), "diagnostics builds must map RT counts in host memory");
     crate::host::name(&counts, || "host ray tracing counts".into());
-    // SAFETY: the mapping of a buffer of that many bytes.
-    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -488,6 +503,48 @@ const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
 /// Dwords of the counts buffer.
 const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
+/// Where the counts buffer lives. Only a diagnostics build reads it on the CPU (`counts_data`);
+/// otherwise only shaders and the instance pass add to it, so placing it in device-local VRAM
+/// avoids PCIe atomic traffic (`LARP_RT_COUNTS=host` keeps it in CPU-mapped system memory;
+/// adapted from Darner `1b2dd9c945`, `trustno1-coder`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountsPlace {
+    /// Device-local card memory (`Host::uav_buffer`), never mapped on the CPU.
+    Card,
+    /// System memory mapped by the CPU (`Host::shared_buffer`).
+    Host,
+}
+
+fn counts_place(diagnostics: bool, switch: Option<&str>) -> CountsPlace {
+    if diagnostics || switch.is_some_and(|v| v.trim().eq_ignore_ascii_case("host")) {
+        CountsPlace::Host
+    } else {
+        CountsPlace::Card
+    }
+}
+
+#[cfg(test)]
+mod counts_place_tests {
+    use super::{CountsPlace, counts_place};
+
+    #[test]
+    fn non_diagnostics_defaults_to_card_vram_and_honors_host_override() {
+        for switch in [None, Some(""), Some("  "), Some("card"), Some("0"), Some("default")] {
+            assert_eq!(counts_place(false, switch), CountsPlace::Card, "switch={switch:?}");
+        }
+        for switch in [Some("host"), Some("HOST"), Some(" Host \t")] {
+            assert_eq!(counts_place(false, switch), CountsPlace::Host, "switch={switch:?}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_always_selects_cpu_mapped_host_memory() {
+        for switch in [None, Some(""), Some("card"), Some("0"), Some("host")] {
+            assert_eq!(counts_place(true, switch), CountsPlace::Host, "switch={switch:?}");
+        }
+    }
+}
 
 // ---- the pool ----
 
@@ -3156,6 +3213,7 @@ fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
     resource: ID3D12Resource,
+    sparse: Option<Arc<Sparse>>,
     gpu: u64,
     len: u64,
     free: Runs,
@@ -3204,6 +3262,7 @@ struct Lease {
     at: u64,
     len: u64,
     resource: ID3D12Resource,
+    _span: Option<crate::sparse::Span>,
     /// The range's card address.
     gpu: u64,
 }
@@ -3226,56 +3285,98 @@ impl Lease {
     /// A range for a structure of `size` bytes in a compatible slab with room or a new one;
     /// over half a slab, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64, title: bool, compacted: bool) -> Option<Lease> {
-        Self::take_with(size, title, compacted, segregate_slabs(), slab_size(tight_vram()), |whole, own| {
-            let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
+        Self::take_with_sparse(size, title, compacted, segregate_slabs(), slab_size(tight_vram()), |whole, own| {
+            let (resource, sparse) = structure_buffer(whole, "ray tracing prebuilt structures", Backing::Slab { own })?;
             crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
-            Some(resource)
+            Some((resource, sparse))
         })
     }
 
+    #[cfg(test)]
     fn take_with(
         size: u64, title: bool, compacted: bool, segregate: bool, regular: u64,
         make: impl FnOnce(u64, bool) -> Option<ID3D12Resource>,
     ) -> Option<Lease> {
+        Self::take_with_sparse(size, title, compacted, segregate, regular, |w, o| make(w, o).map(|r| (r, None)))
+    }
+
+    fn take_with_sparse(
+        size: u64, title: bool, compacted: bool, segregate: bool, regular: u64,
+        make: impl FnOnce(u64, bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)>,
+    ) -> Option<Lease> {
         let (len, whole, own) = slab_layout(size, regular);
-        let mut s = slabs();
-        let found = if own {
-            None
-        } else if segregate {
-            // Keep short-lived builds out of compacted slabs. Fill holes in
-            // the busiest compatible slab first so quieter slabs can drain.
-            let best = s.by_id.iter_mut()
-                .filter(|(_, b)| !b.own && b.compacted == compacted && b.len - b.used >= len)
-                .filter_map(|(&id, b)| b.free.first_fit(len).map(|at| (b.used, id, at)))
-                .max_by_key(|&(used, _, _)| used);
-            best.and_then(|(_, id, at)| s.by_id.get_mut(&id)?.free.take_at(at, len).map(|at| (id, at)))
-        } else {
-            s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
-        };
-        let (id, at) = match found {
-            Some(f) => f,
-            None => {
-                let resource = make(whole, own)?;
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
-                let mut free = Runs::new(whole);
-                let at = free.take(len)?;
-                let id = s.next;
-                s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, own, compacted, used: 0 });
-                C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
-                (id, at)
+        let (id, at, resource, sparse, gpu) = {
+            let mut s = slabs();
+            let found = if own {
+                None
+            } else if segregate {
+                // Keep short-lived builds out of compacted slabs. Fill holes in
+                // the busiest compatible slab first so quieter slabs can drain.
+                let best = s.by_id.iter_mut()
+                    .filter(|(_, b)| !b.own && b.compacted == compacted && b.len - b.used >= len)
+                    .filter_map(|(&id, b)| b.free.first_fit(len).map(|at| (b.used, id, at)))
+                    .max_by_key(|&(used, _, _)| used);
+                best.and_then(|(_, id, at)| s.by_id.get_mut(&id)?.free.take_at(at, len).map(|at| (id, at)))
+            } else {
+                s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
+            };
+            let (id, at) = match found {
+                Some(f) => f,
+                None => {
+                    let (resource, sparse) = make(whole, own)?;
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                    let mut free = Runs::new(whole);
+                    let at = free.take(len)?;
+                    let id = s.next;
+                    s.next += 1;
+                    s.by_id.insert(id, Slab { resource, sparse, gpu, len: whole, free, own, compacted, used: 0 });
+                    C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
+                    (id, at)
+                }
+            };
+            let b = s.by_id.get_mut(&id)?;
+            b.used += len;
+            let (resource, sparse, gpu) = (b.resource.clone(), b.sparse.clone(), b.gpu + at);
+            s.leases += 1;
+            s.leased += len;
+            if title {
+                s.title += len;
             }
+            (id, at, resource, sparse, gpu)
         };
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
-        if title {
-            s.title += len;
-        }
-        Some(Lease { slab: id, title, compacted, at, len, resource, gpu })
+        // Map sparse 64 KiB tiles outside SLABS lock to avoid lock nesting.
+        let span = match sparse {
+            Some(sp) => match sp.span(at, len) {
+                Some(span) => Some(span),
+                None => {
+                    // Roll back the reservation cleanly if sparse tile mapping fails.
+                    let emptied = {
+                        let mut s = slabs();
+                        s.leases -= 1;
+                        s.leased -= len;
+                        if title {
+                            s.title -= len;
+                        }
+                        match s.by_id.get_mut(&id) {
+                            Some(b) => {
+                                b.free.give(at, len);
+                                b.used -= len;
+                                if b.used == 0 { s.by_id.remove(&id) } else { None }
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(b) = emptied {
+                        C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+                        crate::host::retire(b.resource);
+                    }
+                    return None;
+                }
+            },
+            None => None,
+        };
+        Some(Lease { slab: id, title, compacted, at, len, resource, _span: span, gpu })
     }
 }
 
@@ -3458,6 +3559,9 @@ fn structure_buffer(size: u64, what: &'static str, backing: Backing) -> Option<(
     loop {
         let sparse = match backing {
             Backing::Block => Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures),
+            Backing::Slab { own: false } if tight_vram() => {
+                Sparse::new(size, BLOCK_CHUNK, STATE, Class::Structures)
+            }
             Backing::Slab { .. } => None,
         };
         let made = match sparse {
@@ -4176,6 +4280,8 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    /// True when `info` came from NVAPI's extended BLAS prebuild and recording must use `build_blas_ex`.
+    nvapi_ex: bool,
     /// The same layout signature is used at placement and when recording.
     geom_sig: u64,
     /// Rehydrates and oversized bottom levels use a slab. Other builds
@@ -4197,6 +4303,10 @@ struct Job {
     sources: Vec<Source>,
     #[cfg(feature = "diagnostics")]
     decode_counts: decode_stats::Decodes,
+}
+
+fn allow_blas_backend(top: bool, has_geometries: bool, elide_positions: bool, nvapi_ex: bool) -> bool {
+    top || !has_geometries || !elide_positions || nvapi_ex
 }
 
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
@@ -5156,6 +5266,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        nvapi_ex: false,
         geom_sig: 0,
         placement: Placement::Slab,
         reuse_slab: false,
@@ -5256,7 +5367,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, geometries, instances);
-    job.info = prebuild::query_prebuild(ready, &inputs, geometries, prebuild::Site::Job);
+    let sized = prebuild::query_prebuild(ready, &inputs, geometries, prebuild::Site::Job);
+    job.info = sized.info;
+    job.nvapi_ex = sized.nvapi_ex;
 }
 
 thread_local! {
@@ -5797,7 +5910,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let flags = if h.top && ready.rt_host.full_tlas_builds { h.flags & !PERFORM_UPDATE } else { h.flags };
         let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
-        let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title);
+        let info = prebuild::query_prebuild(ready, &inputs, &geometries, prebuild::Site::Title).info;
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -6823,6 +6936,15 @@ fn record_jobs(
                     }
                 }
             }
+            if !allow_blas_backend(job.top, !job.geometries.is_empty(), ready.elide_positions, job.nvapi_ex) {
+                tracing::warn!(
+                    dest = format_args!("{:#x}", job.dest),
+                    geometries = job.geometries.len(),
+                    "host ray tracing: refusing plain DXR BLAS while NVAPI op98 position copies are elided"
+                );
+                discard_previous(job.dest, previous.as_ref());
+                continue;
+            }
             let (holds, ranges) = instances.map_or((None, None), |t| {
                 (Some(t.live.holds.clone()), Some(t.live.ranges.clone()))
             });
@@ -7172,10 +7294,15 @@ fn record_jobs(
                 #[cfg(feature = "diagnostics")]
                 l.note_op(|| build_marker(n));
             }
-            let built_nvapi = !jobs[*k].top
-                && ready.nvapi_triangles(&jobs[*k].geometries)
-                && nvapi::build_blas_ex(&l4, desc, info.as_ref());
-            if !built_nvapi {
+            if jobs[*k].nvapi_ex {
+                if !nvapi::build_blas_ex(&l4, desc, info.as_ref()) {
+                    tracing::error!(
+                        dest = format_args!("{:#x}", jobs[*k].dest),
+                        "host ray tracing: NVAPI build_blas_ex failed on extended-sized BLAS; discarding structure"
+                    );
+                    discard(jobs[*k].dest);
+                }
+            } else {
                 l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
             }
         }

@@ -1931,6 +1931,9 @@ fn the_launcher_keeps_the_players_settings_and_no_switch_of_a_renderer() {
         "LARP_OWNED",
         "LARP_MODS_DIR",
         "LARP_MODS_DIR_ONLY",
+        "LARP_PC_JOB_HALVES",
+        "larp_pc_job_look",
+        "LARP_PC_RENDER_RESET_CACHE",
     ] {
         assert!(is_launchers(kept.as_ref()), "{kept}");
     }
@@ -2451,4 +2454,37 @@ fn a_standalone_folder_requires_an_explicit_request_and_is_never_used_for_valida
             assert_eq!(cmd.get_envs().any(|(k, v)| k == "LARP_MODS_DIR" && v == Some(dir.0.as_os_str())), active);
         }
     }
+}
+
+#[test]
+fn a_check_says_whether_the_preparation_was_made_for_what_is_there_now() {
+    let dir = Folder::new("check");
+    let asked = |key: &str| {
+        let key = key.to_owned();
+        preparation_matches(&dir.0, move || Ok(key)).unwrap()
+    };
+    let unasked = || preparation_matches(&dir.0, || panic!("nothing to compare the key with")).unwrap();
+    assert!(!unasked(), "never prepared");
+    let id = "0123456789abcdef0123456789abcdef";
+    let generation = dir.0.join(id);
+    fs::create_dir(&generation).unwrap();
+    publish(&dir.0, id, "made for these", "output", false).unwrap();
+    assert!(!unasked(), "the prepared files are gone");
+    for name in ["larp.exe", "hustler_game.dll", "render.pack"] {
+        fs::write(generation.join(name), b"test").unwrap();
+    }
+    assert!(asked("made for these"));
+    // A replaced program, an updated game or another card: each gives another key.
+    assert!(!asked("something was replaced"));
+    fs::write(dir.0.join("current"), "not a record").unwrap();
+    assert!(!unasked(), "a damaged record is prepared anew");
+    assert!(preparation_matches(&dir.0, || Err("no card".into())).is_ok());
+}
+
+#[test]
+fn a_check_takes_what_play_takes() {
+    let dir = Folder::new("check-options");
+    let session = dir.session("check", &["--hosted", "--nvidia", "--warmup-learned", "--card-budget", "6144"]).unwrap();
+    assert_eq!(session.action, Action::Check);
+    assert!(dir.session("check", &["--fetch"]).is_err());
 }

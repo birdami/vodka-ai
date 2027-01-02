@@ -257,6 +257,40 @@ extern "system" fn query_service(provider: *const Guid, interface: *const Guid, 
     E_NOTIMPL
 }
 
+// Adapted from TrustNo1/Darner c10aa3b6 (GPL-3.0-or-later).
+/// Leave an existing hook on the optional photo service in place.
+const SPARED: [usize; 1] = [0x55D_E988];
+
+/// Common detour prefixes absent from the original service entries.
+fn hooked(begins: &[u8]) -> bool {
+    matches!(begins, [0xE9, ..] | [0xFF, 0x25, ..] | [0x48, 0xB8, ..])
+}
+
+/// Install our service and report whether it displaced an existing hook.
+///
+/// # Safety
+/// `at` must point to the mapped service with 16 readable bytes and the signature of `ours`.
+/// No thread may run or modify the service during installation.
+unsafe fn take(Service { rva, entry, ours }: &Service, at: usize) -> Result<bool, String> {
+    // SAFETY: copy the mapped bytes before the loader rewrites the entry.
+    let begins = unsafe { (at as *const [u8; 16]).read() };
+    let theirs = !begins.starts_with(entry) && hooked(&begins) && !SPARED.contains(rva);
+    let expected = if theirs {
+        &begins[..entry.len()]
+    } else {
+        entry
+    };
+    // SAFETY: the loader checks the expected bytes before replacing this idle service with its matching implementation.
+    unsafe { larp_loader::replace(at, expected, *ours) }
+        .map_err(|e| format!("the service at +{rva:x}: {e} (it begins {begins:02x?})"))?;
+    if theirs {
+        tracing::warn!(
+            "replaced another program's hook at service +{rva:x} (it began {begins:02x?})"
+        );
+    }
+    Ok(theirs)
+}
+
 /// Before any code of the game's runs. An error stops the start: a part of them ours and a part not is no state to run in.
 ///
 /// # Safety
@@ -264,9 +298,14 @@ extern "system" fn query_service(provider: *const Guid, interface: *const Guid, 
 pub(super) unsafe fn install(base: usize, of: Game) -> Result<(), String> {
     super::GAME.set(of).map_err(|_| "a second game in one process")?;
     let services = services();
-    for Service { rva, entry, ours } in &services {
-        // SAFETY: a function of the build's, whose beginning is compared first; ours has its signature, and nothing of the game runs yet.
-        unsafe { larp_loader::replace(base + rva, entry, *ours) }.map_err(|e| format!("the service at +{rva:x}: {e}"))?;
+    for service in &services {
+        // SAFETY: the table describes this mapped build and the game has not started.
+        if let Err(why) = unsafe { take(service, base + service.rva) } {
+            if !SPARED.contains(&service.rva) {
+                return Err(why);
+            }
+            tracing::warn!("{why}; leaving the photo service unchanged");
+        }
     }
     BASE.store(base, Relaxed);
     let Game { id, saves, storage, .. } = game();
@@ -400,6 +439,54 @@ mod tests {
             assert_eq!(out, 0);
         }
         assert_eq!(query_service(p, i, std::ptr::null_mut()), HRESULT(xgameruntime::NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn a_hook_that_was_there_first_goes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        extern "system" fn seven() -> u32 {
+            7
+        }
+        // SAFETY: allocate a private executable page for the test stub.
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        assert!(!page.is_null());
+        let install = |rva, code: [u8; 16]| {
+            let service = Service {
+                rva,
+                entry: S70,
+                ours: seven as *const () as usize,
+            };
+            // SAFETY: only this test accesses the page, and it runs the stub only after successful replacement.
+            unsafe {
+                page.cast::<[u8; 16]>().write(code);
+                take(&service, page as usize)
+            }
+        };
+        for prefix in [&[0xE9][..], &[0xFF, 0x25], &[0x48, 0xB8], S70] {
+            let mut code = [0x90; 16];
+            code[..prefix.len()].copy_from_slice(prefix);
+            assert_eq!(install(0x55D_E6FC, code), Ok(prefix != S70));
+            // SAFETY: the installed jump now targets seven with this signature.
+            let run: extern "system" fn() -> u32 = unsafe { std::mem::transmute(page) };
+            assert_eq!(run(), 7);
+        }
+        for (rva, code) in [(0x55D_E6FC, [0x90; 16]), (SPARED[0], [0xE9; 16])] {
+            assert!(install(rva, code).is_err_and(|why| why.contains("it begins")));
+            // SAFETY: the page is still allocated and initialized.
+            assert_eq!(unsafe { page.cast::<[u8; 16]>().read() }, code);
+        }
+        // SAFETY: no further access to this allocation.
+        assert_ne!(unsafe { VirtualFree(page, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]

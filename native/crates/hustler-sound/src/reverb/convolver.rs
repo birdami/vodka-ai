@@ -29,15 +29,23 @@ pub struct Convolver {
     heard: Vec<bool>,
     /// Which of them is the last block's.
     newest: usize,
-    /// Room to work in.
+}
+
+/// Temporary spectra for one decoder. A room keeps only its own history.
+pub struct Scratch {
     sums: Box<[Spectrum; 2]>,
     parts: Box<[Parts; 2]>,
 }
 
+impl Scratch {
+    pub fn new() -> Self {
+        Self { sums: Box::new([[0.0; PART]; 2]), parts: Box::new([[[0.0; POINTS]; 2]; 2]) }
+    }
+}
+
 impl Convolver {
     pub fn new() -> Convolver {
-        let (sums, parts) = (Box::new([[0.0; PART]; 2]), Box::new([[[0.0; POINTS]; 2]; 2]));
-        Convolver { spectra: Vec::new(), heard: Vec::new(), newest: 0, sums, parts }
+        Convolver { spectra: Vec::new(), heard: Vec::new(), newest: 0 }
     }
 
     /// Before the first block for a response of `parts` parts: nothing has been heard yet.
@@ -53,8 +61,9 @@ impl Convolver {
     /// The echo of all blocks so far for the time of the block `sound`, with `response`; from the first sample to the last its strength goes from the
     /// first of `gains` to the second.
     #[target_feature(enable = "avx2,fma")]
-    pub fn block(&mut self, response: &[Spectrum], sound: &[f32; BLOCK], gains: [f32; 2]) -> &[f32; BLOCK] {
-        let Convolver { spectra, heard, newest, sums, parts } = self;
+    pub fn block<'a>(&mut self, response: &[Spectrum], sound: &[f32; BLOCK], gains: [f32; 2], scratch: &'a mut Scratch) -> &'a [f32; BLOCK] {
+        let Convolver { spectra, heard, newest } = self;
+        let Scratch { sums, parts } = scratch;
         let [parts, spare] = &mut **parts;
         let count = heard.len();
         *newest = (*newest + 1) % count.max(1);
@@ -252,14 +261,42 @@ mod tests {
         (0..blocks * BLOCK / 2).flat_map(|_| [noise(dice); 2]).collect()
     }
     fn echo(convolver: &mut Convolver, response: &[Spectrum], sound: &[f32], gains: [f32; 2]) -> Vec<f32> {
+        let mut scratch = Scratch::new();
         let blocks = sound.as_chunks().0.iter();
         // SAFETY: the tests need such a processor, as the game does.
-        blocks.flat_map(|block| unsafe { *convolver.block(response, block, gains) }).collect()
+        blocks.flat_map(|block| unsafe { *convolver.block(response, block, gains, &mut scratch) }).collect()
     }
     fn close(a: &[f32], b: &[f32], most: f32) {
         assert_eq!(a.len(), b.len());
         for (at, (a, b)) in a.iter().zip(b).enumerate() {
             assert!((a - b).abs() < most, "sample {at}: {a} is not {b}");
+        }
+    }
+
+    #[test]
+    fn scratch_follows_the_worker_and_the_echo_follows_the_room() {
+        let mut dice = Dice(37);
+        let response = spectra(&sound(&mut dice, 3));
+        let mut rooms = [Convolver::new(), Convolver::new()];
+        let mut references = [Convolver::new(), Convolver::new()];
+        let mut separate = [Scratch::new(), Scratch::new()];
+        let mut workers = [Scratch::new(), Scratch::new()];
+        for room in rooms.iter_mut().chain(&mut references) {
+            room.begin(response.len());
+        }
+        for step in 0..16 {
+            let room = step % 2;
+            let scratch = &mut workers[(step / 2) % 2];
+            scratch.sums.fill([f32::NAN; PART]);
+            scratch.parts.fill([[f32::NAN; POINTS]; 2]);
+            let input = if step < 5 { std::array::from_fn(|_| noise(&mut dice)) } else { [0.0; BLOCK] };
+            let gains = [0.5, 1.0];
+            // SAFETY: the tests need such a processor, as the game does.
+            unsafe {
+                let expected = references[room].block(&response, &input, gains, &mut separate[room]);
+                let actual = rooms[room].block(&response, &input, gains, scratch);
+                assert_eq!(actual, expected);
+            }
         }
     }
 

@@ -10,6 +10,25 @@ use super::super::testgpu::{Gpu, committed};
 use super::*;
 
 #[test]
+fn only_unused_unshared_copies_can_skip_the_present_fence() {
+    let copies = Arc::new(());
+    let pool = copies.clone();
+    let held = copies_for_present(&copies, 0, false).unwrap();
+    assert!(Arc::ptr_eq(&copies, &held));
+    drop(pool);
+    assert!(copies_for_present(&copies, 0, false).is_some());
+    drop(held);
+
+    let observer = Arc::downgrade(&copies);
+    assert!(copies_for_present(&copies, 0, false).is_some());
+    drop(observer);
+    assert!(copies_for_present(&copies, 0, true).is_some());
+    assert!(copies_for_present(&copies, 1, false).is_some());
+    assert!(copies_for_present(&copies, 3, true).is_some());
+    assert!(copies_for_present(&copies, 0, false).is_none());
+}
+
+#[test]
 fn a_pending_warp_slot_requires_proven_completion_even_after_waking() {
     for (after, ok) in [(41, false), (42, true), (43, true), (u64::MAX, false)] {
         let mut readings = [40, after].into_iter();

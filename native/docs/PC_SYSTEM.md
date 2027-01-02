@@ -198,13 +198,12 @@ given one change at a time: while a former one still waits, the next one does to
 
 The engine cuts the work of a frame into some 5,000 jobs of about 20 microseconds, for thirteen workers in two pools. A worker that finds none sleeps at
 once, and whoever has a new one wakes it. On a PC both together cost as much as such a job, and half of that is paid by the thread that has the job, often
-the one the frame waits for. So a worker looks on for 30 microseconds before it sleeps, and counts as awake meanwhile, so that nobody wakes another one for
+the one the frame waits for. So a worker can look on for 30 microseconds before it sleeps (`LARP_PC_JOB_LOOK=30`), and counts as awake meanwhile, so that nobody wakes another one for
 what it will find. In a drive through the city 1,069 jobs a frame were found so, and the times asleep went from about 1,350 to 283.
-With 8 processors or fewer (counted are those the process may use) they sleep at once, as the engine has it: all processors are busy there, and a worker that
-looks on keeps a thread with work from running. With 8 of 12 threads of a Ryzen 5 7500F that made 44.7 instead of 42.8 frames a second in the city and 55.7
+**By default they sleep at once**, as the engine has it: a worker that looks on keeps a thread with work from running. With 8 of 12 threads of a Ryzen 5 7500F that made 44.7 instead of 42.8 frames a second in the city and 55.7
 instead of 53.7 on a country road.
 
-`LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says how long and how many at once, `0` leaves it as the engine has it; several with commas between them take
+`LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says how long and how many at once, `0`, the default, leaves it as the engine has it; several with commas between them take
 turns of ten seconds, and the log tells them apart.
 
 ### The longest recording job first
@@ -234,9 +233,10 @@ frame's, which one was the last, and the longest ones.
 With the longest job first it is the lighting's job alone that says when a frame is recorded: in a drive through the city it was the last one done in 97 of
 100 frames, 10.7 of 11.0 ms, and the next longest takes 6.3. So two threads record it (`engine/halves.rs`).
 
-With the split enabled the engine queues two consecutive jobs. Both threads set up their own contexts. The first records ten steps and leaves
+The engine queues two consecutive jobs. Both threads set up their own contexts. The first records ten steps and leaves
 at the start of pass 0x45 (+0x15B4DC1). The second skips those steps and records the rest. The card runs their lists in job order.
-The scheduler treats the two parts as separate kinds and takes the first out of the ring before the second.
+The scheduler treats the two parts as separate kinds and takes the first out of the ring before the second. The first is short, so it
+goes by the time the second takes. Otherwise it would wait for its turn, and the second with it.
 
 Pass 0x45 can change a flag at +0x9DD8F64 through the call at +0x15B4E8A. Building table 4 at +0x15B5787 can read that flag. The two
 operations now run on the same thread in their original order. The numbers passed to +0x369A50 identify passes. The table bind here goes through +0x52D22E0.
@@ -246,7 +246,7 @@ at +0xFFD5A0 advances the same counter (+0x766B550) and writes the old value at 
 entirely on the second thread. It also keeps the light count and context bindings at +0x15B57E3 together with the later dispatches. The wait at
 +0x15B64FF only ordered CPU accesses. It could not carry bindings from one context to the other and is no longer needed.
 
-**The job stays whole by default.** With the previous cut, 27 to 30 of 100 pixels of a city view at noon were under a tenth of white, compared
+**The job is split by default.** With the previous cut, 27 to 30 of 100 pixels of a city view at noon were under a tenth of white, compared
 with 9 to 11 in the whole job. The cause of the pixel difference remains unconfirmed. The earlier cut needs the same comparison
 and new timings because it moves work to the second thread.
 

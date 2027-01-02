@@ -107,13 +107,12 @@ pub(super) struct Underway {
     landing: Landing,
     left: Arc<Left>,
     since: Instant,
-    number: u64,
 }
 
 impl Underway {
     /// (The renderer is asked at once where it goes: what a texture is read into is known by its address only until all of it is there.)
     pub(super) fn new(read: Read, left: Arc<Left>) -> Underway {
-        Underway { landing: landing(read.to, read.bytes as usize), read, left, since: Instant::now(), number: 0 }
+        Underway { landing: landing(read.to, read.bytes as usize), read, left, since: Instant::now() }
     }
 
     /// What it takes of the threads' time, more or less.
@@ -138,14 +137,20 @@ struct Lanes {
 impl Lanes {
     const PRICE: [u64; 3] = [1, 4, 16];
 
-    fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
+    fn add(&mut self, lane: usize, reads: Vec<Underway>) {
         // (One that had nothing to do cannot save up for later.)
         if self.waiting[lane].is_empty()
             && let Some(least) = (0..3).filter(|&other| !self.waiting[other].is_empty()).map(|other| self.paid[other]).min()
         {
             self.paid[lane] = self.paid[lane].max(least);
         }
-        self.waiting[lane].extend(reads);
+        let waiting = &mut self.waiting[lane];
+        // Keep normal growth for tiny batches and avoid retaining unused space from the caller.
+        if waiting.capacity() == 0 && reads.len() >= 4 && reads.len() == reads.capacity() {
+            *waiting = reads.into();
+        } else {
+            waiting.extend(reads);
+        }
     }
 
     fn waiting(&self) -> usize {
@@ -154,12 +159,11 @@ impl Lanes {
 
     /// Take only consecutive pieces at the front of this lane. Charge each one its usual share.
     fn behind(&mut self, lane: usize, first: &Read) -> Vec<Underway> {
-        const TOGETHER: u64 = 256 << 10;
         const GAP: u64 = 4 << 10;
         let mut all = Vec::new();
         let Some((file, from, mut end)) = first.piece() else { return all };
         while let Some((other, at, next_end)) = self.waiting[lane].front().and_then(|next| next.read.piece()) {
-            if !std::ptr::eq(file, other) || at < end || at - end > GAP || next_end - from > TOGETHER {
+            if !std::ptr::eq(file, other) || at < end || at - end > GAP || next_end - from > TOGETHER as u64 {
                 break;
             }
             let Some(next) = self.pop(lane) else { break };
@@ -351,6 +355,11 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Largest span of a joined file read.
+const TOGETHER: usize = 256 << 10;
+/// Shared idle allowance for compressed input and texture cache probes.
+const KEPT: usize = 16 << 20;
+
 /// What a thread keeps for its reads.
 #[derive(Default)]
 struct Room {
@@ -364,8 +373,11 @@ struct Room {
 
 impl Room {
     /// Share one idle allowance between file input and the texture cache probe. Keep the smaller warm buffer.
-    fn tidy(&mut self) {
-        const KEPT: usize = 16 << 20;
+    fn tidy(&mut self, packed_before: usize) {
+        // Discard the input that doubling would have put over budget, before weighing the cache probe.
+        if packed_before > KEPT / 2 && self.packed.capacity() > packed_before {
+            self.packed = Vec::new();
+        }
         for buffer in [&mut self.packed, &mut self.other] {
             if buffer.capacity() > KEPT {
                 *buffer = Vec::new();
@@ -395,9 +407,22 @@ impl<T: Into<String>> From<T> for Wrong {
     }
 }
 
+/// Keep normal growth until doubling would exceed the largest possible read.
+fn joined(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
+    if bytes > buffer.capacity() && bytes <= TOGETHER && buffer.capacity() > TOGETHER / 2 {
+        buffer.reserve_exact(TOGETHER - buffer.len());
+    }
+    part(buffer, bytes)
+}
+
 /// The first so many bytes of a buffer, which grows for them.
 fn part(buffer: &mut Vec<u8>, bytes: usize) -> &mut [u8] {
     if buffer.len() < bytes {
+        // No spare capacity if either the request or doubling would exceed the idle limit.
+        let cap = buffer.capacity();
+        if bytes > cap && (bytes > KEPT || cap > KEPT / 2) {
+            buffer.reserve_exact(bytes - buffer.len());
+        }
         buffer.resize(bytes, 0);
     }
     &mut buffer[..bytes]
@@ -427,8 +452,8 @@ impl Reads {
         {
             let mut places = lock(&self.places);
             for (underway, number) in reads.iter_mut().zip(first..) {
-                underway.number = number;
-                if matches!(underway.landing, Landing::There) {
+                if let Landing::There(slot) = &mut underway.landing {
+                    *slot = number;
                     places.add(underway.read.to, number, underway.read.bytes as usize);
                 }
             }
@@ -436,7 +461,7 @@ impl Reads {
         let n = reads.len();
         let waiting = {
             let mut lanes = lock(&self.lanes);
-            lanes.add(lane, reads.into_iter());
+            lanes.add(lane, reads);
             lanes.waiting()
         };
         if n == 1 { self.more.notify_one() } else { self.more.notify_all() }
@@ -462,8 +487,8 @@ impl Reads {
         }
         let mut places = lock(&self.places);
         for read in &dropped[first..] {
-            if matches!(read.landing, Landing::There) {
-                places.remove(read.read.to, read.number);
+            if let Landing::There(number) = read.landing {
+                places.remove(read.read.to, number);
             }
             left.one_less(false);
         }
@@ -514,7 +539,7 @@ impl Reads {
             return;
         };
         let mut together = std::mem::take(&mut room.together);
-        let bytes = part(&mut together, (end - from) as usize);
+        let bytes = joined(&mut together, (end - from) as usize);
         let began = Instant::now();
         let read = file.read(from, bytes).is_ok();
         self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -530,15 +555,18 @@ impl Reads {
     }
 
     fn finish(&self, underway: Underway, had: Option<&[u8]>, room: &mut Room) {
-        let Underway { read, landing, left, number, since } = underway;
-        let there = matches!(landing, Landing::There);
+        let Underway { read, landing, left, since } = underway;
+        let number = match landing {
+            Landing::There(n) => Some(n),
+            _ => None,
+        };
         let ok = !matches!(landing, Landing::Across) && self.do_it(&read, had, room, since);
         self.counts.reads.fetch_add(1, Relaxed);
         if !ok {
             self.counts.failed.fetch_add(1, Relaxed);
         }
         landed(landing, read.bytes as usize, ok);
-        if there {
+        if let Some(number) = number {
             lock(&self.places).remove(read.to, number);
         }
         left.one_less(ok);
@@ -555,6 +583,7 @@ impl Reads {
         }
         // SAFETY: the place is the engine's for this read, or the renderer's, which has as many bytes; nobody else touches it until it has landed.
         let out = unsafe { std::slice::from_raw_parts_mut(read.to as *mut u8, read.bytes as usize) };
+        let packed_before = room.packed.capacity();
         // Retry damaged pieces individually before bypassing the Windows cache.
         let mut done = self.unpacked(read, had, out, room, since);
         if matches!(done, Err(Wrong::Damaged(_))) {
@@ -578,7 +607,7 @@ impl Reads {
                 Err(error) => Err(Wrong::Gone(format!("{why}; direct read failed: {error}"))),
             };
         }
-        room.tidy();
+        room.tidy(packed_before);
         match done {
             Ok(n) => {
                 out[n..].fill(0);

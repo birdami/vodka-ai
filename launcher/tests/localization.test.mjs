@@ -96,6 +96,33 @@ test('Aspect controls and display hints are translated in every locale', async (
   }
 })
 
+test('Installing, updating and removing VIrage is translated in every locale', async () => {
+  const page = read('../src/pages/benchmark.ts')
+  const keys = [
+    'Install VIrage', 'Install VIrage?', 'Update to {0}', 'Update VIrage?', 'Remove VIrage {0}?', 'VIrage is up to date.', 'VIrage {0} is available ({1}).',
+    'VIrage is optional and not installed yet. Install it to run benchmarks.', 'Your saved benchmark runs and reports will be kept.',
+    'VIrage is an optional download from GitHub and is checked against its SHA256SUMS.',
+    'VIrage {0} ({1}) is an optional tool by other authors. The launcher downloads it from github.com/VIrage-bench/VIrage and checks it against its SHA256SUMS.',
+  ]
+  const messages = [
+    'Close the game before changing VIrage.', 'VIrage is in use. Close it and try again.',
+    'The newest VIrage needs a newer launcher. Update Vodka Continued first.', 'The VIrage release changed. Check for updates again.',
+  ]
+  const rust = read('../src-tauri/src/benchmark.rs') + read('../src-tauri/src/main.rs')
+  for (const key of keys) assert.ok(page.includes(`'${key}'`), key)
+  for (const message of messages) assert.ok(rust.includes(`"${message}"`), message)
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    const catalog = (await import('../src/locales/' + lang + '.ts')).default
+    for (const key of [...keys, ...messages]) {
+      assert.ok(catalog[key] && catalog[key] !== key, lang + ' ' + key)
+      assert.deepEqual(catalog[key].match(/\{\d\}/g)?.sort(), key.match(/\{\d\}/g)?.sort(), lang + ' ' + key)
+    }
+    for (const message of messages) assert.equal(backendText(message), catalog[message])
+  }
+  await setLanguage('en', null)
+})
+
 test('memory channel messages are translated in every locale', async () => {
   const title = 'Memory channels'
   const multi = 'Memory channels: {0} modules in {1} channels.'
@@ -462,7 +489,11 @@ test('texture controls explain defaults and retain numeric values in every langu
   }), field.key)
   assert.equal(bias.placeholder, 'Default (off)')
   assert.match(bias.description, /-0\.5 to -1\.0.*shimmer/)
-  assert.match(stream.description, /streaming memory in MB.*Leave blank/)
+  assert.equal(stream.description, settingCopy.streamBudget.description)
+  assert.match(stream.description, /streaming budget in MB.*Leave blank to use the automatic limit/)
+  for (const source of ['../src/controls.ts', '../src/pages/settings/copy.ts']) {
+    assert.ok(!read(source).includes('Leave blank for best quality'), source)
+  }
   assert.deepEqual(Object.values(decorationResolution.choices), [
     '0 (Full resolution)', '1 (Half)', '2 (Quarter)', '3 (One eighth)',
   ])

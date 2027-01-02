@@ -640,7 +640,7 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
   }
   if (state.process.active && !wasActive) {
     resetLiveMetrics(state.process.kind)
-    if (state.process.kind === 'shaders') beginPreparation()
+    if (state.process.kind === 'shaders' || state.process.kind === 'play') beginPreparation()
   }
   // Native prepared shaders first: each part has its own clock.
   if (state.process.active && wasPreparing !== !!state.process.preparing) {

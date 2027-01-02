@@ -1,9 +1,24 @@
+// VODKA Continued, 2026-12-31. Check late failures of the count-only walk.
 use super::super::files::tests::{Folder, bytes, packed, stream as packed_stream, threads};
 use super::*;
 
 fn count(stream: *mut Stream) -> (u32, bool) {
     // SAFETY: a stream of the test's.
     unsafe { ((*stream).count.load(Relaxed), (*stream).handed_in.load(Relaxed)) }
+}
+
+#[test]
+fn a_partial_final_block_cancels_the_entire_read_count() {
+    let folder = Folder::new("read-count");
+    let parts = [(0, bytes(4096, 1)), (8, bytes(8192, 2))];
+    let file = folder.file("a.bin", &packed(&parts));
+    let count = |at, size| reads_for(0, std::ptr::null_mut(), file, at, size);
+    assert_eq!(count(100, 12_288 - 100), 2);
+    assert_eq!(count(0, 12_287), 0);
+    assert_eq!(count(0, 12_289), 0);
+    assert_eq!(count(u64::MAX, 1), 0);
+    assert_eq!(count(0, 0), 0);
+    assert_eq!(count(4096, 8192), 1);
 }
 
 /// Parts of files, as the engine's streaming asks for them: queued, handed in, asked about until they are there.

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-31. Release completed mirrored upload references on quiet turns.
 //! What the processor writes for the card where it cannot write the card's memory in place: without Resizable BAR ([`super::space::in_place`]).
 //!
 //! Then a heap of the title's space lies on the card alone, and has a twin of the same size in ordinary memory. The processor writes there, and says
@@ -6,6 +7,7 @@
 //!
 //! The twin is not a ring: a second write to the same bytes may overtake the copy of the first. That is right for the reason writing in place is: the
 //! engine never writes what a list in flight still reads.
+// VODKA Continued, 2026-12-31. Detach an idle mirror only after its copies and pending writes have cleared.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Mutex, MutexGuard};
@@ -48,6 +50,10 @@ fn completed(value: u64) -> Result<u64, String> {
 }
 
 impl<C, R> Batches<C, R> {
+    fn idle(&self) -> bool {
+        self.unsignaled.is_none() && self.ready == self.sent.len()
+    }
+
     fn check_signal(&self) -> Result<(), String> {
         if self.unsignaled.is_some() {
             return Err("a previous mirrored upload could not signal its fence".into());
@@ -81,6 +87,27 @@ impl<C, R> Batches<C, R> {
         if self.unsignaled.is_some() && !removed() {
             std::mem::forget(self.unsignaled.take());
         }
+    }
+
+    fn pending(&self) -> Option<u64> {
+        if self.unsignaled.is_some() {
+            return None;
+        }
+        let next = self.sent.get(self.ready)?.value;
+        (next != 0 && next != u64::MAX).then_some(next)
+    }
+
+    /// Detach at most eight pairs from this completed batch. A submission can finish the rest.
+    fn retire(&mut self, serial: u64) -> Option<[Option<R>; 16]> {
+        if self.pending()? != serial {
+            return None;
+        }
+        let batch = self.sent.get_mut(self.ready)?;
+        let pins = std::array::from_fn(|_| batch.of.pop());
+        if batch.of.is_empty() {
+            self.ready += 1;
+        }
+        Some(pins)
     }
 
     fn visit(&mut self, done: u64, fresh: bool, short: bool) -> Result<Option<C>, String> {
@@ -231,6 +258,25 @@ impl Twins {
         discard(&mut lock(&self.fresh).ranges, cpu, cpu + old.len);
     }
 
+    /// Only detach a whole idle twin. Never wait behind a copy or take its pending writes.
+    pub(super) fn take_idle(&self, cpu: usize, len: usize, card: &ID3D12Resource) -> Option<(ID3D12Resource, ID3D12Resource)> {
+        let batches = self.batches.try_lock().ok()?;
+        if !batches.idle() {
+            return None;
+        }
+        let mut all = self.all.try_lock().ok()?;
+        let old = all.get(&cpu)?;
+        if old.skip != 0 || old.len != len || old.card.as_raw() != card.as_raw() {
+            return None;
+        }
+        let fresh = self.fresh.try_lock().ok()?;
+        if fresh.stopped || !fresh.ranges.is_empty() {
+            return None;
+        }
+        let twin = all.remove(&cpu)?;
+        Some((twin.card, twin.own))
+    }
+
     /// The processor wrote some bytes of a twin, all in one.
     pub(super) fn written(&self, cpu: usize, len: usize) {
         if len == 0 {
@@ -309,6 +355,25 @@ impl Twins {
         self.bytes.fetch_add(bytes, Relaxed);
         drop(batches);
         completed(self.done())
+    }
+
+    /// The last copy may finish after the last visit. Leave submissions and registrations alone.
+    pub(super) fn retire_completed(&self) {
+        let Some(serial) = self.batches.try_lock().ok().and_then(|b| b.pending()) else { return };
+        let done = self.done();
+        if done == u64::MAX || done < serial || self.removed() {
+            return;
+        }
+        // Query the driver and release both buffers outside the submission lock.
+        let pins = {
+            let Ok(mut batches) = self.batches.try_lock() else { return };
+            let Ok(writes) = self.fresh.try_lock() else { return };
+            if writes.stopped {
+                return;
+            }
+            batches.retire(serial)
+        };
+        drop(pins);
     }
 
     fn done(&self) -> u64 {
@@ -417,6 +482,29 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_turn_detaches_only_the_observed_copy_and_limits_the_drop() {
+        let shared = Rc::new(0);
+        let first = Sent { value: 7, commands: 1, of: vec![shared.clone(); 18] };
+        let second = Sent { value: 8, commands: 2, of: vec![shared.clone(); 2] };
+        let mut batches = Batches { sent: VecDeque::from([first, second]), ready: 0, unsignaled: None };
+        let serial = batches.pending().unwrap();
+        let pins = batches.retire(serial).unwrap();
+        assert_eq!(batches.sent[0].of.len(), 2);
+        assert_eq!(Rc::strong_count(&shared), 21);
+        drop(pins);
+        assert_eq!(Rc::strong_count(&shared), 5);
+        assert_eq!(batches.visit(7, true, false).unwrap(), Some(1));
+        assert!(batches.retire(serial).is_none());
+        assert_eq!(Rc::strong_count(&shared), 3);
+        batches.unsignaled = Some(Sent { value: 9, commands: 3, of: Vec::new() });
+        assert!(batches.retire(8).is_none());
+        batches.unsignaled = None;
+        drop(batches.retire(8).unwrap());
+        assert_eq!(Rc::strong_count(&shared), 1);
+        assert_eq!(batches.visit(8, true, false).unwrap(), Some(2));
+    }
+
+    #[test]
     fn intervening_batch_keeps_its_own_references_after_prefix_retirement() {
         let shared = Rc::new(());
         let first = Sent { value: 1, commands: 10, of: vec![shared.clone()] };
@@ -513,6 +601,22 @@ mod tests {
             drop(batches);
             assert_eq!(dropped.get(), removed);
         }
+    }
+
+    #[test]
+    fn idle_copies_require_a_completed_prefix_and_no_failed_signal() {
+        let mut batches = Batches { sent: VecDeque::new(), ready: 0, unsignaled: None };
+        assert!(batches.idle());
+        for value in [1, 2] {
+            batches.submit(Sent { value, commands: (), of: vec![value] }, || {}, || Ok(()), || false).unwrap();
+        }
+        for done in [0, 1, 2] {
+            batches.visit(done, false, false).unwrap();
+            assert_eq!(batches.idle(), done == 2);
+        }
+        let failed = Sent { value: 3, commands: (), of: vec![3] };
+        assert!(batches.submit(failed, || {}, || Err("signal".into()), || false).is_err());
+        assert!(!batches.idle());
     }
 
     #[test]

@@ -1,3 +1,8 @@
+// VODKA Continued, 2026-12-31. Keep cache offsets in disk order in the directory.
+// VODKA Continued, 2026-12-31. Check the header in place as in Classic DirectStorage (GIMZZY and contributors, GPL-3.0-or-later).
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/b7669275c4dc27c9e1a93ff6dfdb7a3cd4fe6192
+// VODKA Continued, 2026-12-30. Check the failed record like skuzadev's Classic DirectStorage cache (GPL-3.0-or-later).
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/53c629f81526c95ebc18a9abc5e32ee6186f2ed9
 // VODKA Continued, 2026-12-29. Read complete index records in batches as in Classic DirectStorage (GIMZZY and contributors, GPL-3.0-or-later).
 // https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/b7669275c4dc27c9e1a93ff6dfdb7a3cd4fe6192
 // VODKA Continued, 2026-12-27. Skip copies beyond the texture store limit, following skuzadev's BCPack check (GPL-3.0-or-later).
@@ -62,13 +67,18 @@ impl Key {
 /// Where a texture lies in the data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Place {
-    at: u64,
+    // Keep the full offset in disk order without padding every map entry to eight-byte alignment.
+    offset: [u8; 8],
     name: u32,
     bytes: u32,
     sum: u32,
 }
 
 impl Place {
+    fn at(&self) -> u64 {
+        u64::from_le_bytes(self.offset)
+    }
+
     /// With its head.
     fn all(&self) -> usize {
         HEAD + self.name as usize + self.bytes as usize
@@ -77,7 +87,7 @@ impl Place {
     fn entry(&self, key: &Key) -> [u8; ENTRY] {
         let mut entry = [0; ENTRY];
         entry[..KEY].copy_from_slice(&key.0);
-        entry[KEY..KEY + 8].copy_from_slice(&self.at.to_le_bytes());
+        entry[KEY..KEY + 8].copy_from_slice(&self.offset);
         for (place, word) in entry[KEY + 8..].chunks_exact_mut(4).zip([self.name, self.bytes, self.sum]) {
             place.copy_from_slice(&word.to_le_bytes());
         }
@@ -89,12 +99,13 @@ impl Place {
     /// Nothing: this is no whole entry.
     fn of(entry: &[u8]) -> Option<(Key, Place)> {
         let word = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap_or_default());
-        let place = Place { at: u64::from(word(KEY)) | u64::from(word(KEY + 4)) << 32, name: word(KEY + 8), bytes: word(KEY + 12), sum: word(KEY + 16) };
+        let offset = entry[KEY..KEY + 8].try_into().ok()?;
+        let place = Place { offset, name: word(KEY + 8), bytes: word(KEY + 12), sum: word(KEY + 16) };
         (crc32(0, &entry[..ENTRY - 4]) == word(ENTRY - 4)).then_some((Key(entry[..KEY].try_into().ok()?), place))
     }
 }
 
-/// With an empty payload this gives just the head for checking a read.
+/// The header and payload to write together.
 fn record(key: &Key, name: &str, bytes: &[u8]) -> Vec<u8> {
     [&MARK.to_le_bytes(), &(name.len() as u32).to_le_bytes(), &key.0[..], name.as_bytes(), bytes].concat()
 }
@@ -187,8 +198,8 @@ fn restore_index(mut entries: impl io::Read, bytes: u64, there: u64, known: &mut
         let take = left.min(BATCH as u64) as usize;
         entries.read_exact(&mut buffer[..take])?;
         for (key, place) in buffer[..take].chunks_exact(ENTRY).filter_map(Place::of) {
-            let end = place.at.saturating_add(place.all() as u64);
-            if place.at >= START as u64 && end <= there {
+            let end = place.at().saturating_add(place.all() as u64);
+            if place.at() >= START as u64 && end <= there {
                 // (A later one of the same key was written because there was something wrong with the first.)
                 known.insert(key, place);
                 data_end = data_end.max(end);
@@ -257,15 +268,26 @@ impl Store {
         let there = &mut room[..all];
         let right = bytes <= out.len()
             && place.name as usize == name.len()
-            && self.data.read(place.at, there).is_ok()
-            && there[..all - bytes] == record(key, name, &[])
+            && self.data.read(place.at(), there).is_ok()
+            && there[..4] == MARK.to_le_bytes()
+            && there[4..8] == place.name.to_le_bytes()
+            && there[8..HEAD] == key.0
+            && &there[HEAD..all - bytes] == name.as_bytes()
             && crc32(0, &there[all - bytes..]) == place.sum;
         if !right {
-            self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);
+            self.forget(key, place);
             return None;
         }
         out[..bytes].copy_from_slice(&there[all - bytes..]);
         Some(bytes)
+    }
+
+    /// Another reader may already have replaced the failed record.
+    fn forget(&self, key: &Key, failed: Place) {
+        let mut known = self.known.write().unwrap_or_else(|e| e.into_inner());
+        if known.get(key) == Some(&failed) {
+            known.remove(key);
+        }
     }
 
     /// Keeps these for the next time, if there is time to write them.
@@ -322,7 +344,7 @@ impl Store {
                 continue;
             }
             let bytes = item.bytes();
-            let place = Place { at: end, name: item.name as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
+            let place = Place { offset: end.to_le_bytes(), name: item.name as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
             write_at(&files.data, &item.record, end)?;
             end += item.record.len() as u64;
             entries.extend_from_slice(&place.entry(&key));

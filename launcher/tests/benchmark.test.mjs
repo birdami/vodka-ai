@@ -14,7 +14,7 @@ function load(file, bindings, result) {
 
 function fixture(overrides = {}) {
   const calls = []
-  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '1.0.0', runs: [] }
+  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: true, virageVersion: '1.1.2', runs: [] }
   const options = modules.find(module => module.fileName === 'render.ts').statements
     .find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'resolutionOptions')
   const resolutionOptions = runInNewContext(launcherScript(options.getText() + '\n;resolutionOptions'), {
@@ -22,16 +22,20 @@ function fixture(overrides = {}) {
   })
   const api = load('pages/benchmark.ts', {
     resolutionOptions,
-    esc: String, t: String, tx: String, formatChoiceLabel: String, getLanguage: () => 'en',
-    isBusyProcess: () => false, shadersReady: () => true, icons: {}, virageIcon: '',
+    esc: String, t: String, tx: (source, ...args) => args.reduce((text, arg, i) => text.replace(`{${i}}`, arg), source),
+    formatChoiceLabel: String, getLanguage: () => 'en',
+    isBusyProcess: () => false, pathsReady: () => true, requiredSetupFailure: () => undefined, shadersReady: () => true, nativeShadersReady: () => true, icons: {}, virageIcon: '',
     config: { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x' } },
     values: {}, confirmAction: async () => true,
     openBenchmarkRun: async id => calls.push(['open', id]),
     deleteBenchmarkRun: async id => calls.push(['delete', id]),
+    checkVirageUpdate: async () => { calls.push(['check']); return { installedVersion: '1.0.0', latestVersion: '1.1.2', sizeBytes: 11643017, updateAvailable: true } },
+    installVirage: async version => { calls.push(['install', version]); return version },
+    removeVirage: async () => calls.push(['remove']),
     benchmarkHistory: async () => idle, updateChrome() {}, definitions: new Map(),
     flushPendingWrites: async () => calls.push('flush'), startBenchmark: async () => calls.push('start'),
     ...overrides,
-  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start, selectable, unavailableReason, reportRuns })')
+  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start, watchWaiting, checkUpdate, installOrUpdate, uninstall, selectable, unavailableReason, reportRuns })')
   api.page.history = { ...idle }
   return { ...api, calls }
 }
@@ -46,16 +50,68 @@ test('Benchmark variants show all output groups and keep the selected size', () 
   assert.match(select, /value="2160x1440" selected/)
 })
 
-test('Benchmark explains the initial download and distinguishes it from running and stopping', () => {
-  const { page, renderBenchmark } = fixture()
-  assert.match(renderBenchmark(), /First run downloads VIrage/)
+test('VIrage is optional and can be installed, checked, updated, and removed', async () => {
+  const { page, renderBenchmark, checkUpdate, installOrUpdate, uninstall, start, calls } = fixture()
+  Object.assign(page.history, { virageInstalled: false, virageVersion: null })
+  let html = renderBenchmark()
+  assert.match(html, /data-bench-install/)
+  assert.match(html, /data-bench-start disabled/)
+  assert.match(html, /optional download from GitHub/)
+  await start()
+  assert.deepEqual(calls, [])
+
+  await installOrUpdate(false)
+  assert.deepEqual(calls, [['check'], ['install', '1.1.2']])
+
   Object.assign(page.history, { active: true, downloading: true })
   assert.match(renderBenchmark(), /Downloading VIrage…/)
-  assert.doesNotMatch(renderBenchmark(), /First run downloads/)
-  Object.assign(page.history, { downloading: false, virageInstalled: true })
+  Object.assign(page.history, { active: false, downloading: false, virageInstalled: true, virageVersion: '1.0.0' })
+  assert.match(renderBenchmark(), /Check for updates/)
+  assert.match(renderBenchmark(), /data-bench-uninstall/)
+
+  await checkUpdate()
+  html = renderBenchmark()
+  assert.match(html, /Update to 1\.1\.2/)
+  assert.match(html, /VIrage 1\.1\.2 is available/)
+  await installOrUpdate(true)
+  assert.deepEqual(calls.at(-1), ['install', '1.1.2'])
+
+  await uninstall()
+  assert.deepEqual(calls.at(-1), ['remove'])
+
+  Object.assign(page.history, { active: true, downloading: false })
   assert.match(renderBenchmark(), /Running…/)
   page.stopping = true
   assert.match(renderBenchmark(), /Stopping…/)
+})
+
+test('A failed VIrage check or update says why and keeps the installed version usable', async () => {
+  const failures = { check: 'Could not download release metadata. Connection failed.', install: 'SHA-256 mismatch' }
+  const { page, renderBenchmark, checkUpdate, installOrUpdate } = fixture({
+    backendText: String,
+    checkVirageUpdate: async () => { throw failures.check },
+    installVirage: async () => { throw failures.install },
+  })
+  assert.equal(await checkUpdate(), undefined)
+  let html = renderBenchmark()
+  assert.match(html, /role="alert">Could not download release metadata/)
+  assert.doesNotMatch(html, /data-bench-start disabled/)
+  page.updateError = ''
+  page.update = { installedVersion: '1.1.1', latestVersion: '1.1.2', sizeBytes: 1, updateAvailable: true }
+  await installOrUpdate(true)
+  assert.equal(page.installing, false)
+  html = renderBenchmark()
+  assert.match(html, /SHA-256 mismatch/)
+  assert.match(html, /data-bench-update/)
+  assert.doesNotMatch(html, /data-bench-start disabled/)
+
+  // Offline without VIrage: the reason shows beside the Install button.
+  Object.assign(page, { error: '', update: undefined })
+  Object.assign(page.history, { virageInstalled: false, virageVersion: null })
+  await installOrUpdate(false)
+  html = renderBenchmark()
+  assert.match(html, /role="alert">Could not download release metadata/)
+  assert.equal(html.match(/data-bench-install/g).length, 1)
 })
 
 test('Native needs its own preparation and labels runs independently of the current selection', async () => {
@@ -70,11 +126,12 @@ test('Native needs its own preparation and labels runs independently of the curr
     hardware: { gpu: 'fixture' }, boot: { appVersion: '1' }, pathStates: { cacheDir: { state: 'ready' } },
     localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
   }
-  const prepare = () => load('preparation.ts', { ...bindings }, '({ beginPreparation, finishPreparation, shadersReady })')
+  const prepare = () => load('preparation.ts', { ...bindings }, '({ beginPreparation, finishPreparation, shadersReady, nativeShadersReady })')
   const preparation = prepare()
+  let compiled = null
   const { page, refresh, renderBenchmark, renderDetail } = fixture({
-    config, shadersReady: preparation.shadersReady,
-    benchmarkHistory: async () => ({ active: false, cacheReady: true, runs: [] }),
+    config, shadersReady: preparation.shadersReady, nativeShadersReady: preparation.nativeShadersReady,
+    benchmarkHistory: async () => ({ active: false, cacheReady: true, nativeReady: compiled, virageInstalled: true, virageVersion: '1.1.2', runs: [] }),
   })
   await refresh()
   assert.match(renderBenchmark(), /Benchmark · Native/)
@@ -88,8 +145,11 @@ test('Native needs its own preparation and labels runs independently of the curr
   }
   preparation.beginPreparation()
   preparation.finishPreparation()
-  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
   assert.equal(prepare().shadersReady(), true)
+  assert.match(renderBenchmark(), /data-bench-start disabled/, 'Prepare Shaders alone compiles nothing for the driver')
+  compiled = 1000
+  await refresh()
+  assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
   const run = { id: 'run-2', started: 2, variant: 0, repeat: 1, track: 'atlantic', passes: [], settings: { renderer: 'native' } }
   page.history.runs = [run]
   config.launch.renderer = 'normal'
@@ -98,12 +158,67 @@ test('Native needs its own preparation and labels runs independently of the curr
   assert.match(renderDetail({ ...run, settings: {} }), /Legacy · /)
 })
 
-test('A populated cache unlocks a restarted launcher and profile changes only add a hint', async () => {
-  const { page, renderBenchmark, refresh } = fixture({
-    shadersReady: () => false,
-    benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', runs: [] }),
+test('Native asks for a start of the game until its shaders are compiled', async () => {
+  const storage = new Map()
+  const hardware = { gpu: 'RTX 4090', driverVersion: '621.47' }
+  const config = {
+    paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' },
+    launch: { console: 'series-x', renderer: 'native' },
+  }
+  const { nativeShadersReady } = load('preparation.ts', {
+    state: undefined, config, hardware, localStorage: { getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v) },
+  }, '({ nativeShadersReady })')
+  let compiled = null
+  let asked = 0
+  const { page, refresh, start, watchWaiting, renderBenchmark, calls } = fixture({
+    config, hardware, nativeShadersReady,
+    benchmarkHistory: async () => { asked++; return { active: false, cacheReady: false, nativeReady: compiled, virageInstalled: true, virageVersion: '1.1.2', runs: [] } },
   })
-  assert.match(renderBenchmark(), /data-bench-start disabled/)
+  const disabled = () => /data-bench-start disabled/.test(renderBenchmark())
+  await refresh()
+  assert.equal(disabled(), true)
+  assert.match(renderBenchmark(), /⚠️<\/span> Run the game first: your graphics driver has not compiled the shader pipelines yet/)
+  assert.match(renderBenchmark(), /data-process="play"/)
+  assert.doesNotMatch(renderBenchmark(), /data-process="shaders"/)
+  await start()
+  assert.deepEqual(calls, [], 'a blocked benchmark does not start')
+
+  // The game has been started and closed while the page stayed open.
+  compiled = 1000
+  await watchWaiting()
+  assert.equal(disabled(), false)
+  assert.doesNotMatch(renderBenchmark(), /data-process="play"/)
+  const before = asked
+  await watchWaiting()
+  assert.equal(asked, before, 'nothing is asked for once it is ready')
+
+  // Another driver has not compiled anything until a start of the game says so again.
+  hardware.driverVersion = '617.42'
+  assert.equal(disabled(), true)
+  compiled = 2000
+  await watchWaiting()
+  assert.equal(disabled(), false)
+
+  // Legacy keeps its own condition.
+  compiled = null
+  await refresh()
+  config.launch.renderer = 'normal'
+  assert.equal(disabled(), false)
+  assert.doesNotMatch(renderBenchmark(), /data-process="play"/)
+})
+
+test('A populated cache does not stand in for prepared shaders, and profile changes only add a hint', async () => {
+  const { renderBenchmark: blocked, refresh: reread } = fixture({
+    shadersReady: () => false,
+    benchmarkHistory: async cacheDir => ({ active: false, cacheReady: cacheDir === 'cache', virageInstalled: true, virageVersion: '1.1.2', runs: [] }),
+  })
+  await reread()
+  // Health would still say "Not checked" here, so Start stays off and offers the same preparation.
+  assert.match(blocked(), /data-bench-start disabled/)
+  assert.match(blocked(), /data-process="shaders"/)
+
+  // The current settings are prepared; no other profile is.
+  const { page, renderBenchmark, refresh } = fixture({ shadersReady: profile => profile === undefined })
   await refresh()
   assert.doesNotMatch(renderBenchmark(), /data-bench-start disabled/)
   assert.match(renderBenchmark(), /Frame generation is always off/)
@@ -245,4 +360,63 @@ test('A closed game window is told apart from a crash during the flight', () => 
   const detail = code => renderDetail({ id: 'a', passes: [], settings: {}, duration: 60, message: `Victory exited during flyover (${code}) (VIrage failed (exit code: 13))` })
   assert.match(detail(0), /The game window was closed/)
   assert.doesNotMatch(detail(3221225477), /The game window was closed/)
+})
+
+test('Start stays off while any condition is not met, and says each one under the button', () => {
+  const ready = () => ({ active: false, cacheReady: false, downloading: false, virageInstalled: true, virageVersion: '1.0.0', runs: [] })
+  const draw = overrides => {
+    const made = fixture(overrides)
+    made.page.history = ready()
+    return made.renderBenchmark()
+  }
+  assert.doesNotMatch(draw({}), /data-bench-start disabled|bench-blocked/)
+  for (const [overrides, said] of [
+    [{ pathsReady: () => false }, /Choose the game, VODKA and data folders/],
+    [{ requiredSetupFailure: () => ({ status: 'bad' }) }, /Finish the required setup first/],
+    [{ updateInstalling: true }, /Wait for the installation to finish/],
+    [{ runtimeBusy: true }, /Wait for the installation to finish/],
+    [{ setupBusy: 'setup' }, /Wait for the installation to finish/],
+    [{ runtimeAuto: { active: true } }, /Wait for the installation to finish/],
+    [{ process: { active: true, kind: 'shaders' } }, /Wait for shader preparation to finish/],
+    [{ isBusyProcess: () => true }, /Close the game before starting VIrage/],
+    [{ shadersReady: () => false }, /Prepare shaders before benchmarking/],
+  ]) {
+    const drawn = draw(overrides)
+    assert.match(drawn, /data-bench-start disabled/, String(said))
+    assert.match(drawn, /data-bench-start[^]*<\/button><\/div><div class="bench-blocked"[^>]*><p><span aria-hidden="true">⚠️<\/span>/)
+    assert.match(drawn, said)
+  }
+  // Two at once are both said.
+  const both = draw({ updateInstalling: true, shadersReady: () => false })
+  assert.equal(both.match(/⚠️/g).length, 2)
+})
+
+test('Native with compiled pipelines still waits while Health says the shaders are not checked', async () => {
+  const config = { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x', renderer: 'native' } }
+  const made = fixture({ config, shadersReady: () => false, benchmarkHistory: async () => ({ active: false, cacheReady: true, nativeReady: 1000, virageInstalled: true, virageVersion: '1.1.2', runs: [] }) })
+  await made.refresh()
+  assert.match(made.renderBenchmark(), /data-bench-start disabled/)
+  assert.match(made.renderBenchmark(), /Prepare shaders before benchmarking/)
+  assert.doesNotMatch(made.renderBenchmark(), /Run the game first/)
+})
+
+test('After a Fast preparation Legacy may start, and is told that the pipelines are built during the run', () => {
+  const draw = (renderer, prepareMode, overrides = {}) => {
+    const config = { paths: { gameDir: 'game', larpExe: 'core', dataDir: 'data', cacheDir: 'cache' }, launch: { console: 'series-x', renderer, prepareMode } }
+    const made = fixture({ config, ...overrides })
+    made.page.history = { active: false, cacheReady: false, nativeReady: 1000, downloading: false, virageInstalled: true, virageVersion: '1.0.0', runs: [] }
+    made.page.historyCacheDir = 'cache'
+    return made.renderBenchmark()
+  }
+  const fast = draw('normal', 'fast')
+  assert.doesNotMatch(fast, /data-bench-start disabled/)
+  assert.match(fast, /data-bench-start[^]*<div class="bench-blocked"[^>]*><p><span aria-hidden="true">⚠️<\/span> Fast shader preparation: the pipelines are built during the run/)
+  assert.doesNotMatch(draw('normal', 'full'), /bench-blocked/)
+  assert.doesNotMatch(draw('normal', 'balanced'), /bench-blocked/)
+  // Native's pipelines are waited for, so there is nothing to warn of.
+  assert.doesNotMatch(draw('native', 'fast'), /bench-blocked/)
+  // Before the preparation it is what Start waits for that is said.
+  const unprepared = draw('normal', 'fast', { shadersReady: () => false })
+  assert.match(unprepared, /data-bench-start disabled/)
+  assert.doesNotMatch(unprepared, /Fast shader preparation/)
 })

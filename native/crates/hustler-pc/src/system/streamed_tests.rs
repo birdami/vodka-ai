@@ -234,6 +234,47 @@ fn memory_waits_a_while_for_the_next() {
 }
 
 #[test]
+fn a_failed_commit_releases_only_the_requested_pages() {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualFree, VirtualQuery};
+
+    let mut p = pool(8 * PAGE, 8 * PAGE);
+    let state = |at: usize| {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a plain query into a local structure.
+        assert_ne!(unsafe { VirtualQuery(Some(at as *const _), &mut info, size_of_val(&info)) }, 0);
+        info.State
+    };
+    p.kept.most = 3;
+    for i in 0..5 {
+        assert_eq!(p.take(0, 1), Some(i));
+    }
+    for i in 0..4 {
+        p.give(i, 0, 1);
+    }
+    assert_eq!(state(p.address(0)), MEM_RESERVE);
+    assert!((1..5).all(|i| state(p.address(i)) == MEM_COMMIT));
+
+    let base = p.at;
+    assert_eq!(p.take_with(2, 3, |at, bytes| {
+        assert_eq!((at, bytes), (base, 3 * PAGE));
+        false
+    }), None);
+    assert!((0..3).all(|i| state(p.address(i)) == MEM_RESERVE));
+    // Page three is in the same buddy block but outside the request. Page four is live.
+    assert!((3..5).all(|i| state(p.address(i)) == MEM_COMMIT));
+    assert_eq!((p.kept.pages, used(&p), p.counts.no_room), (1, PAGE, 1));
+
+    assert_eq!(p.take(2, 3), Some(0));
+    p.give(0, 2, 3);
+    p.give(4, 0, 1);
+    assert!(is_empty(&p));
+    assert_eq!((0..8).filter(|&i| state(p.address(i)) == MEM_COMMIT).count(), p.kept.pages as usize);
+    drop(p);
+    // SAFETY: the entire reservation belongs to this test and is no longer used.
+    unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE).unwrap() };
+}
+
+#[test]
 fn kept_pages_cross_words_without_releasing_live_neighbours() {
     let mut kept = Kept::new(320, 196);
     let mut gone = Vec::new();
@@ -397,6 +438,14 @@ fn texture_stepdown_requires_pressure_and_waits_for_headroom() {
 }
 
 #[test]
+fn texture_stepdown_ignores_zero_budget() {
+    assert!(!should_shrink_textures(false, [1, 0]));
+    assert!(!should_shrink_textures(true, [1, 0]));
+    assert!(!should_shrink_textures(false, [0, 0]));
+    assert!(!should_shrink_textures(true, [0, 0]));
+}
+
+#[test]
 fn texture_stepdown_scales_recovery_for_small_budgets() {
     for (cap, margin) in [(512_u64, 64_u64), (1024, 128), (1536, 192), (2048, 256)] {
         let budget = cap << 20;
@@ -499,4 +548,40 @@ fn texture_stepdown_preserves_full_chunk_sizes_and_pool_addresses() {
     }
     p.give_back(list.list());
     assert!(is_empty(&p) && WRONG.get() == 0);
+}
+
+#[test]
+fn zero_budget_poll_uses_missed_sample_grace_period() {
+    let flag = AtomicU8::new(0);
+    let shrink = TextureShrink::opt_in(Some("1"), || &flag).unwrap();
+    let mut now = Instant::now();
+    let budget = 7_168_u64 << 20;
+    let over = 7_200_u64 << 20;
+    let recovered = budget - (512_u64 << 20);
+    let mut tick = |sample: Option<[u64; 2]>| {
+        now += Duration::from_secs(1);
+        shrink.poll(now, || sample);
+        flag.load(Relaxed)
+    };
+
+    // Initially inactive stays off on zero budget.
+    assert_eq!(tick(Some([over, 0])), 0);
+
+    // Single zero budget between over-budget polls stays on (on -> on -> on).
+    assert_eq!(tick(Some([over, budget])), 1);
+    assert_eq!(tick(Some([over, 0])), 1);
+    assert_eq!(tick(Some([over, budget])), 1);
+
+    // Two consecutive zero-budget polls release after one grace poll (on -> on -> off).
+    assert_eq!(tick(Some([over, 0])), 1);
+    assert_eq!(tick(Some([over, 0])), 0);
+
+    // Mixed None then zero-budget poll releases after one grace poll (on -> on -> off).
+    assert_eq!(tick(Some([over, budget])), 1);
+    assert_eq!(tick(None), 1);
+    assert_eq!(tick(Some([over, 0])), 0);
+
+    // Valid recovery below margin disables immediately (on -> off).
+    assert_eq!(tick(Some([over, budget])), 1);
+    assert_eq!(tick(Some([recovered, budget])), 0);
 }

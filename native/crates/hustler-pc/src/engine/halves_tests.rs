@@ -203,9 +203,12 @@ fn changing_turns_does_not_relabel_queued_jobs() {
 }
 
 #[test]
-fn the_lighting_stays_whole_unless_asked() {
-    for whole in [None, Some(""), Some("  "), Some("0"), Some(" 0 "), Some("yes"), Some("Turns")] {
+fn the_lighting_is_split_unless_asked_not_to() {
+    for whole in [Some("0"), Some(" 0 "), Some("yes"), Some("Turns")] {
         assert_eq!(Asked::of(whole), Asked::Whole, "{whole:?}");
+    }
+    for halves in [None, Some(""), Some("  ")] {
+        assert_eq!(Asked::of(halves), Asked::Halves, "{halves:?}");
     }
     assert_eq!([Some("1"), Some(" 1 "), Some("turns"), Some(" turns ")].map(Asked::of), [Asked::Halves, Asked::Halves, Asked::Turns, Asked::Turns]);
 }

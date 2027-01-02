@@ -69,6 +69,34 @@ impl Bench {
         Order::Run(o)
     }
 
+    fn copy_from_later(&self, from: Arc<AtomicU64>, to: u64) -> Order {
+        let open = self.s.open(false).unwrap();
+        let places = self.places.clone();
+        let between = own_buffer(&self.gpu.device, 256).unwrap();
+        Order::Late(open, Box::new(move |list| {
+            let from = from.load(Relaxed);
+            let all = [D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            }];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+            }];
+            unsafe {
+                list.Barrier(&group);
+                list.CopyBufferRegion(&between, 0, &places, 4 * from, 4);
+                list.Barrier(&group);
+                list.CopyBufferRegion(&places, 4 * to, &between, 0, 4);
+                list.Barrier(&group);
+            }
+            std::mem::forget(between);
+        }))
+    }
+
     /// Until `f` says so, with what the thread that follows the queues does.
     fn until(&self, what: &str, f: impl Fn() -> bool) {
         let began = Instant::now();
@@ -115,6 +143,51 @@ fn frame_inputs_are_published_only_after_their_list_is_submitted() {
     b.s.signal(0, &done, 1);
     b.until("the producer", || done.now() == 1);
     assert!(first.upgrade().is_none() && last.upgrade().is_none());
+    b.quiet();
+}
+
+#[test]
+fn a_frame_heap_waits_for_both_queues() {
+    use crate::render::{files::Files, space::Space, textures::Textures, views::{Mapped, Views, WORDS}};
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let device = &b.gpu.device;
+    let space = Arc::new(Space::new(device).unwrap());
+    let textures = Arc::new(Textures::new(device).unwrap());
+    let tables = Arc::new(Mapped::new(device, WORDS + 65536).unwrap());
+    let views = Views::new(device, space, textures, tables, Files::new(device).unwrap()).unwrap();
+    let record = |compute| {
+        let mut open = b.s.open(compute).unwrap();
+        let (_, heap) = views.acquire().unwrap();
+        views.bind(&open.list, &heap);
+        open.heap = Some(heap);
+        // SAFETY: a fresh list of this test, closed once.
+        unsafe { open.list.Close().unwrap() };
+        Order::Run(open)
+    };
+    let graphics = record(false);
+    let compute = record(true);
+    let done = Arc::new(Word::default());
+    let finish = |queue, value| {
+        b.s.signal(queue, &done, value);
+        b.until("batch fence", || done.now() == value);
+    };
+    b.s.go(0, vec![graphics]);
+    finish(0, 1);
+    // A closed, unsent list still owns the heap. Submission transfers that
+    // ownership to the queue even before the batch has its signal.
+    for _ in 0..8 {
+        views.frame();
+    }
+    let held = views.now();
+    assert!(held < 8);
+    b.s.go(1, vec![compute]);
+    b.s.sent(1);
+    views.frame();
+    assert_eq!(views.now(), held);
+    finish(1, 2);
+    views.frame();
+    assert_eq!(views.now(), held + 1);
     b.quiet();
 }
 
@@ -455,15 +528,19 @@ fn it_is_known_when_all_lists_of_a_time_are_through() {
     let Some(b) = Bench::new() else { return };
     b.put(&[7, 0]);
     let early = Instant::now();
-    let list = b.copy(false, 0, 1);
+    let mut list = b.copy(false, 0, 1);
+    let Order::Run(open) = &mut list else { unreachable!() };
+    let pin = Arc::downgrade(open.compactions.insert(Arc::default()));
     let then = Instant::now();
     assert!(b.s.through(early) && !b.s.through(then));
     let done: Arc<Word> = Arc::default();
     b.s.go(0, vec![list]);
+    assert_eq!(pin.strong_count(), 1);
     b.s.signal(0, &done, 1);
     while done.now() == 0 {
         b.s.land();
     }
+    assert_eq!(pin.strong_count(), 0);
     assert!(b.s.through(then) && b.has(2) == [7, 7]);
     // Another in the same memory is another.
     let open = b.s.open(false).unwrap();
@@ -598,5 +675,21 @@ fn satisfied_wait_coalesces_batches_and_by_card_write_uses_event_wake() {
         assert!(wait_done.elapsed() < Duration::from_secs(5), "batch 2 did not land");
         std::thread::sleep(Duration::from_micros(200));
     }
+    b.quiet();
+}
+
+#[test]
+fn a_late_list_is_recorded_when_it_is_sent_and_runs_in_its_place() {
+    let _card = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    b.put(&[7, 0, 0, 0]);
+    let from = Arc::new(AtomicU64::new(0));
+    let late = b.copy_from_later(from.clone(), 2);
+    let first = b.copy(false, 0, 1);
+    from.store(1, Relaxed);
+    b.s.go(0, vec![first, late]);
+    b.s.sent(0);
+    b.until("the late list ran", || b.has(4)[2] == 7);
+    assert_eq!(b.has(4), [7, 7, 7, 0]);
     b.quiet();
 }

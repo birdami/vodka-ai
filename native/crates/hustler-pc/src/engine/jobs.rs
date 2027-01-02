@@ -1,17 +1,17 @@
 // VODKA Continued, 2026-12-26. Avoid unnecessary writes to the shared worker counter.
-//! The engine's workers look a moment longer for the next job before they go to sleep.
+//! The engine's workers can look a moment longer for the next job before they go to sleep.
 //!
 //! The engine cuts the work of a frame into thousands of small jobs (5,500 in the city, of 20 microseconds each), which the thirteen workers of its
 //! two pools take out of queues. A worker that finds none goes to sleep at once, at an event of the system's, and whoever has a job for a pool wakes
 //! as many as its jobs can keep busy, less those that are awake. On the console sleeping and waking are cheap. On a PC both together cost as much as
 //! such a job or more, and half of it is paid by the thread that has the job, which is often the one a frame waits for.
 //!
-//! So a worker looks on for a moment ([`Look`]) before it sleeps. It counts as awake meanwhile, so nobody wakes another one for what it will find.
+//! So a worker can look on for a moment ([`Look`]) before it sleeps. It counts as awake meanwhile, so nobody wakes another one for what it will find.
 //! What follows is the engine's own again: it says that it sleeps, looks once more, and sleeps.
 //!
-//! With few processors ([`FEW`]) it does not: all of them are busy, and one that looks on keeps a thread with work from running.
+//! By default it does not ([`DEFAULT`]): one that looks on keeps a processor from the threads that record the frame.
 //!
-//! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0` leaves it as the engine has it. Several
+//! `LARP_PC_JOB_LOOK=<microseconds>[x<workers>]` says for how long, and how many of them at the same time; `0`, the default, leaves it as the engine has it. Several
 //! of these with commas between them take turns of [`TURN`] each, so that one run tells them apart. The log says what each of them did.
 use std::arch::x86_64::{_mm_pause, _rdtsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
@@ -96,28 +96,13 @@ struct Look {
     at_once: u32,
 }
 
+#[cfg(test)]
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
-/// With so many processors or fewer nobody looks on.
-const FEW: usize = 8;
 
-/// What holds if the variable does not say.
-fn usual(processors: usize) -> Look {
-    if processors <= FEW { Look { micros: 0, ..USUAL } } else { USUAL }
-}
-
-/// Default look-on policy when `LARP_PC_JOB_LOOK` is unset: allow all workers on >12 logical
-/// processors (avoiding shared-counter writes), and cap concurrent spinners on <=12T CPUs so
-/// spinning engine workers do not starve recording and driver threads.
-fn default_look(logical: usize) -> Look {
-    if logical <= FEW {
-        usual(logical)
-    } else if logical <= 12 {
-        Look { micros: USUAL.micros, at_once: ((logical as u32) / 2).clamp(2, 6) }
-    } else {
-        USUAL
-    }
-}
+/// What holds if the variable does not say: nobody looks on. A worker without a job sleeps at once, as the engine has it, and leaves its
+/// processor to the threads that record the frame.
+const DEFAULT: Look = Look { micros: 0, at_once: ALL };
 
 /// So many of them can take turns, and each has so long.
 const MOST: usize = 4;
@@ -456,7 +441,7 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         if let Some(asked) = &asked {
             tracing::warn!("the engine: LARP_PC_JOB_LOOK={asked} says nothing: microseconds[xworkers], up to {MOST} of them");
         }
-        vec![default_look(processors)]
+        vec![DEFAULT]
     });
     tracing::info!("the engine: its workers look on before they sleep: {looks:?} ({processors} processors)");
     let _ = STATE.set(State::new(base, looks));
@@ -491,13 +476,8 @@ mod tests {
     }
 
     #[test]
-    fn nobody_looks_on_with_few_processors() {
-        for processors in [1, 4, 6, FEW] {
-            assert_eq!(usual(processors), Look { micros: 0, at_once: ALL }, "{processors}");
-        }
-        for processors in [FEW + 1, 12, 16, 32] {
-            assert_eq!(usual(processors), USUAL, "{processors}");
-        }
+    fn nobody_looks_on_unless_asked() {
+        assert_eq!(DEFAULT, Look { micros: 0, at_once: ALL });
     }
 
     /// Two pools as the engine has them, each the other's second.
@@ -620,15 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn default_look_caps_small_pools_and_woken_slots_are_cache_line_isolated() {
-        for few in [1, 2, 4, FEW] {
-            assert_eq!(default_look(few), usual(few));
-        }
-        assert_eq!(default_look(10), Look { micros: 30, at_once: 5 });
-        assert_eq!(default_look(12), Look { micros: 30, at_once: 6 });
-        assert_eq!(default_look(13), USUAL);
-        assert_eq!(default_look(16), USUAL);
-        assert_eq!(default_look(32), USUAL);
+    fn woken_slots_are_cache_line_isolated() {
         assert!(size_of::<Woken>() >= 64);
         let a = std::ptr::from_ref(woken(0x100)) as usize;
         let b = std::ptr::from_ref(woken(0x104)) as usize;

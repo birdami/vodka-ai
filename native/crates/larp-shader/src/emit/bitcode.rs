@@ -1250,6 +1250,11 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    /// Whether the program still declares group memory.
+    pub fn has_group_memory(&self) -> bool {
+        self.globals.iter().any(|g| g.space == 3)
+    }
+
     /// A per-invocation variable (an internal, written global, `static` in
     /// HLSL terms), first undefined.
     pub fn private_global(&mut self, name: &str, ty: Ty) -> V {

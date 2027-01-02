@@ -557,8 +557,8 @@ fn log2(v: usize) -> u32 {
 /// `n` coefficients to the middle `n` samples of the 2n-sample window,
 /// negated and scaled by `scale`. Computed as a DCT-IV through an
 /// n/2-point complex FFT.
-fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
-    let n = input.len();
+fn imdct_half(out: &mut [f32], scale: f32) {
+    let n = out.len();
     if n < 2 {
         return;
     }
@@ -574,31 +574,30 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     match m {
         64 => {
             let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+            imdct_half_inner(out, scale, rotations, &mut re, &mut im);
         }
         128 => {
             let (mut re, mut im) = ([0f64; 128], [0f64; 128]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+            imdct_half_inner(out, scale, rotations, &mut re, &mut im);
         }
         256 => {
             let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
-            imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+            imdct_half_inner(out, scale, rotations, &mut re, &mut im);
         }
-        _ => imdct_half_heap(input, out, scale, rotations, m),
+        _ => imdct_half_heap(out, scale, rotations, m),
     }
 }
 
 #[cold]
 #[inline(never)]
-fn imdct_half_heap(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations, m: usize) {
+fn imdct_half_heap(out: &mut [f32], scale: f32, rotations: &Rotations, m: usize) {
     let mut re = vec![0f64; m];
     let mut im = vec![0f64; m];
-    imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+    imdct_half_inner(out, scale, rotations, &mut re, &mut im);
 }
 
 #[inline(always)]
 fn imdct_half_inner(
-    input: &[f32],
     out: &mut [f32],
     scale: f32,
     rotations: &Rotations,
@@ -607,8 +606,8 @@ fn imdct_half_inner(
 ) {
     let m = re.len();
     let n = m * 2;
-    let input = &input[..n];
-    let out = &mut out[..n];
+    // Pre-rotation reads the entire input before post-rotation writes any samples.
+    let input = &out[..n];
     let im = &mut im[..m];
     // Pre-rotation, each point stored at its bit-reversed place, which is
     // where the FFT's input permutation would move it.
@@ -627,6 +626,7 @@ fn imdct_half_inner(
         im[to] = a * s + b * c;
     }
     rotations.butterflies(re, im);
+    let out = &mut out[..n];
     if m.is_multiple_of(2) {
         let half = m / 2;
         let (out_lo, out_hi) = out.split_at_mut(m);
@@ -835,7 +835,6 @@ struct Channel {
     scale_factors: usize,
     table_idx: usize,
     num_vec_coeffs: usize,
-    coeffs: [f32; FRAME_SAMPLES],
     /// The frame's output, then half a frame of overlap for the next one.
     out: [f32; FRAME_SAMPLES + FRAME_SAMPLES / 2],
 }
@@ -858,7 +857,6 @@ impl Channel {
             scale_factors: 0,
             table_idx: 0,
             num_vec_coeffs: 0,
-            coeffs: [0.0; FRAME_SAMPLES],
             out: [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2],
         }
     }
@@ -1129,7 +1127,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn coefficients(&mut self, b: &mut Bits, c: usize) -> Result<(), Error> {
+    fn coefficients(&mut self, b: &mut Bits, c: usize, at: usize) -> Result<(), Error> {
         let codes = codes();
         let table = b.bit() as usize;
         let (run, level): (&[u16], &[f32]) = if table == 1 {
@@ -1139,6 +1137,7 @@ impl Decoder {
         };
         let subframe_len = self.subframe_len;
         let ch = &mut self.ch[c];
+        let coeffs = &mut ch.out[at..at + subframe_len];
         let mut rl_mode = false;
         let mut cur = 0;
         let mut num_zeros = 0;
@@ -1171,7 +1170,7 @@ impl Decoder {
             } else {
                 codes.vectors[idx as usize].map(f32::from)
             };
-            ch.coeffs[cur..cur + 4].copy_from_slice(&vector);
+            coeffs[cur..cur + 4].copy_from_slice(&vector);
             cur += 4;
             if !self.transmit_num_vec_coeffs {
                 for v in vector {
@@ -1188,7 +1187,7 @@ impl Decoder {
             }
         }
         if cur < subframe_len {
-            ch.coeffs[cur..subframe_len].fill(0.0);
+            coeffs[cur..subframe_len].fill(0.0);
             // `ff_wma_run_level_decode`, version 1.
             let mask = subframe_len - 1;
             let mut offset = cur;
@@ -1198,7 +1197,7 @@ impl Decoder {
                     offset += run[code as usize] as usize;
                     let negative = !b.bit();
                     let v = level[code as usize];
-                    ch.coeffs[offset & mask] = if negative { -v } else { v };
+                    coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
                     break;
                 } else {
@@ -1216,7 +1215,7 @@ impl Decoder {
                         }
                     }
                     let negative = !b.bit();
-                    ch.coeffs[offset & mask] = if negative { -value } else { value } as f32;
+                    coeffs[offset & mask] = if negative { -value } else { value } as f32;
                 }
                 if b.overread() {
                     return Err(Error("run level coefficients"));
@@ -1391,32 +1390,25 @@ impl Decoder {
             self.scale_factors(b)?;
         }
 
+        // The overlap and earlier tiles end before this subframe's output.
+        // Decode both channels here before transforming either one.
+        let at = offset + FRAME_SAMPLES / 2;
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
             if self.ch[c].transmit_coefs && b.pos < b.end {
-                self.coefficients(b, c)?;
+                self.coefficients(b, c, at)?;
             } else {
-                self.ch[c].coeffs[..subframe_len].fill(0.0);
+                self.ch[c].out[at..at + subframe_len].fill(0.0);
             }
         }
 
-        // Where this subframe's samples go in the channel output.
-        let at = offset + FRAME_SAMPLES / 2;
         if transmit_coeffs {
-            self.dequantize();
+            self.dequantize(at);
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
-                imdct_half(
-                    &ch.coeffs[..subframe_len],
-                    &mut ch.out[at..at + subframe_len],
-                    scale,
-                );
-            }
-        } else {
-            for i in 0..self.channels_for_cur_subframe {
-                self.ch[self.channel_indexes[i]].out[at..at + subframe_len].fill(0.0);
+                imdct_half(&mut ch.out[at..at + subframe_len], scale);
             }
         }
 
@@ -1446,9 +1438,8 @@ impl Decoder {
         Ok(())
     }
 
-    // Each channel's active coefficients are overwritten on the next
-    // subframe. Apply the stereo transform and gain in place in one pass.
-    fn dequantize(&mut self) {
+    // Apply stereo and gain before the coefficients become output samples.
+    fn dequantize(&mut self, at: usize) {
         let offsets = &self.sfb_offsets[self.table_idx][..=self.num_bands];
         let quants = quant_table();
         let gain = |ch: &Channel, band: usize| {
@@ -1462,10 +1453,10 @@ impl Decoder {
         if self.transform && self.channels_for_cur_subframe == 2 {
             let [a, b] = &mut self.ch;
             for (band, pair) in offsets.windows(2).enumerate() {
-                let (start, end) = (pair[0], pair[1]);
+                let (start, end) = (at + pair[0], at + pair[1]);
                 let (ql, qr) = (gain(a, band), gain(b, band));
-                let left = &mut a.coeffs[start..end];
-                let right = &mut b.coeffs[start..end];
+                let left = &mut a.out[start..end];
+                let right = &mut b.out[start..end];
                 if self.transform_band[band] {
                     for (l, r) in left.iter_mut().zip(right) {
                         (*l, *r) = ((*l - *r) * ql, (*l + *r) * qr);
@@ -1481,9 +1472,9 @@ impl Decoder {
             for &c in &self.channel_indexes[..self.channels_for_cur_subframe] {
                 let ch = &mut self.ch[c];
                 for (band, pair) in offsets.windows(2).enumerate() {
-                    let (start, end) = (pair[0], pair[1]);
+                    let (start, end) = (at + pair[0], at + pair[1]);
                     let q = gain(ch, band);
-                    for coeff in &mut ch.coeffs[start..end] {
+                    for coeff in &mut ch.out[start..end] {
                         *coeff *= q;
                     }
                 }
@@ -1581,9 +1572,9 @@ mod tests {
     fn imdct_matches_reversed_dct_iv_for_every_subframe_size() {
         for n in [128, 256, 512] {
             let input: Vec<_> = (0..n).map(|i| ((i * 17) as f32 * 0.031).sin()).collect();
-            let mut output = vec![0.0; n];
+            let mut output = input.clone();
             let scale = 0.125;
-            imdct_half(&input, &mut output, scale);
+            imdct_half(&mut output, scale);
             for (j, &sample) in output.iter().enumerate() {
                 let bin = n as f64 - j as f64 - 0.5;
                 let expected: f64 = input

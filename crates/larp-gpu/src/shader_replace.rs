@@ -386,8 +386,8 @@ const LAMP_SHADOWS_DIGEST: [u8; 16] = [
     0x3e, 0x03, 0x40, 0x63, 0x87, 0x47, 0xa3, 0xb6, 0x96, 0x2e, 0x5f, 0xe1, 0x01, 0xd6, 0x91, 0x40,
 ];
 /// Part of the program, so that the shader folder of a release stays as it is.
-/// `shaders/smooth/README.md` says how it is made.
-const SMOOTH_LAMP_SHADOWS: &[u8] = include_bytes!("../../../shaders/smooth/b1eb5db361c10621.compute.dxil");
+/// The build compiles it from `shaders/smooth` (`build/shaders.rs`).
+const SMOOTH_LAMP_SHADOWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/b1eb5db361c10621.smooth.dxil"));
 
 /// What [`ask_smooth_shadows`] was given last.
 static ASKED_SMOOTH: AtomicBool = AtomicBool::new(true);
@@ -2059,11 +2059,10 @@ mod tests {
 
     #[test]
     fn smooth_lamp_shadows_stand_for_the_bundled_filter_only() {
-        // The compiled file belongs to this source. Compile it again after a change (shaders/smooth/README.md).
         let source = include_str!("../../../shaders/smooth/b1eb5db361c10621.compute.hlsl").replace("\r\n", "\n");
         // VODKA Continued, 2026-12-28. The Native packed-atlas branch leaves Normal's DXIL unchanged.
-        assert_eq!(source.len(), 22785);
-        assert_eq!(super::SMOOTH_LAMP_SHADOWS.len(), 7612);
+        assert_eq!(source.len(), 18552);
+        assert!(super::SMOOTH_LAMP_SHADOWS.starts_with(b"DXBC"));
 
         let bundled = |digest: [u8; 16]| {
             let mut file = test_file(0);

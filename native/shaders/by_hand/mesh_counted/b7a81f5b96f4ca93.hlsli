@@ -5,8 +5,12 @@
 // t0 space2 supplies either the meshlet stream or the two world transforms.
 // Build: dxc -T ms_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Fo b7a81f5b96f4ca93.mesh.dxil shaders/native/b7a81f5b96f4ca93.mesh.hlsl
 #include "words.hlsli"
+#ifdef LARP_USER_ZERO
+cbuffer Roots : register(b0, space0) { uint4 c[5]; }
+#else
 cbuffer Roots : register(b0, space0) { uint4 c_o[5]; }
 static const uint4 c[5] = { uint4(c_o[0].x, c_o[0].y, c_o[0].z, c_o[0].w), uint4(c_o[1].x, c_o[1].y, c_o[1].z, c_o[1].w), uint4(c_o[2].x, c_o[2].y, c_o[2].z, c_o[2].w), uint4(c_o[3].x, c_o[3].y, c_o[3].z, c_o[3].w), uint4(c_o[4].x, 0u, c_o[4].y, c_o[4].z) };
+#endif
 ByteAddressBuffer tables : register(t252, space1);
 ByteAddressBuffer vertices_ : register(t3, space1);
 ByteAddressBuffer promoted : register(t0, space2);
@@ -63,7 +67,11 @@ Piece pieceAt(uint2 head, uint2 desc, uint tid) {
 // The palette programs have the mesh itself in the promoted view.
 Piece promotedPiece(uint gid, uint tid, uint shift) {
     const uint2 head = promoted.Load2(shift);
+#ifdef LARP_USER_ZERO
+    const uint index = pieceOf(c[3 + c[4].y].y, gid, head.x);
+#else
     const uint index = pieceOf(c[3].y, gid, head.x);
+#endif
     return pieceAt(head, promoted.Load2(shift + 12 + (index << 4)), tid);
 }
 
@@ -71,7 +79,11 @@ Piece promotedPiece(uint gid, uint tid, uint shift) {
 // independently in the translation, including the last word at the limit.
 Piece tablePiece(Buf mesh, uint gid, uint tid) {
     const uint2 head = mesh.L2(0);
+#ifdef LARP_USER_ZERO
+    const uint index = pieceOf(c[3 + c[4].y].y, gid, head.x);
+#else
     const uint index = pieceOf(c[3].y, gid, head.x);
+#endif
     const uint at = mesh.base + 12 + (index << 4);
     ByteAddressBuffer data = ResourceDescriptorHeap[mesh.slot];
     uint2 desc;

@@ -362,6 +362,16 @@ pub fn write(to: &Path, mut programs: Vec<Made>) -> Result<()> {
 /// One pack of several, and how many programs it has. A program that is in more than one is taken from the first. Each program's code is
 /// compared with its check on the way.
 pub fn join(to: &Path, from: &[PathBuf]) -> Result<usize> {
+    assemble(to, from, None)
+}
+
+/// A smaller or different pair set can retire old halves, including the
+/// corresponding quad forms. Preserve the other programs from the old pack.
+pub fn replace_halves(to: &Path, halves: &Path, old: &Path) -> Result<usize> {
+    assemble(to, &[halves.to_owned(), old.to_owned()], Some(1))
+}
+
+fn assemble(to: &Path, from: &[PathBuf], old: Option<usize>) -> Result<usize> {
     let mut packs = Vec::new();
     for path in from {
         packs.push(Pack::open(path).map_err(at(path))?.ok_or_else(|| format!("{}: it is not there", path.display()))?);
@@ -369,6 +379,10 @@ pub fn join(to: &Path, from: &[PathBuf]) -> Result<usize> {
     let mut all = BTreeMap::new();
     for (i, pack) in packs.iter().enumerate() {
         for key in pack.keys() {
+            // The raw reflection form also has bit 1 set.
+            if old == Some(i) && (key.2 == Form::joined(false) || key.2 == Form::joined(true)) {
+                continue;
+            }
             all.entry((key.0, key.1, key.2.number())).or_insert((i, key));
         }
     }
@@ -520,6 +534,36 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&a, bytes).unwrap();
         assert!(join(&c, &[a, b]).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn relinking_replaces_all_old_halves_and_preserves_raw_reflections() {
+        let folder = std::env::temp_dir().join(format!("packmake-relink-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let [ordinary, old, halves, fresh, updated] = ["ordinary", "old", "halves", "fresh", "updated"].map(|n| folder.join(n));
+        let stock = vec![
+            made(7, PIXEL, b"bindings", b"DXBC whole"),
+            made(9, COMPUTE, b"plan", b"DXBC compute"),
+            Made { form: raw_format::FORM, ..made(9, COMPUTE, b"raw plan", b"DXBC raw") },
+        ];
+        let half = |hash, stage, lean, code: &[u8]| Made {
+            form: Form::joined(lean).number(), ..made(hash, stage, b"", code)
+        };
+        write(&ordinary, stock.clone()).unwrap();
+        let mut previous = stock;
+        previous.extend([
+            half(7, PIXEL, false, b"DXBC obsolete"),
+            half(7, QUAD, false, b"DXBC old quad"),
+            half(8, MESH, true, b"DXBC old mesh"),
+        ]);
+        write(&old, previous).unwrap();
+        for current in [vec![half(7, PIXEL, false, b"DXBC new"), half(6, MESH, false, b"DXBC mesh")], vec![]] {
+            write(&halves, current).unwrap();
+            join(&fresh, &[halves.clone(), ordinary.clone()]).unwrap();
+            replace_halves(&updated, &halves, &old).unwrap();
+            assert_eq!(std::fs::read(&updated).unwrap(), std::fs::read(&fresh).unwrap());
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

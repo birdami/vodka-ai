@@ -537,6 +537,9 @@ impl Scene {
             self.hold.release(world);
             let at = world.coords(world.player());
             tracing::info!("scene: the player ends at x={:.3} y={:.3} z={:.3}, {}", at[0], at[1], at[2], stamp(frame));
+            // Script ticks continue after the last report, even when the camera was lost mid-flight.
+            self.flight = None;
+            self.score = Score::default();
             self.doing = Doing::Done;
         }
         end
@@ -1205,6 +1208,32 @@ mod tests {
         );
         for text in ["camera", "camera on", "camera 1 2 3 4", "camera 1 2 3 4 5 6 7", "camera 1 2 3 4 north"] {
             assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_finished_scene_does_not_keep_scoring_a_lost_flight() {
+        for lost in [true, false] {
+            let (mut scene, _) = scene("go dock 10 20 3\ncamera 0 0 5 0 170\nfly 1 10 0 5 0 -170\nfly 1 10 10 5 0 -170", 1, false);
+            let world = Fake::default();
+            let mut flying = false;
+            let end = (0..10_000).find_map(|frame| {
+                NOW_MS.with(|c| c.set(c.get() + 100));
+                if scene.flight.is_some() {
+                    flying = true;
+                    world.no_camera.set(lost);
+                }
+                scene.tick(frame, true, &world)
+            });
+            assert!(flying);
+            assert_eq!(end, Some(if lost { End::Lost("no camera".into()) } else { End::Done }));
+            assert!(scene.flight.is_none());
+            TOUCH_MS.with(|c| c.set(Some(now())));
+            for frame in 10_000..10_100 {
+                assert_eq!(scene.tick(frame, true, &world), None);
+            }
+            assert!(!scene.may_end());
+            assert_eq!((scene.score.frames.capacity(), scene.score.all.capacity()), (0, 0));
         }
     }
 

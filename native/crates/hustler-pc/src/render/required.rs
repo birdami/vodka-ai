@@ -38,7 +38,12 @@ pub(super) fn one(rest: &[u8]) -> Option<(&[u8], u32)> {
     (sum(words) == want).then_some((words, word(4)?))
 }
 
-pub(super) fn check(data: &[u8], mut has: impl FnMut(u64, Stage) -> bool) -> Result<(), String> {
+/// The programs of recorded draws that `has` does not know, each once.
+pub(super) fn missing(
+    data: &[u8],
+    mut has: impl FnMut(u64, Stage) -> bool,
+) -> Result<Vec<(Stage, u64)>, String> {
+    let mut without = Vec::new();
     visit(data, |keys, quad| {
         for key in keys.chunks_exact(9) {
             let stage = match key[0] {
@@ -50,13 +55,21 @@ pub(super) fn check(data: &[u8], mut has: impl FnMut(u64, Stage) -> bool) -> Res
                 other => return Err(format!("Unknown drawn program stage {other}")),
             };
             let hash = u64::from_le_bytes(key[1..].try_into().expect("eight bytes"));
-            if !has(hash, stage) {
-                return Err(format!(
-                    "Missing {stage:?} program {hash:016x}. Run native prepare again."
-                ));
+            if !has(hash, stage) && !without.contains(&(stage, hash)) {
+                without.push((stage, hash));
             }
         }
         Ok(())
+    })?;
+    Ok(without)
+}
+
+/// Whether the log beside a pack says why it lacks a program: its maker could not translate that, or did not find its code. Such a line begins
+/// with the program's hash, and with `, quad` if it is only about that kind (`larp_gpu::packmake::programs`).
+pub(super) fn explained(log: &str, stage: Stage, hash: u64) -> bool {
+    let hash = format!("{hash:016x}");
+    log.lines().filter_map(|line| line.strip_prefix(&hash)).any(|why| {
+        why.starts_with(": ") || (stage == Stage::Quad && why.starts_with(", quad: "))
     })
 }
 
@@ -97,20 +110,36 @@ mod tests {
         let mut created = b"VICPSOS1".to_vec();
         created.extend((words.len() as u32).to_le_bytes());
         created.extend(&words);
-        check(&created, |_, _| false).unwrap();
+        assert!(missing(&created, |_, _| false).unwrap().is_empty());
 
         let mut history = TAG.to_vec();
         history.extend(record(&words, 1));
         history.extend(record(&NAMES, USED));
         history.extend(&record(&words, 0)[..9]);
         let quad = |hash, stage| matches!((hash, stage), (33, Stage::Mesh) | (42, Stage::Quad));
-        check(&history, quad).unwrap();
-        assert!(check(&history, |_, s| s != Stage::Quad).is_err());
+        assert!(missing(&history, quad).unwrap().is_empty());
+        assert_eq!(
+            missing(&history, |_, s| s != Stage::Quad).unwrap(),
+            [(Stage::Quad, 42)]
+        );
 
         let mut plain = TAG.to_vec();
         plain.extend(record(&words, 0));
-        assert!(check(&plain, quad).is_err());
-        check(&plain, |_, s| s != Stage::Quad).unwrap();
-        assert!(check(&plain, |hash, _| hash != 33).is_err());
+        assert_eq!(missing(&plain, quad).unwrap(), [(Stage::Pixel, 42)]);
+        assert!(missing(&plain, |_, s| s != Stage::Quad).unwrap().is_empty());
+        // Drawn with twice, named once.
+        plain.extend(record(&words, 1));
+        assert_eq!(
+            missing(&plain, |hash, _| hash != 33).unwrap(),
+            [(Stage::Mesh, 33)]
+        );
+    }
+
+    #[test]
+    fn a_log_explains_only_the_programs_it_names() {
+        let log = "part 000: 512 programs, {\"mesh\": 40}\n000000000000002a, quad: no such thing\n0000000000000021: unsupported stage Hull\n";
+        assert!(explained(log, Stage::Quad, 42) && !explained(log, Stage::Pixel, 42));
+        assert!(explained(log, Stage::Mesh, 33) && explained(log, Stage::Quad, 33));
+        assert!(!explained(log, Stage::Mesh, 34) && !explained("", Stage::Mesh, 33));
     }
 }

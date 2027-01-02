@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::LUID;
@@ -54,8 +54,7 @@ pub(super) fn get() -> Option<&'static Card> {
 /// Local usage and the effective budget for pressure decisions and F9.
 /// Keep the actual card size and non-local memory independent of this cap.
 pub(super) fn memory_used() -> Option<[u64; 2]> {
-    let [used, system] = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
-    Some([used, local_budget(system)])
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
 }
 
 pub(super) fn shared_usage() -> Option<[u64; 2]> {
@@ -68,19 +67,10 @@ fn requested_bytes(value: &str) -> Option<u64> {
     mb.checked_mul(1 << 20)
 }
 
-pub(super) fn local_budget(system: u64) -> u64 {
-    // The request is per launch. Windows can revise its budget at any time.
-    static CAP: OnceLock<Option<u64>> = OnceLock::new();
-    let cap = CAP.get_or_init(|| {
-        let bytes = requested_bytes(&std::env::var("LARP_CARD_BUDGET_MB").ok()?)?;
-        tracing::info!("PC renderer: local memory budget capped at {} MiB", bytes >> 20);
-        Some(bytes)
-    });
-    capped_budget(system, *cap)
-}
-
-fn capped_budget(system: u64, cap: Option<u64>) -> u64 {
-    cap.map_or(system, |bytes| bytes.min(system))
+fn startup_caps(pretend: Option<&str>, launcher: Option<&str>) -> [u64; 2] {
+    let pretend = pretend.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_default().saturating_mul(1 << 20);
+    let launcher = launcher.and_then(requested_bytes).unwrap_or(0);
+    [pretend, launcher]
 }
 
 static VRAM_LIMIT_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -96,14 +86,23 @@ fn cap_budget(room: u64, pretend_bytes: u64, launcher_bytes: u64, limit_bytes: u
     [pretend_bytes, launcher_bytes, limit_bytes].into_iter().filter(|&cap| cap != 0).fold(room, u64::min)
 }
 
+fn caps() -> [u64; 2] {
+    static CAPS: LazyLock<[u64; 2]> = LazyLock::new(|| {
+        let caps = startup_caps(
+            std::env::var("LARP_PRETEND_BUDGET_MB").ok().as_deref(),
+            std::env::var("LARP_CARD_BUDGET_MB").ok().as_deref(),
+        );
+        if caps[1] != 0 {
+            tracing::info!("PC renderer: local memory budget capped at {} MiB", caps[1] >> 20);
+        }
+        caps
+    });
+    *CAPS
+}
+
 /// Startup overrides and the live limit can only reduce the local DXGI budget.
 pub(super) fn pretended(room: u64) -> u64 {
-    static CAPS: OnceLock<[u64; 2]> = OnceLock::new();
-    let [pretend, launcher] = *CAPS.get_or_init(|| {
-        ["LARP_PRETEND_BUDGET_MB", "LARP_CARD_BUDGET_MB"].map(|name| {
-            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_default().saturating_mul(1 << 20)
-        })
-    });
+    let [pretend, launcher] = caps();
     cap_budget(room, pretend, launcher, VRAM_LIMIT_BYTES.load(Relaxed))
 }
 
@@ -215,7 +214,7 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
 /// One DXGI reading, with the live limit reported separately from Windows' own budget.
 pub(crate) fn hud_memory() -> Option<[u64; 3]> {
     let [used, budget] = queried_memory(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
-    Some([used, local_budget(pretended(budget)), budget])
+    Some([used, pretended(budget), budget])
 }
 
 fn queried_memory(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
@@ -393,6 +392,20 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
     device.ok_or_else(|| "no Direct3D 12 device".into())
 }
 
+/// Test build: says what is known of a lost device once, wherever the loss is met first.
+fn watch_for_loss(device: ID3D12Device) {
+    let spawned = std::thread::Builder::new().name("device loss".into()).spawn(move || {
+        // SAFETY: a plain query.
+        while unsafe { device.GetDeviceRemovedReason() }.is_ok() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        tracing::error!("PC renderer: TESTBUILD device lost{}", crash::told(&device));
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "PC renderer: the device is not watched");
+    }
+}
+
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
@@ -456,6 +469,7 @@ pub(super) fn make() -> Result<(), String> {
         if !super::only_collects() && super::only_compiles().is_none() && std::env::var_os("VODKA_NATIVE_VALIDATE").is_none() {
             observed::adapter(name, said.VendorId, driver);
         }
+        watch_for_loss(device.clone());
         let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, rx_9000: is_radeon_rx_9000(said.VendorId, &said.Description), nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         return Ok(());
     }
@@ -471,14 +485,50 @@ mod tests {
         assert_eq!(requested_bytes("511"), None);
         assert_eq!(requested_bytes("512"), Some(512 << 20));
         assert_eq!(requested_bytes("17592186044416"), None);
-        let cap = requested_bytes("6144");
-        assert_eq!(capped_budget(0, cap), 0);
-        assert_eq!(capped_budget(4 << 30, cap), 4 << 30);
-        assert_eq!(capped_budget(8 << 30, cap), 6 << 30);
-        assert_eq!(capped_budget(8 << 30, None), 8 << 30);
+        assert_eq!(requested_bytes("17592186044415"), Some((u64::MAX >> 20) << 20));
+        let [_, cap] = startup_caps(None, Some("6144"));
+        assert_eq!(cap_budget(0, 0, cap, 0), 0);
+        assert_eq!(cap_budget(4 << 30, 0, cap, 0), 4 << 30);
+        assert_eq!(cap_budget(8 << 30, 0, cap, 0), 6 << 30);
+        assert_eq!(cap_budget(8 << 30, 0, 0, 0), 8 << 30);
         assert!(!low_memory(4 << 30, (4 << 30) + SHORT));
         assert!(low_memory(4 << 30, (4 << 30) + SHORT - 1));
         assert!(low_memory(u64::MAX, 0));
+    }
+
+    #[test]
+    fn malformed_launch_cap_is_ignored_and_diagnostic_cap_stays_permissive() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        for bad in ["1", "511", "0", "-512", "8192MB", "17592186044416"] {
+            let [pretend, launch] = startup_caps(None, Some(bad));
+            assert_eq!((pretend, launch), (0, 0), "{bad}");
+            assert_eq!(cap_budget(8 * GIB, pretend, launch, 0), 8 * GIB, "{bad}");
+            // The history reads this sentinel as Auto (0).
+            assert_eq!(cap_budget(u64::MAX, pretend, launch, 0), u64::MAX, "{bad}");
+        }
+        for (value, bytes) in [("512", 512 * MIB), ("6144", 6144 * MIB), ("17592186044415", (u64::MAX >> 20) << 20)] {
+            let [pretend, launch] = startup_caps(None, Some(value));
+            assert_eq!((pretend, launch), (0, bytes), "{value}");
+        }
+        let [_, launch] = startup_caps(None, Some("6144"));
+        assert_eq!(cap_budget(8 * GIB, 0, launch, 0), 6144 * MIB);
+        assert_eq!(cap_budget(4 * GIB, 0, launch, 0), 4 * GIB);
+        assert_eq!(cap_budget(u64::MAX, 0, launch, 0), 6144 * MIB);
+        assert_eq!(cap_budget(0, 0, launch, 0), 0);
+        // The diagnostic override keeps its permissive parsing.
+        let [pretend, _] = startup_caps(Some("1"), None);
+        assert_eq!(cap_budget(8 * GIB, pretend, 0, 0), MIB);
+        let [pretend, _] = startup_caps(Some("17592186044416"), None);
+        assert_eq!(pretend, u64::MAX);
+        assert_eq!(cap_budget(8 * GIB, pretend, 0, 0), 8 * GIB);
+        // The smallest nonzero startup/live cap wins.
+        let [pretend, launch] = startup_caps(Some("2048"), Some("6144"));
+        assert_eq!(cap_budget(8 * GIB, pretend, launch, 3072 * MIB), 2048 * MIB);
+        assert_eq!(cap_budget(8 * GIB, 0, launch, 3072 * MIB), 3072 * MIB);
+        let [pretend, _] = startup_caps(Some("8192"), None);
+        assert_eq!(cap_budget(8 * GIB, pretend, launch, 0), 6144 * MIB);
+        assert_eq!(cap_budget(8 * GIB, 0, 0, 3072 * MIB), 3072 * MIB);
     }
 
     #[test]

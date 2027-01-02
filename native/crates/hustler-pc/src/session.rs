@@ -1,12 +1,16 @@
+// VODKA Continued, 2026-12-31. Bound the session log read buffer as in the launcher and Native model verifier.
 // VODKA Continued, 2026-12-28. Count saved Render scale with the other Native options.
 // VODKA Continued, 2026-12-28. Separate saved and fixed settings as in Normal's startup report (ce75e9b6).
 //! What the launcher reads of a session. When the game has ended, it looks through the log for which version ran, with which console's settings, how fast
 //! it was and what stopped it, and shows that. It knows the words of the programs it was first made for: the lines here have them, and must keep them.
 //! (What else there is to know the log says in its own words.)
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::time::Duration;
 
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData,
+};
 
 use crate::system::Game;
 
@@ -40,19 +44,51 @@ pub(crate) fn begins(game: &Game, data: &Path) {
 /// The program's file. Its sum is how the launcher tells versions apart.
 fn program() -> Option<String> {
     let path = std::env::current_exe().ok()?;
-    let bytes = std::fs::read(&path).ok()?;
-    let sum: String = sum(&bytes)?.iter().map(|byte| format!("{byte:02x}")).collect();
-    Some(format!("{} {} bytes, SHA-256 {sum}", path.file_name()?.display(), bytes.len()))
+    let file = std::fs::File::open(&path).ok()?;
+    let size = file.metadata().map_or(u64::MAX, |m| m.len());
+    let (bytes, digest) = sum(file, size)?;
+    let sum: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!("{} {bytes} bytes, SHA-256 {sum}", path.file_name()?.display()))
+}
+
+struct Hash(BCRYPT_HASH_HANDLE);
+
+impl Drop for Hash {
+    fn drop(&mut self) {
+        // SAFETY: this owns the handle returned by BCryptCreateHash.
+        unsafe { BCryptDestroyHash(self.0) };
+    }
 }
 
 /// SHA-256, which Windows has.
-fn sum(bytes: &[u8]) -> Option<[u8; 32]> {
-    let mut sum = [0; 32];
-    // SAFETY: a plain calculation over bytes of ours, into a place of ours.
-    let answer = unsafe {
-        BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, bytes.as_ptr(), bytes.len().try_into().ok()?, sum.as_mut_ptr(), sum.len() as u32)
-    };
-    (answer == 0).then_some(sum)
+fn sum(mut input: impl Read, size: u64) -> Option<(u32, [u8; 32])> {
+    use std::ptr::{null, null_mut};
+
+    let mut raw = null_mut();
+    // SAFETY: writable handle, CNG owns the hash object, no key.
+    if unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut raw, null_mut(), 0, null(), 0, 0) } != 0 {
+        return None;
+    }
+    let hash = Hash(raw);
+    let mut bytes = 0u32;
+    let mut buffer = vec![0; size.clamp(1, 256 * 1024) as usize];
+    loop {
+        let n = match input.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let part = buffer.get(..n)?;
+        bytes = bytes.checked_add(n as u32)?;
+        // SAFETY: the handle is live and the bounded slice contains n bytes.
+        if unsafe { BCryptHashData(hash.0, part.as_ptr(), n as u32, 0) } != 0 {
+            return None;
+        }
+    }
+    let mut digest = [0; 32];
+    // SAFETY: the handle is live and digest has room for the SHA-256 result.
+    (unsafe { BCryptFinishHash(hash.0, digest.as_mut_ptr(), 32, 0) } == 0).then_some((bytes, digest))
 }
 
 /// The first list is the player's file. Other sources follow the launcher's
@@ -154,8 +190,27 @@ mod tests {
         let text = program().unwrap();
         let (name, sum) = (std::env::current_exe().unwrap(), text.split("SHA-256 ").nth(1).unwrap());
         assert!(text.starts_with(&*name.file_name().unwrap().to_string_lossy()) && sum.len() == 64, "{text}");
-        let known = super::sum(b"abc").unwrap();
+        let (n, known) = super::sum(&b"abc"[..], 3).unwrap();
+        assert_eq!(n, 3);
         assert_eq!(known[..4], [0xba, 0x78, 0x16, 0xbf]);
+    }
+
+    #[test]
+    fn program_sum_counts_the_bytes_read_and_requires_a_clean_end() {
+        struct Gap(Option<ErrorKind>);
+        impl Read for Gap {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                self.0.take().map_or(Ok(0), |kind| Err(kind.into()))
+            }
+        }
+
+        let expected = sum(&b"abc"[..], 3).unwrap();
+        let short = (&b"a"[..]).chain(Gap(Some(ErrorKind::Interrupted))).chain(&b"bc"[..]);
+        assert_eq!(sum(short, 1), Some(expected));
+        assert_eq!(sum(&b"abc"[..], 0), Some(expected));
+        let broken = (&b"a"[..]).chain(Gap(Some(ErrorKind::Other)));
+        assert_eq!(sum(broken, 3), None);
+        assert_eq!(sum(std::io::empty(), 0).unwrap().0, 0);
     }
 
     #[test]

@@ -82,7 +82,7 @@ One buffer holds everything: 435 MB in the standard build, 966 MB in the large b
 | `crates/larp-gpu/src/full_pt/cache.hlsli`, `hints.hlsli` | The light cache; the tables that guide rays |
 | `crates/larp-gpu/src/full_pt/rules.hlsli`, `colour.hlsli`, `matter.hlsl` | Materials: which rule for which number, the rules, threads and grain |
 | `crates/larp-gpu/src/full_pt/raise.hlsli` | How much the relief of a surface changes its light, told to the denoiser |
-| `crates/larp-gpu/src/full_pt/*.dxil` | The same, compiled for the standard build: `cargo build` works without compiling them |
+| `crates/larp-gpu/src/full_pt/passes.txt` | The passes: file, entry, name, options. `cargo build` compiles them with `dxc` (`crates/larp-gpu/build/shaders.rs`) |
 | `crates/larp-gpu/src/full_pt/menu.rs` | Profiles and state, for the menu |
 | `crates/larp-hle/src/settings/menu/pathtracing.rs`, `crates/larp-overlay/src/pathtracing.rs` | The F1 menu: what it does, and how it is drawn |
 | `crates/larp-hle/src/settings/menu/tracing_tab.rs` | The Path tracing tab of F10. The list of VODKA's settings it takes over is `TAKEN`, in `full_pt/menu.rs` |
@@ -94,7 +94,7 @@ The rest of the changes to VODKA's own files are a few lines each. To see them a
 
 ## Adding a pass
 
-1. Write it in one of the `.hlsl` files, and add a line to the list in `shaders.ps1`: file, entry, output, options.
+1. Write it in one of the `.hlsl` files, and add a line to `full_pt/passes.txt`: file, entry, output, options.
 2. A pass that reads the title's bindings runs in `before` or `after`, with the hash of the title's pass. Add that hash to `takes_world`, so that its root signature gets the buffer. A pass of our own goes into `passes()`.
 3. If it keeps something, give it an area in `shared.hlsli` **and** its size in `full_pt.rs`, before the one of the water, which has to stay the last.
 4. `pt\shaders.ps1`, `pt\check.py`, then the test of one frame on the card. Warnings of the shader compiler are errors.
@@ -107,7 +107,7 @@ Needs [Rust](https://rustup.rs) (the right version is picked by itself), the C++
 pt\build.ps1
 ```
 
-The result is `target\pt\release\vodka.exe`. `-Big` makes the large version, for DLAA and for DLSS Quality at 4K: up to 5 million pixels per frame instead of 2.1, and about 530 MB more video memory. It compiles the shaders again with `-DBIG`, over the standard ones. `pt\shaders.ps1` puts those back.
+The result is `target\pt\release\vodka.exe`. `-Big` makes the large version, for DLAA and for DLSS Quality at 4K: up to 5 million pixels per frame instead of 2.1, and about 530 MB more video memory. It compiles the shaders with `-DBIG`: set `VODKA_PT_BIG=1` for the build.
 
 To try a build, put it over `vodka-0.9.2\vodka.exe` **and** the file of the same kind in `versions\` of an installed pack, then start `Play.cmd`.
 

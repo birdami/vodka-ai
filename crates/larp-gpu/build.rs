@@ -6,13 +6,15 @@
 //! v2.4.0 sources with `patches/fsr3-*.patch` applied ([`sources`]; `patches/README.md`),
 //! into `OUT_DIR`. The compiler is dxc: the
 //! one `DXC` names, else on a Windows host the newest of the Windows Kits, else `dxc` on the
-//! path; `dxil.dll` must be beside it so the output is signed, as drivers refuse unsigned DXIL.
+//! path. It also compiles our own passes (`build/shaders.rs`). `dxil.dll` must be beside it so the output is signed, as drivers refuse unsigned DXIL.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[path = "build/patch.rs"]
 mod patch;
+#[path = "build/shaders.rs"]
+mod shaders;
 
 /// What `src/pipeline/manifest.rs` keeps its entries for (`PIPELINE_CODE`): an update that leaves
 /// these alone keeps the list of pipelines that are ready, and the next start is a warm one.
@@ -93,6 +95,7 @@ fn main() {
         return;
     }
     passes();
+    shaders::build(&dxc(), Path::new(&std::env::var_os("OUT_DIR").expect("OUT_DIR")));
     let mut build = cc::Build::new();
     build
         .cpp(true)

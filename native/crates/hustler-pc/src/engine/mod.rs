@@ -19,6 +19,7 @@ pub mod effects;
 pub mod first_person;
 mod beside;
 pub(crate) mod halves;
+pub(crate) mod spinfix;
 pub(crate) mod jobs;
 mod latency;
 pub(crate) mod order;
@@ -32,6 +33,7 @@ mod tables;
 mod textures;
 pub mod threads;
 mod uploads;
+mod view_lists;
 pub mod view_angle;
 mod weather;
 
@@ -153,6 +155,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         jobs::install(base)?;
         uploads::install(base)?;
+        view_lists::install(base, hooks)?;
         batches::install(base)?;
         order::install(base, hooks)?;
         halves::install(base)?;

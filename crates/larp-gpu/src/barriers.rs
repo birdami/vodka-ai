@@ -77,8 +77,8 @@
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]), and one title
-//! pass whose own barriers do not suffice, the distant windows'
+//! reads or writes itself around a clamp ([`clamp_before`] and [`clamp_after`]),
+//! and one title pass whose own barriers do not suffice, the distant windows'
 //! ([`Wait::WindowMask`]).
 //!
 //! With diagnostics each call and each wait of the layer's own is a line of
@@ -86,7 +86,8 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
-    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_BARRIER,
     ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -754,10 +755,7 @@ pub(crate) struct Read {
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
-    /// Kept entries given the clamp's read ([`Read::widen`]).
-    #[cfg(feature = "diagnostics")]
-    widened: u32,
-    /// Kept entries given any access ([`Read::widen`]).
+    /// Kept entries given any access ([`Read::validate_globals`]).
     #[cfg(feature = "diagnostics")]
     any_access: u32,
     /// The call's texture entries as barriers on the host textures, in the
@@ -808,7 +806,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
-        read.widened = 0;
         read.any_access = 0;
         read.told.clear();
         read.ranged_named.clear();
@@ -1120,28 +1117,13 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
 }
 
 impl Read {
-    /// The kept entries that order execute-indirect after them also order
-    /// the clamp's read of the record, a compute shader's (`crate::indirect`)
-    /// that stands between them and the fetch: SyncAfter EXECUTE_INDIRECT gets
-    /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
-    /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
-    /// promise it.)
-    /// Validate the widened access pair in the same pass. Pairs D3D12
-    /// refuses in a global barrier keep their syncs and name any access.
-    fn widen(&mut self) {
+    /// Validate each kept global barrier's access pair. Pairs D3D12 refuses in
+    /// a global barrier keep their syncs and name any access. Indirect-argument
+    /// clamp reads are ordered per-buffer by [`clamp_before`] right before the
+    /// clamp dispatch rather than widening every title `EXECUTE_INDIRECT`
+    /// global barrier with `COMPUTE_SHADING` / `SHADER_RESOURCE`.
+    fn validate_globals(&mut self) {
         for g in &mut self.kept {
-            #[cfg(feature = "diagnostics")]
-            let before = *g;
-            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-                g.sync[1] |= SYNC_COMPUTE_SHADING;
-            }
-            if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
-                g.access[1] |= ACCESS_SHADER_RESOURCE;
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                self.widened += u32::from(*g != before);
-            }
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
                 #[cfg(feature = "diagnostics")]
@@ -1233,7 +1215,7 @@ impl Read {
     /// Finalize the reusable buffers before publishing any layout. The list,
     /// folded preludes and immediate recording all consume these same tuples.
     fn prepare_for_list(&mut self, compute: bool) {
-        self.widen();
+        self.validate_globals();
         dedup_globals(&mut self.kept);
         if compute {
             for global in &mut self.kept {
@@ -1369,15 +1351,10 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
             }
         }
     }
-    let widened = if read.widened > 0 {
-        format!(" ({} given COMPUTE_SHADING / SHADER_RESOURCE for the clamp's read)", read.widened)
+    let widened = if read.any_access > 0 {
+        format!(" ({} given any access: pairs no global barrier takes)", read.any_access)
     } else {
         String::new()
-    };
-    let widened = if read.any_access > 0 {
-        format!("{widened} ({} given any access: pairs no global barrier takes)", read.any_access)
-    } else {
-        widened
     };
     text.push_str(&format!(
         " -> {} global{widened}, {} dropped (SyncBefore NONE {}, SyncAfter NONE {}){}; {recorded}",
@@ -1417,7 +1394,6 @@ pub(crate) enum Wait {
 impl Wait {
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
-    /// - After the clamp: its compute writes before; the fetch after.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
     /// - Between the two copies through a list buffer: the first copy's
@@ -1488,10 +1464,162 @@ impl Wait {
     }
 }
 
-/// Records the wait after an indirect-argument clamp on `list`'s scratch
-/// buffer `dst`, scoped strictly to `dst` instead of a global pipeline barrier
-/// so unrelated GPU work is not stalled. Leaves the indirect epoch untouched.
-pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ClampSourceKind {
+    Upload,
+    CopyOnly,
+    Unordered,
+}
+
+fn clamp_source_kind(resource: &ID3D12Resource) -> ClampSourceKind {
+    let mut props = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: live D3D12 resource.
+    if unsafe { resource.GetHeapProperties(Some(&mut props), None) }.is_ok()
+        && props.Type == D3D12_HEAP_TYPE_UPLOAD
+    {
+        return ClampSourceKind::Upload;
+    }
+    // SAFETY: live D3D12 resource.
+    let flags = unsafe { resource.GetDesc() }.Flags;
+    if (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS).0 != 0 {
+        ClampSourceKind::Unordered
+    } else {
+        ClampSourceKind::CopyOnly
+    }
+}
+
+fn clamp_before_spec(compute: bool, kind: ClampSourceKind) -> ([u32; 2], [u32; 2]) {
+    match kind {
+        ClampSourceKind::Upload => {
+            // Upload heaps allow only read accesses in Enhanced Barriers (#1332);
+            // they are never written by the GPU.
+            (
+                [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING],
+                [ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE],
+            )
+        }
+        ClampSourceKind::CopyOnly => {
+            // DEFAULT buffers without ALLOW_UNORDERED_ACCESS reject ACCESS_UNORDERED_ACCESS
+            // at Close() (E_INVALIDARG); COPY_DEST still provides write-to-read L1/TEX invalidation.
+            (
+                [SYNC_EXECUTE_INDIRECT | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                [ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            )
+        }
+        ClampSourceKind::Unordered => {
+            // Include GPU buffer-writer scopes/accesses alongside EXECUTE_INDIRECT
+            // so native D3D12 invalidates SM/CU L1/TEX caches for SHADER_RESOURCE
+            // and covers unbarriered or legacy-UAV buffer writes without draining
+            // unrelated graphics ROP stages.
+            let shader_sync = if compute { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
+            (
+                [SYNC_EXECUTE_INDIRECT | shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COMPUTE_SHADING],
+                [ACCESS_INDIRECT_ARGUMENT | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+            )
+        }
+    }
+}
+
+/// Builds the per-buffer barrier ordering a GPU- or CPU-written indirect
+/// argument/count buffer before a layer compute shader reads it as SRV.
+pub(crate) fn clamp_before_buffer(compute: bool, resource: &ID3D12Resource) -> Buffer {
+    let (sync, access) = clamp_before_spec(compute, clamp_source_kind(resource));
+    Buffer::whole(sync, access, resource)
+}
+
+fn clamp_before_barriers(
+    compute: bool,
+    src: (*mut core::ffi::c_void, ClampSourceKind),
+    count: Option<(*mut core::ffi::c_void, ClampSourceKind)>,
+) -> smallvec::SmallVec<[Buffer; 2]> {
+    let one = |(resource, kind)| {
+        let (sync, access) = clamp_before_spec(compute, kind);
+        Buffer { sync, access, resource, offset: 0, size: u64::MAX }
+    };
+    let mut out = smallvec::SmallVec::new();
+    out.push(one(src));
+    if let Some(count) = count.filter(|&(c, _)| c != src.0) {
+        out.push(one(count));
+    }
+    out
+}
+
+fn clamp_after_barriers(
+    dst: *mut core::ffi::c_void,
+    src: *mut core::ffi::c_void,
+    count: Option<*mut core::ffi::c_void>,
+) -> smallvec::SmallVec<[Buffer; 3]> {
+    let mut out = smallvec::SmallVec::new();
+    out.push(Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+        resource: dst,
+        offset: 0,
+        size: u64::MAX,
+    });
+    let read_done = |resource| Buffer {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        access: [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    };
+    if src != dst {
+        out.push(read_done(src));
+    }
+    if let Some(count) = count.filter(|&c| c != dst && c != src) {
+        out.push(read_done(count));
+    }
+    out
+}
+
+/// Orders the indirect-argument clamp's compute read (`SHADER_RESOURCE`) of
+/// `src` (and optional GPU `count`) after GPU buffer writers and title
+/// `EXECUTE_INDIRECT` barriers, scoped strictly to those buffer resource(s)
+/// so title global barriers stay narrow and never escalate to `ACCESS_COMMON`.
+pub(crate) fn clamp_before(list: &HostList, src: &ID3D12Resource, count: Option<&ID3D12Resource>) {
+    list.note_gpu_barrier_work();
+    let src_spec = (src.as_raw(), clamp_source_kind(src));
+    let count_spec = count.map(|c| (c.as_raw(), clamp_source_kind(c)));
+    let barriers = clamp_before_barriers(list.compute, src_spec, count_spec);
+    #[cfg(feature = "diagnostics")]
+    {
+        let global = Global { sync: barriers[0].sync, access: barriers[0].access };
+        list.note_op(|| format!("wait (ours, before a clamp): buffer {}", global.text()));
+        recorded(list, stats::SITE_CLAMP_BEFORE);
+        crate::passes::by(stats::SITE_CLAMP_BEFORE);
+    }
+    record_buffers(list, &barriers);
+}
+
+/// Diagnostics: orders a subsequent title overwrite of `src` (behind
+/// `EXECUTE_INDIRECT`) after `crate::indirect::record_check`'s compute read.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn clamp_after_check(list: &HostList, src: &ID3D12Resource) {
+    list.note_gpu_barrier_work();
+    let global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+        access: [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT],
+    };
+    list.note_op(|| format!("wait (ours, after a check): buffer {}", global.text()));
+    recorded(list, stats::SITE_CLAMP_AFTER);
+    crate::passes::by(stats::SITE_CLAMP_AFTER);
+    let barrier = Buffer::whole(global.sync, global.access, src);
+    record_buffers(list, &[barrier]);
+}
+
+/// Records the wait after an indirect-argument clamp in one `Barrier` call:
+/// orders `dst`'s UAV write for `EXECUTE_INDIRECT` and returns `src` (and
+/// optional GPU `count`) from `COMPUTE_SHADING / SHADER_RESOURCE` back to
+/// `EXECUTE_INDIRECT / INDIRECT_ARGUMENT` so subsequent fetches, clamps, or
+/// title overwrites stay ordered. Leaves the indirect epoch untouched.
+pub(crate) fn clamp_after(
+    list: &HostList,
+    dst: &ID3D12Resource,
+    src: &ID3D12Resource,
+    count: Option<&ID3D12Resource>,
+) {
+    list.note_gpu_barrier_work();
     #[cfg(feature = "diagnostics")]
     {
         let global = Global {
@@ -1502,15 +1630,8 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
         recorded(list, stats::SITE_CLAMP_AFTER);
         crate::passes::by(stats::SITE_CLAMP_AFTER);
     }
-    list.note_gpu_barrier_work();
-    let barrier = Buffer {
-        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
-        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-        resource: dst.as_raw(),
-        offset: 0,
-        size: u64::MAX,
-    };
-    record_buffers(list, &[barrier]);
+    let barriers = clamp_after_barriers(dst.as_raw(), src.as_raw(), count.map(Interface::as_raw));
+    record_buffers(list, &barriers);
 }
 
 /// Puts the title's waiting barriers on the list ahead of a pass of the layer's own.
@@ -2310,9 +2431,9 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
-/// `Barrier` call of its buffer entries as global barriers (those
-/// ordering execute-indirect widened for the clamp's read,
-/// [`Read::widen`]) and its texture entries as texture barriers (nothing
+/// `Barrier` call of its buffer entries as global barriers (validated by
+/// [`Read::validate_globals`]; indirect clamp reads are ordered per-buffer by
+/// [`clamp_before`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
@@ -2784,7 +2905,8 @@ pub(crate) mod stats {
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
     pub(crate) const SITE_WINDOW_MASK: usize = 36;
-    const COUNTERS: usize = 37;
+    pub(crate) const SITE_CLAMP_BEFORE: usize = 37;
+    const COUNTERS: usize = 38;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -2963,8 +3085,8 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
-             before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} before distant window \
-             draws; {:.1} of these between \
+             before the dump's copies, {:.1} for pipeline syncs, {:.1} before and {:.1} after a clamp, {:.1} before \
+             distant window draws; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2975,6 +3097,7 @@ pub(crate) mod stats {
             c[SITE_STRUCTURE_COPY_AFTER],
             c[SITE_DUMP],
             c[SITE_SYNC],
+            c[SITE_CLAMP_BEFORE],
             c[SITE_CLAMP_AFTER],
             c[SITE_WINDOW_MASK],
             c[BETWEEN_DRAWS],
@@ -3325,18 +3448,100 @@ mod tests {
     }
 
     #[test]
-    fn indirect_read_is_widened_before_checking_global_access() {
+    fn indirect_global_barriers_keep_narrow_access_and_clamp_barriers_scope_buffers() {
         let mut read = Read::default();
-        for access in [ACCESS_SHADER_RESOURCE, ACCESS_DEPTH_STENCIL_WRITE] {
+        let before_accesses = [
+            ACCESS_UNORDERED_ACCESS,
+            ACCESS_SHADER_RESOURCE,
+            ACCESS_DEPTH_STENCIL_WRITE,
+            ACCESS_RENDER_TARGET,
+        ];
+        for access in before_accesses {
             read.keep(Global { sync: [SYNC_ALL, SYNC_EXECUTE_INDIRECT], access: [access, ACCESS_INDIRECT_ARGUMENT] });
         }
-        read.widen();
+        // Invalid global access pairs (e.g. DSW -> SRV) must still fall back to COMMON.
+        read.keep(Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_PIXEL_SHADING],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
+        });
+        read.validate_globals();
         assert!(read.orders_indirect);
-        assert!(read.kept.iter().all(|g| g.sync == [SYNC_ALL, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]));
-        assert_eq!(read.kept[0].access, [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]);
-        assert_eq!(read.kept[1].access, [ACCESS_COMMON; 2]);
+        for (i, expected_before) in before_accesses.into_iter().enumerate() {
+            assert_eq!(read.kept[i].sync, [SYNC_ALL, SYNC_EXECUTE_INDIRECT]);
+            assert_eq!(read.kept[i].access, [expected_before, ACCESS_INDIRECT_ARGUMENT]);
+        }
+        assert_eq!(read.kept[4].access, [ACCESS_COMMON; 2]);
         #[cfg(feature = "diagnostics")]
-        assert_eq!((read.widened, read.any_access), (2, 1));
+        assert_eq!(read.any_access, 1);
+
+        let a = 0x1000 as *mut core::ffi::c_void;
+        let b = 0x2000 as *mut core::ffi::c_void;
+        let dst = 0x3000 as *mut core::ffi::c_void;
+
+        // Direct UAV-capable src covers UAV/Copy/ClearUAV writers + EXECUTE_INDIRECT for L1/TEX invalidation.
+        let direct_before = clamp_before_barriers(false, (a, ClampSourceKind::Unordered), None);
+        assert_eq!(direct_before.len(), 1);
+        assert_eq!(
+            direct_before[0].sync,
+            [SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COMPUTE_SHADING]
+        );
+        assert_eq!(
+            direct_before[0].access,
+            [ACCESS_INDIRECT_ARGUMENT | ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]
+        );
+        assert_eq!(direct_before[0].resource, a);
+        assert_eq!((direct_before[0].offset, direct_before[0].size), (0, u64::MAX));
+
+        // Compute queue narrows shader sync to COMPUTE_SHADING and stays queue-valid.
+        let compute_before = clamp_before_barriers(
+            true,
+            (a, ClampSourceKind::Unordered),
+            Some((b, ClampSourceKind::Unordered)),
+        );
+        assert_eq!(compute_before.len(), 2);
+        assert_eq!(
+            compute_before[0].sync,
+            [SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING | SYNC_CLEAR_UAV | SYNC_COPY, SYNC_COMPUTE_SHADING]
+        );
+        assert_eq!(compute_before[1].resource, b);
+
+        // Copy-only DEFAULT buffers without ALLOW_UNORDERED_ACCESS never emit ACCESS_UNORDERED_ACCESS.
+        let copy_only_before = clamp_before_barriers(false, (a, ClampSourceKind::CopyOnly), None);
+        assert_eq!(copy_only_before[0].sync, [SYNC_EXECUTE_INDIRECT | SYNC_COPY, SYNC_COMPUTE_SHADING]);
+        assert_eq!(
+            copy_only_before[0].access,
+            [ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]
+        );
+
+        // Same buffer passed for both src and count deduplicates to one barrier.
+        assert_eq!(
+            clamp_before_barriers(
+                false,
+                (a, ClampSourceKind::Unordered),
+                Some((a, ClampSourceKind::Unordered)),
+            )
+            .len(),
+            1
+        );
+
+        // Upload heap buffers never emit illegal write accesses (#1332).
+        let upload_before = clamp_before_barriers(false, (a, ClampSourceKind::Upload), None);
+        assert_eq!(upload_before[0].sync, [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING]);
+        assert_eq!(upload_before[0].access, [ACCESS_INDIRECT_ARGUMENT, ACCESS_SHADER_RESOURCE]);
+
+        // clamp_after orders dst UAV write and returns src + distinct GPU count back to EXECUTE_INDIRECT.
+        let after = clamp_after_barriers(dst, a, Some(b));
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].resource, dst);
+        assert_eq!(after[0].sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT]);
+        assert_eq!(after[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
+        assert_eq!(after[1].resource, a);
+        assert_eq!(after[1].access, [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT]);
+        assert_eq!(after[2].resource, b);
+        assert_eq!(after[2].access, [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT]);
+        // Deduplicates when count aliases src or dst.
+        assert_eq!(clamp_after_barriers(dst, a, Some(a)).len(), 2);
+        assert_eq!(clamp_after_barriers(dst, a, Some(dst)).len(), 2);
     }
 
     #[test]

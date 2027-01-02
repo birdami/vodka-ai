@@ -16,7 +16,9 @@ const LARGE_VIEW: usize = 1 << 30;
 static PRESSURE_CHECK: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn pressure_check_pending() -> bool {
-    PRESSURE_CHECK.load(Ordering::Relaxed)
+    // Called under the queue lock, including in a later render phase
+    // after the last scheduled check. Only arm the worker here.
+    WORKER.get().is_some_and(watch_preloads) || PRESSURE_CHECK.load(Ordering::Relaxed)
 }
 
 // Only native NVIDIA automatic/pressure schedules publish a worker. A warm
@@ -56,7 +58,7 @@ pub(crate) fn last_mapped_mb() -> u64 {
 /// compile returns. Request a pass even without a completion notification.
 pub(crate) fn long_wait() {
     if let Some(worker) = WORKER.get()
-        && request_retrim(crate::pipeline::recovering_preloads())
+        && request_retrim(watch_preloads(worker))
     {
         worker.unpark();
     }
@@ -67,13 +69,14 @@ pub(crate) fn long_wait() {
 /// note and wakes the worker.
 pub(crate) fn pressure_now() {
     if let Some(worker) = WORKER.get() {
+        WATCH_PRELOADS.store(true, Ordering::Release);
         request_critical(&CRITICAL, &PENDING);
         worker.unpark();
     }
 }
 
-/// Every pass that trims earlier views again goes through [`BurstTimer`] and
-/// so shares its cooldown: lasting pressure must not trim back to back.
+/// All passes share the cooldown in [`BurstTimer`]. Lasting pressure
+/// must not trim back to back.
 fn request_critical(critical: &AtomicBool, pending: &AtomicBool) {
     critical.store(true, Ordering::Relaxed);
     pending.store(true, Ordering::Release);
@@ -132,10 +135,13 @@ fn try_request_pressure_retrim(
 /// that pass a head start over what the layer would have to make again. One
 /// that has to wait for the cooldown after another gets none.
 pub(crate) fn on_low_ram(headroom: Option<(u64, u64)>) -> bool {
-    if let Some(worker) = WORKER.get()
-        && last_mapped_mb() != 0
+    let Some(worker) = WORKER.get() else { return false };
+    // A new mapping might not have been seen yet. Arm the preload
+    // check without promising RAM relief or spending the gameplay cooldown.
+    let preloading = watch_preloads(worker);
+    if last_mapped_mb() != 0
         && try_request_pressure_retrim(
-            crate::pipeline::recovering_preloads(),
+            preloading,
             headroom,
             crate::host::now_ms(),
             &LAST_PRESSURE_RETRIM_MS,
@@ -158,8 +164,27 @@ fn take_critical(flag: &AtomicBool, look: Option<u32>, still_low: impl FnOnce() 
     look.is_none() && flag.swap(false, Ordering::Relaxed) && still_low()
 }
 
+fn preload_still_low() -> bool {
+    crate::pipeline::recovering_preloads()
+        && preload_pressure(crate::pipeline::avail_memory_headroom()) != PreloadPressure::Clear
+}
+
 fn ram_low() -> bool {
     crate::pipeline::compile_budget(usize::MAX).1 == Some(crate::pipeline::MemoryLimit::Ram)
+}
+
+// A warm hit needs no scan. While preloading, let one worker sample
+// headroom even if every compile is still inside the driver.
+static WATCH_PRELOADS: AtomicBool = AtomicBool::new(false);
+
+fn watch_preloads(worker: &std::thread::Thread) -> bool {
+    if !crate::pipeline::recovering_preloads() {
+        return false;
+    }
+    if !WATCH_PRELOADS.load(Ordering::Acquire) && !WATCH_PRELOADS.swap(true, Ordering::AcqRel) {
+        worker.unpark();
+    }
+    true
 }
 
 fn request_check(pending: &AtomicBool, preloading: bool) -> bool {
@@ -168,10 +193,46 @@ fn request_check(pending: &AtomicBool, preloading: bool) -> bool {
 
 pub(crate) fn uncached_pipeline_created() {
     if let Some(worker) = WORKER.get()
-        && request_check(&PENDING, crate::pipeline::recovering_preloads())
+        && request_check(&PENDING, watch_preloads(worker))
     {
         worker.unpark();
     }
+}
+
+// Match the unseen preload floor and the bulk throttle thresholds in
+// pipeline::make. Trimming file pages cannot fix a tighter commit limit.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum PreloadPressure {
+    #[default]
+    Clear,
+    Unseen,
+    Throttled,
+    Critical,
+}
+
+fn preload_pressure(sample: Option<(u64, u64)>) -> PreloadPressure {
+    let Some((commit, ram)) = sample else { return PreloadPressure::Clear };
+    if ram > commit || ram >= 4 << 30 {
+        PreloadPressure::Clear
+    } else if ram < 1 << 30 {
+        PreloadPressure::Critical
+    } else if ram < 2 << 30 {
+        PreloadPressure::Throttled
+    } else {
+        PreloadPressure::Unseen
+    }
+}
+
+/// Runs a pass for what was requested. One that stopped before its scan
+/// answered nothing, so the request stays for the next pass. Returns whether
+/// it scanned.
+fn answer(pending: &AtomicBool, pass: impl FnOnce() -> bool) -> bool {
+    let requested = pending.swap(false, Ordering::Acquire);
+    let scanned = pass();
+    if requested && !scanned {
+        pending.store(true, Ordering::Release);
+    }
+    scanned
 }
 
 // Coalesce a burst from its first completion, without letting continuous
@@ -181,11 +242,59 @@ pub(crate) fn uncached_pipeline_created() {
 struct BurstTimer {
     due: Option<Instant>,
     allowed: Option<Instant>,
+    sample_at: Option<Instant>,
+    low: bool,
+    last_pressure: PreloadPressure,
 }
 
 impl BurstTimer {
     const DEBOUNCE: Duration = Duration::from_millis(150);
     const COOLDOWN: Duration = Duration::from_secs(5);
+
+    const SAMPLE: Duration = Duration::from_millis(250);
+    // A new or worsening shortage cannot wait five seconds for a
+    // 2.5 s preload deadline. Still space passes apart, and keep the
+    // full shared cooldown for continuing pressure at the same level.
+    const PRELOAD_GAP: Duration = Duration::from_secs(1);
+
+    fn preload_delay(&mut self, now: Instant, sample: impl FnOnce() -> Option<(u64, u64)>) -> Duration {
+        if let Some(at) = self.sample_at
+            && now < at
+        {
+            return at - now;
+        }
+        self.sample_at = Some(now + Self::SAMPLE);
+        let level = preload_pressure(sample());
+        let sustained = self.low;
+        self.low = level != PreloadPressure::Clear;
+        if !self.low {
+            self.last_pressure = PreloadPressure::Clear;
+            return Self::SAMPLE;
+        }
+        if !sustained && level != PreloadPressure::Critical {
+            return Self::SAMPLE;
+        }
+        if let Some(allowed) = self.allowed
+            && now < allowed
+            && (level <= self.last_pressure || now < allowed - Self::COOLDOWN + Self::PRELOAD_GAP)
+        {
+            return Self::SAMPLE;
+        }
+        self.last_pressure = level;
+        Duration::ZERO
+    }
+
+    // If we stopped before scanning, retry on the next samples without
+    // extending the previous cooldown. A completed empty scan still counts.
+    fn checked(&mut self, now: Instant, scanned: bool) {
+        if scanned {
+            self.completed(now);
+        } else {
+            self.due = None;
+            self.last_pressure = PreloadPressure::Clear;
+            self.low = false;
+        }
+    }
 
     fn delay(&mut self, now: Instant, pending: bool) -> Option<Duration> {
         if !pending {
@@ -228,17 +337,34 @@ impl BurstTimer {
 
     // A proactive pass neither consumes a scheduled look nor restarts the
     // pressure sample interval. After the last look, park until notified.
-    fn wait(&mut self, until: Option<Instant>, mut inspect: impl FnMut()) {
+    fn wait(&mut self, until: Option<Instant>, mut inspect: impl FnMut(bool) -> bool) {
         loop {
             let now = Instant::now();
             if until.is_some_and(|end| now >= end) {
                 return;
             }
-            let delay = self.delay(now, PENDING.load(Ordering::Acquire));
+            let mut delay = self.delay(now, PENDING.load(Ordering::Acquire));
+            let mut preload = false;
+            if WATCH_PRELOADS.load(Ordering::Acquire) {
+                if !crate::pipeline::recovering_preloads() {
+                    WATCH_PRELOADS.store(false, Ordering::Release);
+                    self.sample_at = None;
+                    self.low = false;
+                    self.last_pressure = PreloadPressure::Clear;
+                    // A new phase may have started just before we disarmed.
+                    if crate::pipeline::recovering_preloads() {
+                        WATCH_PRELOADS.store(true, Ordering::Release);
+                        continue;
+                    }
+                } else {
+                    let next = self.preload_delay(now, crate::pipeline::avail_memory_headroom);
+                    preload = next.is_zero();
+                    delay = Some(delay.map_or(next, |d| d.min(next)));
+                }
+            }
             if delay == Some(Duration::ZERO) {
-                PENDING.store(false, Ordering::Relaxed);
-                inspect();
-                self.completed(Instant::now());
+                let scanned = answer(&PENDING, || inspect(preload));
+                self.checked(Instant::now(), scanned);
                 continue;
             }
             match (delay, until.map(|end| end - now)) {
@@ -681,9 +807,9 @@ fn trims_at_start(adaptive: bool, views: &[CacheView]) -> bool {
 fn trim_views(
     done: &mut Vec<CacheView>,
     fresh: &[&CacheView],
-    retrim: bool,
+    mut retrim: impl FnMut() -> bool,
     mut trim: impl FnMut(&CacheView) -> u64,
-) -> u64 {
+) -> (u64, usize) {
     let earlier = done.len();
     let mut skipped = 0;
     for &view in fresh {
@@ -693,12 +819,15 @@ fn trim_views(
             done.push(view.clone());
         }
     }
-    if retrim {
-        for view in &done[..earlier] {
-            skipped += trim(view);
+    let mut retried = 0;
+    for view in &done[..earlier] {
+        if !retrim() {
+            break;
         }
+        retried += 1;
+        skipped += trim(view);
     }
-    skipped
+    (skipped, retried)
 }
 
 /// An internal, never dispatched PSO. Its literal changes on every launch
@@ -891,7 +1020,7 @@ fn warm_views(
     let done = &mut state.done;
     done.retain(|view| views.contains(view));
     let fresh: Vec<_> = views.iter().filter(|v| !done.contains(v)).collect();
-    let skipped = trim_views(done, &fresh, false, trim);
+    let (skipped, _) = trim_views(done, &fresh, || false, trim);
     let mapped = state.publish_warm();
     let (free, needed) = checked;
     tracing::info!(
@@ -958,15 +1087,20 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let every = schedule.interval();
     let trial = adaptive && schedule == Schedule::Pressure;
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
-    // Returns whether it trimmed anything.
+    // None if we could not scan, otherwise whether we trimmed anything.
     let inspect = |look: Option<u32>, early: bool| {
         let pass = Pass::begin(bulk_building());
         let take_out = |view: &CacheView| take_out(view, || pass.follow(bulk_building()));
         let t0 = Instant::now();
         let Some(mut state) = lock_for_trim() else {
             tracing::debug!(look, "driver shader cache: skipping trim while startup probe is active");
-            return false;
+            return None;
         };
+        let preload = early && look.is_none();
+        // Before the requests are taken: this pass answers none of them.
+        if preload && !preload_still_low() {
+            return None;
+        }
         let retrim = take_retrim(look) | take_critical(&CRITICAL, look, ram_low);
         let done = &mut state.done;
         let views = find();
@@ -989,14 +1123,19 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         } else {
             0
         };
-        let earlier = done.len();
-        let skipped = if trim { trim_views(done, &fresh, retrim, take_out) } else { 0 };
+        // Fresh views may have returned enough RAM already. Never spend
+        // the rest of the preload window evicting pages after recovery.
+        let (skipped, retried) = if trim {
+            trim_views(done, &fresh, || if preload { preload_still_low() } else { retrim }, take_out)
+        } else {
+            (0, 0)
+        };
         // A fresh cache may first reach full size after the startup probe.
         state.publish_warm();
         if look.is_some() || !fresh.is_empty() {
             note_files(&views);
         }
-        let trimmed = trim && (!fresh.is_empty() || retrim && earlier != 0);
+        let trimmed = trim && (!fresh.is_empty() || retried != 0);
         if trial && early {
             tracing::info!(
                 look, new_views = fresh.len(), before_commit_physical_mb = ?before_trim,
@@ -1013,13 +1152,14 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         }
         let mb = |b: u64| b >> 20;
         let Some(look) = look else {
-            if retrim || !fresh.is_empty() {
+            if trimmed || retrim {
                 tracing::info!(
-                    mapped_mb, new_views = fresh.len(), retrim, skipped, elapsed_ms = t0.elapsed().as_millis(),
+                    mapped_mb, new_views = fresh.len(), retrim = retrim || retried != 0,
+                    skipped, elapsed_ms = t0.elapsed().as_millis(),
                     "driver shader cache: checked views during pipeline creation"
                 );
             }
-            return trimmed;
+            return Some(trimmed);
         };
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), look {look} of {LOOKS}: {} views of {} MB mapped; new views {} \
@@ -1043,7 +1183,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
             skipped,
             t0.elapsed().as_millis(),
         );
-        trimmed
+        Some(trimmed)
     };
     let proactive = adaptive;
     let mut bursts = BurstTimer::default();
@@ -1055,13 +1195,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     };
     if large {
         tracing::info!(mapped_mb = last_mapped_mb(), "driver shader cache: already mapped, trimming at the start");
-        inspect(None, false);
-        bursts.completed(Instant::now());
+        let scanned = inspect(None, false).is_some();
+        bursts.checked(Instant::now(), scanned);
     }
     for look in 1..=LOOKS {
         let mut sleep = |dt| {
             if proactive {
-                bursts.wait(Some(Instant::now() + dt), || _ = inspect(None, false));
+                bursts.wait(Some(Instant::now() + dt), |preload| inspect(None, preload).is_some());
             } else {
                 std::thread::sleep(dt);
             }
@@ -1087,13 +1227,13 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         if early {
             tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
         }
-        let trimmed = inspect(Some(look), early);
+        let trimmed = inspect(Some(look), early).unwrap_or(false);
         bursts.looked(Instant::now(), trimmed, early, &CRITICAL, &PENDING);
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
     if proactive {
-        bursts.wait(None, || _ = inspect(None, false));
+        bursts.wait(None, |preload| inspect(None, preload).is_some());
     }
 }
 
@@ -1891,7 +2031,8 @@ mod tests {
         assert!(!take_retrim(Some(1)), "a scheduled look must leave the request pending");
         let first = start + BurstTimer::DEBOUNCE;
         assert_eq!(timer.delay(first, PENDING.swap(false, Ordering::Acquire)), Some(Duration::ZERO));
-        trim_views(&mut done, &[&fresh], take_retrim(None), |v| {
+        let retrim = take_retrim(None);
+        trim_views(&mut done, &[&fresh], || retrim, |v| {
             seen.push(v.len);
             0
         });
@@ -1902,7 +2043,113 @@ mod tests {
         assert_eq!(timer.delay(first, PENDING.load(Ordering::Acquire)), Some(BurstTimer::COOLDOWN));
         let next = first + BurstTimer::COOLDOWN;
         assert_eq!(timer.delay(next, PENDING.swap(false, Ordering::Acquire)), Some(Duration::ZERO));
-        trim_views(&mut done, &[], take_retrim(None), |_| panic!("ordinary pass"));
+        trim_views(&mut done, &[], || take_retrim(None), |_| panic!("ordinary pass"));
+    }
+
+    #[test]
+    fn preload_pressure_can_retrim_before_drawn_preloads_expire() {
+        let start = Instant::now();
+        let mut timer = BurstTimer::default();
+        // A startup pass has already trimmed the mapping. A gameplay
+        // request would still be cooling down when the queue gives up.
+        timer.completed(start);
+        let free = |mb: u64| Some((39785_u64 << 20, mb << 20));
+        let step = BurstTimer::SAMPLE;
+        assert_eq!(timer.preload_delay(start, || free(9055)), step);
+        assert_eq!(timer.preload_delay(start + step, || free(3900)), step);
+        assert_eq!(timer.preload_delay(start + step * 2, || free(1940)), step);
+        let due = start + BurstTimer::PRELOAD_GAP;
+        assert!(due < start + Duration::from_millis(2500));
+        assert!(timer.delay(due, true).unwrap() > Duration::from_millis(2500));
+        assert!(timer.preload_delay(due, || free(1940)).is_zero());
+        let mut done = vec![cache_view(2 << 30)];
+        let fresh = cache_view(1 << 30);
+        let mut seen = Vec::new();
+        let still_low = || preload_pressure(free(1940)) != PreloadPressure::Clear;
+        let (_, retried) = trim_views(&mut done, &[&fresh], still_low, |view| {
+            seen.push(view.len);
+            0
+        });
+        assert_eq!(seen, [1 << 30, 2 << 30]);
+        assert_eq!(retried, 1);
+        // If fresh pages alone were enough, leave all earlier views warm.
+        let another = cache_view(16 << 20);
+        let recovered = || preload_pressure(free(9055)) != PreloadPressure::Clear;
+        let (_, retried) = trim_views(&mut done, &[&another], recovered, |view| {
+            assert_eq!(view.len, another.len);
+            0
+        });
+        assert_eq!(retried, 0);
+        timer.completed(due);
+        assert_eq!(timer.preload_delay(due + BurstTimer::PRELOAD_GAP, || free(1940)), step);
+        assert!(timer.preload_delay(due + BurstTimer::COOLDOWN, || free(1940)).is_zero());
+    }
+
+    #[test]
+    fn a_pass_that_did_not_scan_leaves_its_request() {
+        let pending = AtomicBool::new(true);
+        assert!(!answer(&pending, || false));
+        assert!(pending.load(Ordering::Relaxed), "the next pass still has to answer it");
+        assert!(answer(&pending, || true));
+        assert!(!pending.load(Ordering::Relaxed));
+        // Nobody asked: a check of its own leaves no request behind.
+        assert!(!answer(&pending, || false));
+        assert!(!pending.load(Ordering::Relaxed));
+        // One that comes while a pass scans waits for the next.
+        assert!(answer(&pending, || {
+            pending.store(true, Ordering::Release);
+            true
+        }));
+        assert!(pending.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_preload_pass_stops_before_it_takes_the_requests() {
+        let run = include_str!("drivercache.rs").split("\nfn run(").nth(1).unwrap();
+        let stops = run.find("if preload && !preload_still_low()").unwrap();
+        assert!(stops < run.find("take_retrim(look)").unwrap());
+    }
+
+    #[test]
+    fn interrupted_preload_check_does_not_spend_the_retrim() {
+        let start = Instant::now();
+        let mut timer = BurstTimer::default();
+        timer.completed(start);
+        let low = || Some((39785 << 20, 1940 << 20));
+        let step = BurstTimer::SAMPLE;
+        assert_eq!(timer.preload_delay(start, low), step);
+        let due = start + BurstTimer::PRELOAD_GAP;
+        assert!(timer.preload_delay(due, low).is_zero());
+        timer.checked(due, false);
+        assert_eq!(timer.preload_delay(due + step, low), step);
+        assert!(timer.preload_delay(due + step * 2, low).is_zero());
+        assert!(due + step * 2 < start + Duration::from_millis(2500));
+    }
+
+    #[test]
+    fn preload_samples_ignore_warm_transient_unknown_and_commit_pressure() {
+        let mut timer = BurstTimer::default();
+        let start = Instant::now();
+        let step = BurstTimer::SAMPLE;
+        let low = Some((8 << 30, (4 << 30) - 1));
+        let mut now = start;
+        for sample in [None, Some((1 << 30, 3 << 30)), Some((8 << 30, 4 << 30))] {
+            assert_eq!(timer.preload_delay(now, || low), step);
+            assert_eq!(timer.preload_delay(now, || panic!("duplicate wake")), step);
+            now += step;
+            assert_eq!(timer.preload_delay(now, || sample), step);
+            now += step;
+        }
+        assert_eq!(timer.preload_delay(now, || low), step);
+        now += step;
+        assert!(timer.preload_delay(now, || low).is_zero());
+        timer.completed(now);
+        // Crossing the throttle floor is a new shortage even if the
+        // earlier pass was unable to recover all four GiB.
+        now += BurstTimer::PRELOAD_GAP;
+        assert!(timer.preload_delay(now, || Some((8 << 30, 1940 << 20))).is_zero());
+        let mut critical = BurstTimer::default();
+        assert!(critical.preload_delay(now, || Some((8 << 30, 900 << 20))).is_zero());
     }
 
     #[test]

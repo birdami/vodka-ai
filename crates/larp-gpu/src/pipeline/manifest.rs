@@ -69,6 +69,9 @@ const PIPELINE_CODE: &str = env!("LARP_PIPELINE_CODE");
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
 const RUNTIME_ONLY: &[&str] = &[
+    // Leaves the draws and dispatches of the programs named out; pipelines
+    // are described as before (`super::skipped_shader`).
+    "LARP_SKIP_PIPELINES",
     "LARP_MESH_DRAIN",
     "LARP_QUEUE_COALESCE",
     "LARP_CACHE_GC",
@@ -109,6 +112,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_SCOPED_BARRIERS",
     "LARP_RT_PREBUILD_MEMO",
     // Structure build diagnostics and ordering (#1568, #4910).
+    "LARP_RT_COUNTS",
     "LARP_RT_SERIAL_BUILDS", "LARP_RT_BUILD_LOG",
     "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
     "LARP_INDIRECT_ADAPTIVE_SPLIT",
@@ -309,6 +313,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_PANEL_POSITION",
     "LARP_MENU_SCALE",
     "LARP_OVERLAY_OPACITY",
+    "LARP_OVERLAY_HUD_SAFE_TOP",
     "LARP_PANEL_KEY",
     "LARP_HDR_PAPER_WHITE",
     "LARP_HDR_MAX_NITS",
@@ -1481,6 +1486,21 @@ mod tests {
     }
 
     #[test]
+    fn hud_clearance_preserves_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["0", "1"] {
+            let vars = [(OsString::from("LARP_OVERLAY_HUD_SAFE_TOP"), OsString::from(value))];
+            let env = blob_env(vars.into_iter());
+            assert!(env.is_empty());
+            let mut changed = base.clone();
+            changed.env.extend(env);
+            assert_eq!(changed.identity(), base.identity());
+            assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
     fn the_environment_leaves_out_runtime_knobs() {
         let vars = [
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
@@ -1682,6 +1702,20 @@ mod tests {
     }
 
     #[test]
+    fn leaving_programs_out_preserves_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let key = "LARP_SKIP_PIPELINES";
+        assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+        for value in ["38ad582f523fd7cf", "38ad582f523fd7cf,8f690b0f5dbbce02", ""] {
+            let mut changed = base.clone();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            assert_eq!(base.identity(), changed.identity(), "{key}={value}");
+            assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+        }
+    }
+
+    #[test]
     fn list_scheduling_switches_preserve_blob_and_manifest_identity() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
@@ -1735,10 +1769,10 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS", "LARP_RT_FULL_TLAS",
-            "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
+            "LARP_RT_COUNTS", "LARP_RT_ORDER_POSITION_COPIES", "LARP_RT_MAX_BATCH", "LARP_RT_STAGE_POST_BUILD",
         ] {
             assert!(!affects_blobs(OsStr::new(key)));
-            for value in ["0", "1", "256"] {
+            for value in ["0", "1", "256", "host", "card"] {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());

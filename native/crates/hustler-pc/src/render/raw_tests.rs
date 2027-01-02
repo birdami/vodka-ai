@@ -57,7 +57,11 @@ fn mismatch(result: &ID3D12Resource) -> u32 {
     }
 }
 
-fn first_byte_at_center(gpu: &Gpu, texture: &ID3D12Resource, [w, h]: [u32; 2]) -> u8 {
+fn first_byte_at_center(gpu: &Gpu, texture: &ID3D12Resource, size: [u32; 2]) -> u8 {
+    word_at_center(gpu, texture, size) as u8
+}
+
+fn word_at_center(gpu: &Gpu, texture: &ID3D12Resource, [w, h]: [u32; 2]) -> u32 {
     let dest = crate::render::testgpu::committed(
         &gpu.device,
         D3D12_HEAP_TYPE_READBACK,
@@ -99,12 +103,12 @@ fn first_byte_at_center(gpu: &Gpu, texture: &ID3D12Resource, [w, h]: [u32; 2]) -
         };
         gpu.run(|list| list.CopyTextureRegion(&into, 0, 0, 0, &from, Some(&area)));
         let mut data = std::ptr::null_mut();
-        dest.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1 }), Some(&mut data))
+        dest.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 4 }), Some(&mut data))
             .unwrap();
         assert!(!data.is_null());
-        let byte = data.cast::<u8>().read();
+        let word = data.cast::<u32>().read_unaligned();
         dest.Unmap(0, Some(&D3D12_RANGE::default()));
-        byte
+        word
     }
 }
 
@@ -150,7 +154,8 @@ fn an_in_place_indirect_cull_can_be_resolved_before_the_fence() {
             });
             let other = Arc::new(dlss::raw::Ticket::default());
             assert!(state.cull(frame, size, &other, true, Some(source.clone()), no_copy).is_err());
-            assert!(state.cull(frame, size, &flight.ticket, false, Some(after.clone()), no_copy).is_err());
+            // Rays from elsewhere are left alone, without a copy.
+            state.cull(frame, size, &flight.ticket, false, Some(after.clone()), no_copy).unwrap();
             let gate = passes.predicate(device, list, &args, offset).unwrap();
             let common = D3D12_RESOURCE_STATE_COMMON;
             let dst = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -201,7 +206,8 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
     let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("tables"));
     let files = Files::new(device).expect("files");
     let views = Views::new(device, space, textures.clone(), tables, files).expect("views");
-    let first = Views::ring_slot(views.blocks.take(), 0);
+    let (number, heap) = views.acquire().unwrap();
+    let first = Views::ring_slot(views.block(number).unwrap(), 0);
     let size = [643, 361];
     let base = raw::empty_guides(device, size);
     let passes = Passes::new(device).expect("raw PSOs");
@@ -230,8 +236,7 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
         let mut converted = None;
         let flight = dlss::raw::Flight::default();
         gpu.run(|list| {
-            // SAFETY: the heaps and all reserved descriptors live through this fence.
-            unsafe { list.SetDescriptorHeaps(&views.heaps()) };
+            views.bind(list, &heap);
             let ticket = flight.ticket.clone();
             let frame = Frame::now(2);
             let context = raw::Context { device, views: &views, frame };
@@ -337,6 +342,7 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
         assert!(
             guide
                 .matrices
+                .expect("the conversion keeps the trace camera")
                 .iter()
                 .flatten()
                 .flatten()
@@ -346,7 +352,87 @@ fn raw_guides_preserve_depth_and_reject_mismatched_gpu_stamps() {
         let warnings = gpu.complaints();
         assert!(warnings.is_empty(), "{}", warnings.join(" | "));
     }
+    let state = raw::State::default();
+    let key = Frame::now(2);
+    let taken = Arc::new(dlss::raw::Ticket::default());
+    let list = Arc::new(dlss::raw::Ticket::default());
+    state.note(key, size, |seen| {
+        seen.rays.set(None, Some(Produced { ticket: list.clone(), data: raw::Rays { source: scene_depth.clone(), culled: None } }));
+    });
+    assert!(state.take_rays(key, size, Some(&taken)).unwrap().is_some());
+    state.cull(key, size, &list, false, Some(scene_depth.clone()), |_| panic!("taken rays are not culled again")).unwrap();
+    assert!(state.take_rays(key, size, None).is_err());
+    taken.finish_predicate(false);
+    assert!(state.take_rays(key, size, None).unwrap().is_some());
+
+    let mut refused = None;
+    let flight = dlss::raw::Flight::default();
+    gpu.run(|list| {
+        views.bind(list, &heap);
+        let reserved = raw::State::default().reserve(&passes, Frame::now(2), size, &base, &flight.ticket).unwrap();
+        raw::State::refuse(&views, list, first, &reserved);
+        refused = Some(reserved);
+    });
+    flight.complete();
+    let guides = refused.unwrap();
+    let guide = guides.raw.as_ref().unwrap();
+    assert_ne!(mismatch(&guide.mismatch), 0);
+    assert_eq!(first_byte_at_center(&gpu, &guide.reactive, size), 0);
+    let warnings = gpu.complaints();
+    assert!(warnings.is_empty(), "{}", warnings.join(" | "));
     for (object, _) in targets {
         assert_eq!(crate::render::objects::tests::call!(object, 0x10), 0);
     }
+}
+
+#[test]
+#[ignore = "requires an isolated D3D12 device"]
+fn raw_energy_keeps_the_traced_samples_without_an_exposure() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    use super::super::sheet::fill_texture;
+    let gpu = Gpu::get().expect("D3D12 device");
+    let device = &gpu.device;
+    let space = Arc::new(Space::new(device).expect("space"));
+    let textures = Arc::new(Textures::new(device).expect("textures"));
+    let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("tables"));
+    let files = Files::new(device).expect("files");
+    let views = Views::new(device, space, textures.clone(), tables.clone(), files).expect("views");
+    let (number, heap) = views.acquire().unwrap();
+    let first = Views::ring_slot(views.block(number).unwrap(), 0);
+    let size = [32, 32];
+    let passes = Passes::new(device).expect("raw PSOs");
+    passes.resize(|| Some(size));
+    let surface = |format: u32, flags, write| {
+        let shape = shape(size, format, flags);
+        let id = api::plain(shape, 0);
+        Surface::checked(id, textures.of(id, &shape).expect("surface"), None, write).expect("checked")
+    };
+    let samples = surface(10, TARGET, false);
+    let material = surface(10, TARGET, false);
+    let traced = surface(42, TARGET, false);
+    let outputs = [surface(42, TARGET | UNORDERED, true), surface(42, TARGET | UNORDERED, true)];
+    let flight = dlss::raw::Flight::default();
+    let mut kept = None;
+    gpu.run(|list| {
+        views.bind(list, &heap);
+        fill_texture(device, list, &samples.tex, [0.5; 4]);
+        fill_texture(device, list, &material.tex, [1.0; 4]);
+        fill_texture(device, list, &traced.tex, [0.0; 4]);
+        for output in &outputs {
+            fill_texture(device, list, &output.tex, [0.0; 4]);
+        }
+        let rays = traced.snapshot(&passes, list, &flight.ticket).expect("rays");
+        let source = raw::Source::Opaque { rays, scales: tables.short, frame: tables.short };
+        let reads = [samples.clone(), material.clone()];
+        passes
+            .resolve(&views, list, first, size, &reads, &outputs, &source, &flight.ticket)
+            .expect("resolved without an exposure");
+        kept = Some(source);
+    });
+    for output in &outputs {
+        assert_ne!(word_at_center(&gpu, &output.tex.resource, size), 0);
+    }
+    drop(kept);
+    let complaints = gpu.complaints().into_iter().filter(|said| !said.contains("clear value")).collect::<Vec<_>>();
+    assert_eq!(complaints, Vec::<String>::new());
 }

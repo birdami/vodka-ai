@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.6 Beta 2 - Optional VIrage install and updates
+
+- **Native, lighting:** two threads record the light of a frame at the same time, and both start early. The short first half used to wait at the back and held up the long second one. `LARP_PC_JOB_HALVES=0` records it in one piece as before.
+- **Native, less waiting:** workers without a job sleep at once instead of checking for 30 microseconds, now on every processor. `LARP_PC_JOB_LOOK=30` brings the checks back.
+- **Native, a crash after changing ray-traced lamp shadows** in F10 (`+0x4eab97e`, `+0x4eab9b4`): the game sets them up once at the start, so a change now waits for the next start, as in Legacy.
+- **Native, a crash seconds after the start** (`+0x31f50`): the game could ask for memory before it had set it up. Native now waits for it, as Legacy has since 1.1.3. Ported from **Darner** by **Sanjxz** for Legacy.
+- **Native, a freeze while the world is drawn** (`+0x50eb826`, ended by the game after half a minute at `+0x23cf683`): a worker looked without an end for an object that the frame's list of objects had lost. Native now leaves that object out of the one view, as Legacy does.
+- **Startup with little RAM:** a request to free memory is kept until a check has answered it.
+- **Launcher, Benchmark:** VIrage is now an optional download instead of downloading automatically on the first benchmark run. Install it, check for updates, update to the latest stable GitHub release (verified against its `SHA256SUMS`), or remove it without deleting saved runs. A failed update keeps the installed version. This replaces the pin to one version, which Sinkleberg proposed to raise to 1.1.2 in #1151.
+- **README:** removed the CodeFloe link and added the Radicle web link.
+- **Path tracing and smooth lamp shadows are compiled from their source** during the build. The 74 finished files are gone from the repository; the program contains the same bytes as before. Legacy goes through its list of prepared shaders once after the update.
+- **Two windows of Native** are named Vodka Continued.
+- **Smoother with DLSS or FSR frame generation.** While it runs, NVIDIA's background shader work stops if Windows Developer Mode is on. On processors with 16 threads or more, the game's own threads also prepare the drawing work instead of extra ones it had to wait for. RTX 3070 8 GB, Ryzen 7 5800X3D, Series S, 1440p, DLSS Balanced, frame generation 2x, four drives each: 13 instead of 41 slow frames (over 50 ms) a minute, 1% low 19.2 instead of 16.4 real FPS, average 27.5 instead of 27.9. Nothing changes without frame generation. `LARP_DEFER_LISTS=1` and `LARP_D3D12_BG_MODE=default` bring the old way back.
+
 ## 1.1.6 Beta 1 - Native: less work for the processor, and fixes for water and frame generation
 
 On our RTX 4070 SUPER with a Ryzen 9 7900X3D, Native was about 1.5 % faster than 1.1.5 at 4K and as fast at 1080p. The changes are aimed at slower processors, where we could not measure them.
@@ -1297,7 +1311,7 @@ Drop-in launcher update over `v0.4.3` with **0% DXIL shader-cache and 0% PSO-cac
 - **Interface Size / WebView Zoom (`Appearance → Interface size`):**
   - Added live UI scaling powered by Tauri's `getCurrentWebview().setZoom(...)` (with `core:webview:allow-set-webview-zoom` capability) and updated default window dimensions (`1040×700`, minimum `820×560`, dark `#0c0b0a` background on startup to prevent white flash).
 
-## 0.4.3 — HDR-Safe AMD RCAS/CAS Sharpening (Replacing NIS) + Native Hybrid Rockstar PC Keyboard & Mouse + PC Key-Cap Prompts (0% Shader & PSO Cache Impact)
+## 0.4.3 — HDR-Safe AMD RCAS/CAS Sharpening (Replacing NIS) + Native Hybrid PC Keyboard & Mouse + PC Key-Cap Prompts (0% Shader & PSO Cache Impact)
 
 Drop-in update over `v0.4.2` with **0% DXIL shader-cache and 0% PSO-cache invalidation** (all cached shaders, pipelines, saves, settings, and runtimes stay intact). Built with **Fat LTO (`x86-64-v3`)**, `_Mtx_init_in_situ` verified, `384/384` unit tests passing, and `vodka-launcher.exe` `0.4.3`:
 
@@ -1305,7 +1319,7 @@ Drop-in update over `v0.4.2` with **0% DXIL shader-cache and 0% PSO-cache invali
   - Dropped NVIDIA NIS (`nis/` removed) and added native compute shaders for **AMD FidelityFX RCAS** (default — analytical anti-ringing lobe bounds + single-pixel denoise damping for RT/DLSS) and **AMD FidelityFX CAS** (3×3 contrast-adaptive micro-contrast), selectable live via **VODKA Launcher** (**Settings → Upscaling & Frame Gen**), the in-game **F10 overlay**, `settings.ini` (`upscaler_sharpener = rcas | cas`), or `LARP_SHARPENER`.
   - Both shaders wrap linear pre-tonemap HDR in a hue-preserving perceptual Reinhard transform with a local neighborhood radiance ceiling, eliminating NIS's dark halos, shimmering midtones, and bloom blowups.
   - Default upscaler sharpening is now subtle **`0.2` HDR-safe RCAS** (`Auto (0.2)`), easily adjustable (`0.1`–`1.0`) or disabled (`Off`) live.
-- **Native Hybrid Rockstar PC Keyboard & Mouse Support (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later):**
+- **Native Hybrid PC Keyboard & Mouse Support (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later):**
   - **Surgical Native RAGE Action Bridge (`larp-hle/native_actions.rs`):** Scroll-wheel weapon switching (`WheelUp`/`WheelDown` on foot and in Weapon Wheel, leaving Map zoom & Menus untouched), `H` headlights without ducking, `G` quick-throw / detonate explosives, `X` swap camera shoulder while aiming (suppresses jump), `Ctrl` underwater dive, `RMB` car/boat drive-by aim without braking or opening Weapon Wheel, and **0 ms** instant minigame right-stick detection (lockpicking, hotwiring, fishing).
   - **Per-Seat Driving, Boats, Aircraft & Smart Camera Auto-Center (`larp-hle/vehicle.rs`, `mouselook.rs`):** Land vehicles (`W`/`S` gas/brake, `Shift`/`Ctrl` lean, `Space` handbrake, `LMB` fire, `RMB` aim), boats (`Space` stays boat-to-boat jump), Cinematic Camera (`Space` Auto Drive, `LMB`/`RMB` speed), aircraft (`Q`/`E` rudder yaw, `Space` fire), wheelchair detection, and `VehicleAutoCenter = auto` (1.5 s GTA V PC free-look hold, `F8` cycles live).
   - **PC Keyboard Key-Cap & PlayStation Button Prompts (`larp-game/prompts.rs`, `Prompts = auto`):** Replaces on-screen Xbox icons with crisp vector PC key caps dynamically matching `bindings.ini` (switchable to `auto`, `keys`, `xbox`, or `playstation`).

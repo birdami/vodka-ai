@@ -705,7 +705,7 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_LOOK=<hash>+<hash>+rays` | with a `shot`: what these programs were given, word by word, what they wrote, and all that rays can hit |
 | `LARP_D3D12_DEBUG=1` | the debug layer of Direct3D (very slow) |
 | `LARP_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name; every instance of a ray list is looked at (slow) |
-| `LARP_NATIVE_BY_HAND=0`, `=1` | the programs of `shaders/by_hand` in the place of the pack's: on no card, on any card. Otherwise on Radeon RX 9000 cards alone |
+| `LARP_NATIVE_BY_HAND=0`, `=1` | the programs of `shaders/by_hand` in the place of the pack's: on no card, on any card. Otherwise on Radeon RX 9000 and NVIDIA cards |
 | `LARP_PC_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
 | `LARP_PC_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `LARP_PC_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |
@@ -883,7 +883,29 @@ A list of 70,000 or more counts as whole without that file. Closed in the menu, 
   the pack is made again.
 * **Broken off.** Parts of 256 programs; a finished part stays. If the driver or the translator takes the process with it, that part is made again one program at a
   time, and one that does it twice is left out and named in `render.pack.log`.
-* **Again.** The same game, card settings and version give the same pack; `render.pack.txt` says what it was made of.
+* **Again.** The shader maker records the program set, device settings and link inputs in `render.pack.txt`.
 
 `shadermaker fetch <bin> direct3d|nvidia|amd|intel` gets the runtime files from fixed addresses and takes them only if their SHA-256 is the one written in
 `src/fetch.rs`.
+
+### Incremental preparation
+
+The launcher keeps its existing generation key and `current` format. Each successful preparation can also write
+`render.pack.reuse`. This local checksum binds the published input and output hashes and the maker's note to the
+two title inputs, the shader maker binary and, where used for translation, the packaged D3D12 core.
+An older directory without this record takes the full preparation path.
+
+On the next preparation the launcher can copy the note and pack into a fresh directory. It verifies the copied bytes
+against the previous generation. It always runs `shadermaker make --cache` so the maker sees the current
+adapter and the latest discovery and draw lists. The v3 note distinguishes three cases.
+
+| Inputs | Work |
+| --- | --- |
+| Same programs, full settings, required variants and mesh/pixel pairs | Keep the verified pack |
+| Only required variants or pairs changed | Replace the joined halves, including retiring unused pairs |
+| Different program set or settings, including the adapter LUID | Translate all programs |
+
+An invalid copy or missing proof falls back to a clean build. If `packtool check` rejects a seeded preparation,
+the launcher retries once without that copy. A failed maker or device validation stops preparation.
+Only a checked generation can replace `current`. A change in the shader maker binary invalidates reuse even if it
+was rebuilt from similar sources. No driver readiness records or finished shader markers are copied.
